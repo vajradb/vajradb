@@ -1,5 +1,5 @@
 //! How many points swinging door keeps at each deviation: `cargo run --example ratio`.
-use vajradb_compress::{swinging_door, synthetic};
+use vajradb::codec::{swinging_door, synthetic};
 
 fn main() {
     let data = synthetic(100_000, 0.2);

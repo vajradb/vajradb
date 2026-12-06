@@ -2,7 +2,7 @@
 
 An open-source time-series historian for industrial data: sensors, PLCs and plant systems.
 
-> **Status**: early. Only the first compression crate exists. Nothing here is ready to store real data.
+> **Status**: early. Only the first compression code exists. Nothing here is ready to store real data.
 
 ## Goals
 
@@ -14,9 +14,11 @@ An open-source time-series historian for industrial data: sensors, PLCs and plan
 
 ## Layout
 
-| Crate | What it does |
+One crate, `vajradb`, split into more when a second piece (the server, the collectors) arrives.
+
+| Module | What it does |
 |---|---|
-| `vajradb-compress` | Error-bounded compression. Today: swinging door trending, and an example that measures how many points it keeps (`cargo run --example ratio`) |
+| `codec` | Error-bounded compression. Today: swinging door trending, and an example that measures how many points it keeps (`cargo run --example ratio`) |
 
 ## Build
 
