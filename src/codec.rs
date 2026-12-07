@@ -72,6 +72,7 @@ pub fn swinging_door(points: &[Point], dev: f64, step: f64) -> Vec<Point> {
 /// every error band of its segment, so the bound holds. The doors use `dev - step / 2`:
 /// each segment starts at an exact stored point and only its end moves when snapped, by at
 /// most `step / 2`.
+#[derive(Clone, Debug)]
 pub struct SwingingDoor {
     dev: f64,
     step: f64,
@@ -154,6 +155,7 @@ pub fn pla(points: &[Point], dev: f64, step: f64) -> Vec<Point> {
 ///
 /// Segments are fitted with `dev - step / 2` and both ends are then snapped, each moving by at
 /// most `step / 2`, so the total error stays within `dev`.
+#[derive(Clone, Debug)]
 pub struct Pla {
     dev: f64,
     step: f64,
@@ -274,6 +276,7 @@ pub fn deadband(points: &[Point], dev: f64, step: f64) -> Vec<Point> {
 /// the next one ([`hold`]) reproduces every input to within `dev`. Stored values are
 /// multiples of `step` (0 = no snapping), and a point is always stored at the first and last
 /// timestamp.
+#[derive(Clone, Debug)]
 pub struct Deadband {
     dev: f64,
     step: f64,

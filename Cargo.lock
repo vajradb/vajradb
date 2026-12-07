@@ -2131,6 +2131,7 @@ dependencies = [
  "arrow-select",
  "bytes",
  "parquet",
+ "twox-hash",
  "vortex",
 ]
 

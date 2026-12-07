@@ -21,6 +21,8 @@ Results are reported as **bytes per point at a stated error bound**, on public b
 ## Storage
 
 - Per-tag in-memory buffers and a write-ahead log, sealed into immutable files (LSM-style).
+- **The write-ahead log holds raw points; memory holds compressed ones.** A batch is one checksummed log record, synced to disk before the write is acknowledged. Each point then runs through its tag's streaming codec, so memory holds only the points the codec has kept plus its open segment. On restart the log is replayed through the same codecs, which are deterministic, so the state is rebuilt exactly; a record torn by a crash fails its checksum and is dropped, and its batch was never acknowledged. The `snapshot` module does this.
+- **Sealing hands every tag's block to the archive, then empties the log.** The log is emptied only after the archive reports the blocks stored, so a crash in between replays them: the archive must accept a block it already has. Until late data is handled, a point not after its tag's current value is rejected.
 - **No custom file format.** Sealed segments are Arrow record batches written to [Vortex](https://github.com/vortex-data/vortex) files, an open columnar format (Linux Foundation, Apache 2.0, stable since 0.36) that ships modern encodings (FastLanes, ALP, Pco). VajraDB writes it with the compact preset (Pco for numbers), several times smaller than the default on its data. Parquet is the fallback if Vortex falls short. Either way, the warm and cold tiers are readable by other tools (DuckDB, DataFusion, Polars).
 - Late and out-of-order data go into overlap files, merged on compaction.
 - Tiers: hot (raw, in memory and the write-ahead log), warm (local files), cold (the same files on object storage).
