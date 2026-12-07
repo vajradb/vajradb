@@ -62,6 +62,25 @@ VajraDB ships as separate binaries over one shared core library, each doing one 
 - **Not planned:** Postgres wire compatibility, clustering and replication, a GUI. Any of them can come later on the same core.
 - **When:** the repository becomes a Cargo workspace when the server is built, so no crate exists before it has code. Until then everything lives in the `vajradb` crate.
 
+## Internals
+
+Inside the server, VajraDB is split into subsystems along the lines established plant historians use, each owning its data and reached through a narrow interface:
+
+| Subsystem | Owns |
+|---|---|
+| `catalog` | Tags and their settings (mode, deviations, step, codec), later security |
+| `snapshot` | Each tag's current value, the write-ahead log and in-memory buffers, and running the codec as points arrive |
+| `archive` | Sealed files and their summaries, history queries, merging late data |
+| `updates` | Live subscriptions: telling clients when a value changes (later) |
+| `api` | HTTP, then Flight SQL |
+
+Points flow from `api` to `snapshot`, which logs them, updates the current value and compresses them, then hands sealed blocks to `archive`. Queries read `archive` and the unsealed data in `snapshot`, so the newest points are visible before they are sealed.
+
+- **One process, not one per subsystem.** Established historians often run each subsystem as its own service, talking over IPC. VajraDB keeps them in the server process as modules of the `vajradb` library, calling each other directly or through channels where work is asynchronous (sealing). Separate processes are kept for where isolation pays: the collectors (see Deployment).
+- **No trait or crate per subsystem** until a second implementation needs one. The boundaries still allow moving a subsystem into its own crate or process later.
+- **Other subsystems such historians have are not needed.** Logging replaces the message log; sealed files are immutable, so backup is copying files; totalizers, batch and licensing are out of scope.
+- **Codecs run streaming.** As in established historians, compression happens in the snapshot, one point at a time, so each codec has a streaming form: per-tag state that takes a point and returns any points now final. The slice functions in `codec` stay as the reference the streaming forms are tested against.
+
 ## Scope
 
 The core stays tight: storage, compression, historian queries, and the MQTT and OPC UA collectors.
@@ -81,6 +100,6 @@ Papers and formats:
 
 VajraDB stays a separate project from ModelarDB (decided 2026-12-07). It builds its own engine and learns from ModelarDB's design and papers where they apply.
 
-Compressing to a guaranteed error is what both projects do, so it is not what sets VajraDB apart. What does is the historian layer: tag-centric storage, step tags and quality codes, PI-style queries (recorded, interpolated, plot values, time-weighted aggregates, snapshot), collectors with store-and-forward, and migration from PI. ModelarDB stays in the benchmarks as the most direct comparison for compression.
+Compressing to a guaranteed error is what both projects do, so it is not what sets VajraDB apart. What does is the historian layer: tag-centric storage, step tags and quality codes, historian queries (recorded, interpolated, plot values, time-weighted aggregates, snapshot), collectors with store-and-forward, and migration from existing historians. ModelarDB stays in the benchmarks as the most direct comparison for compression.
 
 When comparing with TimescaleDB, configure it fairly: a narrow table `(tag, time, value)`, `compress_segmentby` on the tag ID and `compress_orderby` on time.

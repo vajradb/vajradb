@@ -119,4 +119,4 @@ Vortex's own decimal float encoder, ALP, does worse on this data: with Pco for f
 1. Measure on real plant data; then on the datasets in Matt et al.
 2. Mix connected and disconnected segments in one pass (Luo and Yi's mixed-PLA), so short segments cost one point, not two.
 3. Merge similar segments (Sim-Piece, Mix-Piece). Run their code on the public datasets above for a direct comparison.
-4. Compare with TimescaleDB (configured as in [design.md](design.md)), IoTDB, ModelarDB and published PI figures on the same data, at the same error bound.
+4. Compare with TimescaleDB (configured as in [design.md](design.md)), IoTDB, ModelarDB and published figures for commercial historians on the same data, at the same error bound.
