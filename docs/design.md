@@ -6,7 +6,7 @@ This document describes where the design is heading. Most of it is not built yet
 
 ## Data model
 
-- One series per **tag**: `(timestamp, value, quality)`.
+- One series per **tag**: `(timestamp, value, quality)`, quality being an OPC UA status code (see [compression.md](compression.md), Quality).
 - Per-tag settings: a mode (`bounded` or `lossless`); how much error is allowed, as an exception deviation (applied at the collector) and a compression deviation (applied in the archive); the grid step stored values are snapped to; and a maximum time between stored points.
 - **Continuous tags** (temperatures, flows) are read back by linear interpolation. **Step tags** (setpoints, states) hold their value until the next stored point.
 

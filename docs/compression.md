@@ -111,10 +111,20 @@ Vortex's own decimal float encoder, ALP, does worse on this data: with Pco for f
 - **Deadband is not used for continuous tags, even where it is smaller.** It keeps fewer points than the line codecs on some series, but its held values draw a continuous signal as a staircase. `pla` takes most of that gain on Pressure, though not at 0.1% (deadband 0.043, `pla` 0.048) or on Wafer.
 - **Raw values come from lossless mode, not classic swinging door.** Each tag is either `bounded` (the default) or `lossless`. A lossless tag skips the error-bounded stage and is written with step 0, which stores every value exactly (see Lossless storage). Classic swinging door is not offered: it stores real readings but breaks the bound. *(The storage side is built; per-tag settings arrive with the storage engine.)*
 
+## Quality
+
+Every reading carries a quality code. Decided as follows; carrying it through the snapshot and the files is not built yet.
+
+- **Codes are OPC UA status codes**: a `u32` per point, 0 meaning Good. The top two bits give the severity, Good, Uncertain (`0x40000000`) or Bad (`0x80000000`); the rest hold the sub-code and the limit bits. The OPC UA collector passes them through. OPC DA qualities, which Sparkplug B payloads carry by convention (192 is Good), map onto them. A reading without a quality is Good.
+- **A quality change ends a segment.** The snapshot runs a tag's codec separately on each stretch of equal status code: at a change it finishes the codec, storing the stretch's last point, and starts afresh at the next point. The bound holds within every stretch and no line crosses a change. A change costs a point or two, and quality changes are rare.
+- **A Bad stretch keeps its status, not its values.** A Bad reading's value is not a measurement (often 0 or NaN). Of a Bad stretch, a bounded tag stores the first point and a point at each change of status code within it, with value 0; the stretch reads as Bad until the next stored point. Lossless tags keep every point and value. Good and Uncertain stretches are compressed to the tag's bound.
+- **Readers never interpolate into Bad.** A value between two stored points takes the worse of their two severities; if either is Bad, the reader returns that status and no value.
+- **A plain per-point column.** Each stored point carries its code in a `q` column (UInt32), and the file format run-length encodes it. Measured in Vortex on WindSpeed and Wafer, lossless and swinging door at 1%: an all-Good column adds 0.0001 bytes per input point, and one with a 100-point Bad stretch every 10,000 points about 0.006. A separate run-length structure would save nothing worth its code.
+- **The codecs stay `(timestamp, value)`.** Quality lives in the snapshot, its log and the files, which keeps the codecs and their bound tests as they are.
+
 ## Open questions
 
 1. **End-to-end bound.** Exception reporting at the collector also drops readings, so the archive's bound holds against what it receives, not what the sensor read. Proposal: turn exception reporting off by default in VajraDB's collectors. Where a tag uses it, the collector also sends the reading just before each value change, so the combined error is at most the exception deviation plus the compression deviation, with a test for that.
-2. **Quality.** `Point` is `(i64, f64)`; quality codes are not carried yet. Proposal: never interpolate across a quality change. The caller runs the codec separately on each stretch of equal quality, and quality goes in its own run-length column in the block format.
 
 ## Next
 
