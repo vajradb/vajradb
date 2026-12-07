@@ -64,6 +64,36 @@ pub fn from_batch(batch: &RecordBatch, step: f64) -> Result<Vec<Point>> {
     Ok(t.values().iter().copied().zip(v).collect())
 }
 
+/// Points from CSV text, one per line: `timestamp,value` with integer timestamps that strictly
+/// increase, or just `value`, which gets timestamps 0, 1, 2, ... Fields are separated by a
+/// comma, semicolon or tab. A first line that doesn't parse is a header and is skipped; blank
+/// lines are skipped. Any other bad line is an error naming its line number.
+pub fn points_from_csv(text: &str) -> Result<Vec<Point>> {
+    let mut points: Vec<Point> = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let fields: Vec<&str> = line.split([',', ';', '\t']).map(str::trim).collect();
+        let parsed = match fields[..] {
+            [v] => v.parse::<f64>().ok().map(|v| (points.len() as i64, v)),
+            [t, v] => t.parse::<i64>().ok().zip(v.parse::<f64>().ok()),
+            _ => None,
+        };
+        let Some(p) = parsed.filter(|p| p.1.is_finite()) else {
+            if i == 0 {
+                continue; // header
+            }
+            return Err(format!("line {}: expected `timestamp,value` or `value`", i + 1).into());
+        };
+        if points.last().is_some_and(|last| p.0 <= last.0) {
+            return Err(format!("line {}: timestamps must strictly increase", i + 1).into());
+        }
+        points.push(p);
+    }
+    Ok(points)
+}
+
 fn column<'a, A: 'static>(batch: &'a RecordBatch, name: &str) -> Result<&'a A> {
     batch
         .column_by_name(name)
@@ -170,6 +200,28 @@ mod tests {
                     "{name}, step {step}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn csv_parses_both_shapes_and_rejects_bad_lines() {
+        let two = "time,value\n0,1.5\n\n10;2.5\n20\t-3e2\n";
+        assert_eq!(
+            points_from_csv(two).unwrap(),
+            vec![(0, 1.5), (10, 2.5), (20, -300.0)]
+        );
+        assert_eq!(
+            points_from_csv("4.0\n5.5\n").unwrap(),
+            vec![(0, 4.0), (1, 5.5)]
+        );
+        for (bad, line) in [
+            ("0,1\n0,2\n", "line 2"),   // repeated timestamp
+            ("0,1\nx,2\n", "line 2"),   // not a number after the header
+            ("0,1\n1,NaN\n", "line 2"), // not finite
+            ("0,1\n1,2,3\n", "line 2"), // too many fields
+        ] {
+            let err = points_from_csv(bad).unwrap_err().to_string();
+            assert!(err.starts_with(line), "{bad:?}: {err}");
         }
     }
 

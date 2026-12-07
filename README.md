@@ -32,7 +32,8 @@ One crate, `vajradb`, split into more when a second piece (the server, the colle
 
 ```sh
 cargo test
-cargo run --release --example ratio
+cargo run --release --example ratio              # synthetic signal
+cargo run --release --example ratio -- data.csv  # your own series: `timestamp,value` or `value` per line
 ```
 
 ## License
