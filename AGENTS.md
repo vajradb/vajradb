@@ -40,6 +40,7 @@ cargo test
 ## Rules
 
 - **The error bound is the product.** Any change to a codec must keep every reconstructed value within `dev` of its input. Extend the bound tests in `src/codec.rs` (all steps: 0, the default, 2 × `dev`) rather than weakening them, and report `cargo run --release --example ratio` before and after.
+- **Keep the file format replaceable.** Only `src/file.rs` may call Vortex or Parquet APIs; other modules work with Arrow record batches. Don't make a query depend on a format-specific feature without an Arrow fallback. See "The file format is an implementation detail" in docs/design.md.
 - **Keep it simple.** No abstraction until a second use needs it. No new dependency for what a few lines can do; a dependency that a design decision calls for (for example Vortex or Parquet, see docs/design.md) is fine.
 - **Document guarantees.** Public items say what they guarantee and when they panic.
 - **Every behaviour change has a test**, and updates `docs/` and the README when it changes what they say.
