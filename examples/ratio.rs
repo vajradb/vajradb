@@ -1,4 +1,5 @@
-//! Points kept and bytes per point at each deviation.
+//! Points kept and bytes per point at each deviation, for each codec. Panics if any codec
+//! misses an input by more than the deviation.
 //!
 //! ```sh
 //! cargo run --release --example ratio              # synthetic noisy sine
@@ -9,7 +10,9 @@
 //! the series' value range (0.1% to 5%), as in the literature, so different datasets compare.
 //! Bytes per point is the file size over the number of input points, so it is directly
 //! comparable with lossless figures such as Gorilla's ~1.37 bytes per point.
-use vajradb::codec::{Point, deadband, default_step, swinging_door, synthetic};
+use vajradb::codec::{
+    Point, deadband, default_step, hold, interpolate, pla, swinging_door, synthetic,
+};
 use vajradb::file::{points_from_csv, to_batch, write_parquet, write_vortex};
 
 fn main() {
@@ -34,40 +37,61 @@ fn main() {
         }
     };
     let n = data.len() as f64;
-    // Bytes per input point for `kept`, in Vortex and in Parquet.
-    let bpp = |kept: &[Point], step: f64| {
-        let batch = to_batch(kept, step);
-        let vortex = write_vortex(&batch).expect("vortex write").len();
-        let parquet = write_parquet(&batch).expect("parquet write").len();
-        (vortex as f64 / n, parquet as f64 / n)
+    // Bytes per input point for `kept` in Vortex, after checking every input is within `dev`.
+    let bpp = |kept: &[Point], dev: f64, step: f64, read: fn(&[Point], i64) -> f64| {
+        for &(t, v) in &data {
+            let err = (read(kept, t) - v).abs();
+            assert!(err <= dev * (1.0 + 1e-9), "error {err} > {dev} at t={t}");
+        }
+        write_vortex(&to_batch(kept, step))
+            .expect("vortex write")
+            .len() as f64
+            / n
     };
 
     println!(
-        "{:>10}  {:>8}  {:>8}  {:>7}  {:>7}  {:>7}  {:>8}  {:>7}",
-        "dev", "step", "door", "ratio", "vortex", "parquet", "deadband", "ratio"
+        "{:>10}  {:>8}  {:>8}  {:>6}  {:>8}  {:>6}  {:>8}  {:>6}  {:>7}",
+        "dev", "step", "door", "B/pt", "pla", "B/pt", "deadband", "B/pt", "parquet"
     );
-    let (v, p) = bpp(&data, 0.0);
+    let lossless = to_batch(&data, 0.0);
+    let parquet = |kept: &[Point], step| {
+        write_parquet(&to_batch(kept, step))
+            .expect("parquet write")
+            .len() as f64
+            / n
+    };
     println!(
-        "{:>10}  {:>8}  {:>8}  {:>6.1}x  {v:>7.3}  {p:>7.3}",
+        "{:>10}  {:>8}  {:>8}  {:>6.3}  {:>8}  {:>6}  {:>8}  {:>6}  {:>7.3}",
         "lossless",
         "-",
         data.len(),
-        1.0
+        write_vortex(&lossless).expect("vortex write").len() as f64 / n,
+        "",
+        "",
+        "",
+        "",
+        parquet(&data, 0.0)
     );
     for dev in devs {
         let step = default_step(dev);
         let door = swinging_door(&data, dev, step);
-        let band = deadband(&data, dev, step).len();
-        let (v, p) = bpp(&door, step);
+        let line = pla(&data, dev, step);
+        let band = deadband(&data, dev, step);
         println!(
-            "{:>10}  {step:>8}  {:>8}  {:>6.1}x  {v:>7.3}  {p:>7.3}  {band:>8}  {:>6.1}x",
+            "{:>10}  {step:>8}  {:>8}  {:>6.3}  {:>8}  {:>6.3}  {:>8}  {:>6.3}  {:>7.3}",
             format!("{dev:.4}"),
             door.len(),
-            n / door.len() as f64,
-            n / band as f64
+            bpp(&door, dev, step, interpolate),
+            line.len(),
+            bpp(&line, dev, step, interpolate),
+            band.len(),
+            bpp(&band, dev, step, hold),
+            parquet(&door, step),
         );
     }
-    println!("\nvortex, parquet: bytes per input point for the swinging door output");
+    println!(
+        "\nB/pt: Vortex bytes per input point; parquet: Parquet bytes per input point for door"
+    );
 }
 
 fn fail(path: &str, e: impl std::fmt::Display) -> ! {

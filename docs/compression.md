@@ -8,7 +8,15 @@ What the `codec` module does today, the guarantee it gives, and the questions st
 
 Classic swinging door stores the raw value at the point where the doors close. The line to that point can miss earlier points by up to 3 × `dev`, so the bound does not strictly hold. VajraDB stores each point on a line that passes inside every point's error band in its segment, which keeps the bound. This is the **Swing filter** (Elmeleegy et al., [VLDB 2009](https://www.cs.purdue.edu/homes/ake/pub/online_vldb09.pdf)); VajraDB takes the middle slope between the doors where the paper minimises squared error.
 
-The Swing filter is a baseline, not the end point. Its segments must connect, which costs points: the same paper's Slide filter, whose segments need not connect, compresses up to 2x better, and later methods go further (see Next). A 2026 preprint also reports that the Swing filter degrades on rough input, which fits the low ratios at small `dev` below. The cost is that stored values are not the raw readings; each is within `dev` of its raw reading. Tags that need actual readings will use lossless mode (see Decisions).
+The Swing filter is a baseline, not the end point. Its segments must connect, which costs points; `pla` below drops that constraint, and later methods go further (see Next). A 2026 preprint also reports that the Swing filter degrades on rough input, which fits the low ratios at small `dev` below. The cost is that stored values are not the raw readings; each is within `dev` of its raw reading. Tags that need actual readings will use lossless mode (see Decisions).
+
+## Continuous tags: segments that need not connect
+
+`codec::pla(points, dev, step)` fits the fewest straight segments that each pass within `dev` of every point they cover (O'Rourke 1981; the optimal streaming PLA of Luo and Yi, ICDE 2015; the Slide filter of the same VLDB 2009 paper is a near-optimal version). For each segment it keeps the set of feasible lines as a small convex polygon of (slope, start value), clips it with each new point's error band, and ends the segment when the polygon would become empty. It fits with `dev − step/2` and snaps both ends, as swinging door does.
+
+Each segment is stored as its two end points. Between segments the reader interpolates from one segment's last sample to the next one's first, where there are no samples to bound, so `codec::interpolate` reads `pla` output exactly as it reads swinging door's, and the file layout is the same.
+
+Fewer segments cost two points each. Where segments are short, at tight bounds or on rough data, that makes `pla` up to 6% larger than swinging door; at loose bounds and on smooth or slowly varying data it is up to 2.7x smaller (see the numbers below).
 
 ## Step tags: deadband
 
@@ -16,7 +24,7 @@ The Swing filter is a baseline, not the end point. Its segments must connect, wh
 
 ## Snapping to a grid
 
-Both codecs round stored values to multiples of a per-tag `step` (0 turns snapping off), so the file format can store them as whole numbers `value / step` and pack them as integers. Sim-Piece (VLDB 2023) quantizes segment starts to multiples of the error bound for the same reason.
+All three codecs round stored values to multiples of a per-tag `step` (0 turns snapping off), so the file format can store them as whole numbers `value / step` and pack them as integers. Sim-Piece (VLDB 2023) quantizes segment starts to multiples of the error bound for the same reason.
 
 - `codec::default_step(dev)` is the largest power of ten no bigger than `dev / 4`; for example, dev 0.5 gives 0.1. A tag can set its own step, such as the sensor's resolution, anywhere from 0 to 2 × `dev`.
 - Swinging door runs its doors with `dev − step/2`. Each segment starts at an exact stored point and only its end moves when snapped, by at most `step/2`, so the total error stays within `dev`.
@@ -28,17 +36,20 @@ The tests check the bound for both codecs at steps of 0, the default and 2 × `d
 
 `cargo run --release --example ratio` compresses 100,000 points of a noisy sine (noise ±0.1) at the default step. Bytes per point is the file size over the number of **input** points, so it compares directly with lossless figures such as Gorilla's ~1.37 bytes per point.
 
-| dev | step | swinging door | ratio | Vortex B/pt | Parquet B/pt | deadband | ratio |
-|---|---|---|---|---|---|---|---|
-| lossless | – | 100,000 | 1.0x | 5.725 | 13.044 | | |
-| 0.01 | 0.001 | 86,941 | 1.2x | 1.043 | 5.825 | 91,239 | 1.1x |
-| 0.05 | 0.01 | 51,667 | 1.9x | 0.527 | 3.064 | 57,962 | 1.7x |
-| 0.1 | 0.01 | 21,126 | 4.7x | 0.297 | 1.135 | 26,740 | 3.7x |
-| 0.2 | 0.01 | 4,474 | 22.4x | 0.106 | 0.271 | 8,850 | 11.3x |
-| 0.5 | 0.1 | 1,233 | 81.1x | 0.050 | 0.073 | 3,919 | 25.5x |
-| 1.0 | 0.1 | 717 | 139.5x | 0.043 | 0.050 | 1,973 | 50.7x |
+| dev | step | swinging door | B/pt | pla | B/pt | deadband | B/pt | Parquet B/pt (door) |
+|---|---|---|---|---|---|---|---|---|
+| lossless | – | 100,000 | 5.725 | | | | | 13.044 |
+| 0.01 | 0.001 | 86,941 | 1.043 | 90,090 | 1.061 | 91,239 | 1.049 | 5.825 |
+| 0.05 | 0.01 | 51,667 | 0.527 | 49,810 | 0.507 | 57,962 | 0.510 | 3.064 |
+| 0.1 | 0.01 | 21,126 | 0.297 | 5,794 | 0.111 | 26,740 | 0.289 | 1.135 |
+| 0.2 | 0.01 | 4,474 | 0.106 | 1,140 | 0.049 | 8,850 | 0.127 | 0.271 |
+| 0.5 | 0.1 | 1,233 | 0.050 | 638 | 0.037 | 3,919 | 0.062 | 0.073 |
+| 1.0 | 0.1 | 717 | 0.043 | 426 | 0.034 | 1,973 | 0.047 | 0.050 |
+
+B/pt is Vortex bytes per input point. The example also checks that every input is within `dev` of what each codec stores, and stops if not.
 
 What they show:
+- **`pla` is 2.7x smaller than swinging door at dev 0.1**, where the noise band is about the noise width and connected segments keep breaking; at dev 0.01 it is slightly larger.
 - **Snapping to a grid pays off more than dropping points at tight bounds.** At dev 0.01 the door keeps 87% of the points, but storing them as whole grid steps still brings Vortex from 5.7 to 1.0 bytes per point.
 - **Vortex's compact preset beats Parquet with zstd** at every bound, by up to 5.6x. With Vortex's default preset (FastLanes bit-packing, no Pco), Vortex was 1.06 bytes per point at dev 0.1 and lost to Parquet at dev 0.2 and above.
 - **The lossless row is a worst case.** The synthetic values carry random noise in every bit of the mantissa, so nothing compresses them much. Real sensor values have a few decimal digits and should do far better (ALP and Pco target exactly that).
@@ -48,23 +59,24 @@ These are on synthetic data and say little about real plants. A sine is a contin
 
 ## Public datasets
 
-`scripts/public-datasets.sh` runs the same example on the series Sim-Piece and Mix-Piece are evaluated on: five from the UCR archive (Cricket, FaceFour, Lightning, MoteStrain, Wafer) and three sensor series (WindSpeed, WindDirection, Pressure). Deviations are fractions of each series' value range, as in those papers. Swinging door at the default step, Vortex bytes per input point:
+`scripts/public-datasets.sh` runs the same example on the series Sim-Piece and Mix-Piece are evaluated on: five from the UCR archive (Cricket, FaceFour, Lightning, MoteStrain, Wafer) and three sensor series (WindSpeed, WindDirection, Pressure). Deviations are fractions of each series' value range, as in those papers. Vortex bytes per input point at the default step, swinging door / `pla`; every run also checks the bound on every point:
 
 | dataset | points | lossless | 0.1% | 0.5% | 1% | 2% | 5% |
 |---|---|---|---|---|---|---|---|
-| Cricket | 702,000 | 3.928 | 1.035 | 0.455 | 0.300 | 0.150 | 0.074 |
-| FaceFour | 39,200 | 2.622 | 0.959 | 0.720 | 0.623 | 0.458 | 0.216 |
-| Lightning | 122,694 | 3.470 | 0.859 | 0.380 | 0.258 | 0.135 | 0.066 |
-| MoteStrain | 106,848 | 3.632 | 0.885 | 0.424 | 0.316 | 0.245 | 0.138 |
-| Wafer | 1,088,928 | 1.854 | 0.333 | 0.166 | 0.135 | 0.114 | 0.073 |
-| WindSpeed | 4,119,081 | 0.955 | **0.965** | 0.790 | 0.639 | 0.336 | 0.144 |
-| WindDirection | 1,169,510 | 1.604 | 1.555 | 1.053 | 0.938 | 0.534 | 0.336 |
-| Pressure | 12,098,677 | 0.359 | 0.075 | 0.015 | 0.008 | 0.005 | 0.001 |
+| Cricket | 702,000 | 3.928 | 1.035 / 1.068 | 0.455 / 0.438 | 0.300 / 0.270 | 0.150 / 0.126 | 0.074 / 0.054 |
+| FaceFour | 39,200 | 2.622 | 0.959 / 0.971 | 0.720 / 0.721 | 0.623 / 0.615 | 0.458 / 0.445 | 0.216 / 0.217 |
+| Lightning | 122,694 | 3.470 | 0.859 / 0.867 | 0.380 / 0.349 | 0.258 / 0.225 | 0.135 / 0.111 | 0.066 / 0.052 |
+| MoteStrain | 106,848 | 3.632 | 0.885 / 0.925 | 0.424 / 0.437 | 0.316 / 0.336 | 0.245 / 0.252 | 0.138 / 0.125 |
+| Wafer | 1,088,928 | 1.854 | 0.333 / 0.320 | 0.166 / 0.159 | 0.135 / 0.136 | 0.114 / 0.118 | 0.073 / 0.065 |
+| WindSpeed | 4,119,081 | 0.955 | **0.965** / **1.003** | 0.790 / 0.814 | 0.639 / 0.640 | 0.336 / 0.303 | 0.144 / 0.078 |
+| WindDirection | 1,169,510 | 1.604 | 1.555 / 1.571 | 1.053 / 1.076 | 0.938 / 0.958 | 0.534 / 0.517 | 0.336 / 0.282 |
+| Pressure | 12,098,677 | 0.359 | 0.075 / 0.048 | 0.015 / 0.007 | 0.008 / 0.003 | 0.005 / 0.001 | 0.001 / 0.001 |
 
 What they show:
 - **Bounded storage wins on the UCR series**, by 2.7x to 5.6x at 0.1% of the range and 12x to 53x at 5%. Their values are 32-bit floats with many significant digits, so lossless storage has little to work with.
+- **Neither line codec wins everywhere.** `pla` is smaller at 5% on six series (up to 1.8x on WindSpeed) and on Pressure up to 2%, by 1.5x or more; swinging door is smaller at 0.1% on six series, by up to 5%, and up to 6% at 1% (MoteStrain).
 - **On the wind series it barely wins, or loses, at tight bounds.** WindSpeed has two decimals: at 0.1% the default step (0.001) is finer than its resolution (0.01), and the bounded file is larger than the lossless one. WindDirection is rough enough that the door keeps 93% of its points. Both are cases for picking the smaller of bounded and lossless storage per block (see Decisions).
-- **Deadband sometimes keeps fewer points than the door**: on Pressure, which moves in steps, at every bound, on FaceFour up to 1% and on Wafer from 0.5% up. Both readers meet the bound, so a block could also use whichever codec is smaller.
+- **Deadband sometimes keeps fewer points than swinging door**: on Pressure, which moves in steps, at every bound, on FaceFour up to 1% and on Wafer from 0.5% up. Both readers meet the bound, so a block could also use whichever codec is smaller.
 - **Timestamps here are regular** (0, 1, 2, ...), which flatters the lossless rows: real plant timestamps are irregular, so these lossless figures are a best case.
 
 Sim-Piece and Mix-Piece on the same files and bounds are not measured yet. Their benchmark reports ratios against 8 bytes per point, so bytes per point is 8 divided by their ratio.
@@ -77,7 +89,8 @@ Sim-Piece and Mix-Piece on the same files and bounds are not measured yet. Their
 - **Step tags use deadband**, not swinging door.
 - **A block is stored losslessly when that is smaller than its bounded form.** At bounds close to the data's own resolution there is little to drop, and the kept points' irregular timestamps cost more than the raw, regular ones. Measured with `dev` at 0.1% of the range: on WindSpeed (resolution 0.01) the kept values take 0.905 bytes per point against 0.954 raw, but their timestamps take 0.060 against 0.002, so the bounded block is larger; the 2-decimal sensor series in the same position is 0.738 against 0.683. Writing both and keeping the smaller costs one extra encode per sealed block and makes the stored size never worse than lossless. *(Not built yet.)*
 - **The default step stays `dev / 4` rounded down to a power of ten.** Setting it to the data's resolution where that is coarser only helped at 0.1% of the range (WindSpeed 0.965 to 0.938, the sensor series 0.738 to 0.691) and changed nothing at wider bounds, too little for detecting resolution from the data. A tag can still set its step to the sensor's resolution, and the lossless fallback covers the rest.
-- **Deadband is not used for continuous tags, even where it is smaller.** It keeps fewer points than swinging door on some series (see Public datasets), but its held values draw a continuous signal as a staircase. Flat segments are a special case of segments that need not connect, so the codec planned in Next item 2 should cover that gain; it is measured against deadband too.
+- **A sealed block of a continuous tag keeps the smaller of swinging door and `pla`.** Neither wins everywhere (see Public datasets), and both are read by interpolation, so the reader does not need to know which one wrote the block. Together with the lossless fallback above, sealing encodes a block three ways and keeps the smallest. *(Not built yet.)*
+- **Deadband is not used for continuous tags, even where it is smaller.** It keeps fewer points than the line codecs on some series, but its held values draw a continuous signal as a staircase. `pla` takes most of that gain on Pressure, though not at 0.1% (deadband 0.043, `pla` 0.048) or on Wafer.
 - **Raw values come from lossless mode, not classic swinging door.** Each tag is either `bounded` (the default) or `lossless`. A lossless tag skips the error-bounded stage and goes straight to lossless encoding. Classic swinging door is not offered: it stores real readings but breaks the bound. *(Not built yet.)*
 
 ## Open questions
@@ -88,6 +101,6 @@ Sim-Piece and Mix-Piece on the same files and bounds are not measured yet. Their
 ## Next
 
 1. Measure on real plant data; then on the datasets in Matt et al.
-2. A codec whose segments need not connect (Slide filter or optimal streaming PLA), compared with the Swing filter in bytes per point.
-3. If it pays off, merge similar segments (Sim-Piece, Mix-Piece). Run their code on the public datasets above for a direct comparison.
+2. Mix connected and disconnected segments in one pass (Luo and Yi's mixed-PLA), so short segments cost one point, not two.
+3. Merge similar segments (Sim-Piece, Mix-Piece). Run their code on the public datasets above for a direct comparison.
 4. Compare with TimescaleDB (configured as in [design.md](design.md)), IoTDB, ModelarDB and published PI figures on the same data, at the same error bound.

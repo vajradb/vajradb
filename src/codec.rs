@@ -1,8 +1,8 @@
 //! Error-bounded compression for time series.
 //!
-//! [`swinging_door`] is for continuous tags: straight lines between kept points pass
+//! [`swinging_door`] and [`pla`] are for continuous tags: straight lines between kept points pass
 //! within `dev` of every original point. [`deadband`] is for step tags: holding each kept
-//! value until the next one stays within `dev`. Both snap stored values to multiples of
+//! value until the next one stays within `dev`. All snap stored values to multiples of
 //! `step`, so they can later be stored as whole numbers `value / step`.
 
 /// One sample: timestamp (any integer unit, strictly increasing) and value.
@@ -90,6 +90,88 @@ fn doors(a: Point, p: Point, dev: f64) -> (f64, f64) {
     ((p.1 + dev - a.1) / dt, (p.1 - dev - a.1) / dt)
 }
 
+/// Optimal piecewise linear approximation with segments that need not connect: the fewest
+/// segments such that each passes within `dev` of every point it covers (O'Rourke 1981; the
+/// optimal streaming PLA of Luo and Yi, ICDE 2015). Each segment is stored as its two end
+/// points, so [`interpolate`] reads it back; between segments it joins consecutive samples,
+/// where there is nothing to bound. Stored values are multiples of `step` (0 = no snapping),
+/// and a point is always stored at the first and last timestamp.
+///
+/// Segments are fitted with `dev - step / 2` and both ends are then snapped, each moving by at
+/// most `step / 2`, so the total error stays within `dev`.
+///
+/// Panics if timestamps are not strictly increasing, or `dev` or `step` is out of range.
+pub fn pla(points: &[Point], dev: f64, step: f64) -> Vec<Point> {
+    check(dev, step);
+    let dev = dev - step / 2.0;
+    let mut kept = Vec::new();
+    let mut start = 0;
+    while start < points.len() {
+        let t0 = points[start].0;
+        let Some(&p1) = points.get(start + 1) else {
+            kept.push((t0, snap(points[start].1, step)));
+            break;
+        };
+        assert!(p1.0 > t0, "timestamps must be strictly increasing");
+        // Feasible lines v = b + a * (t - t0) as a convex polygon of (a, b): the first two
+        // points' bands give a parallelogram, each further point clips it to its band.
+        let (v0, v1, dt) = (points[start].1, p1.1, (p1.0 - t0) as f64);
+        let mut poly = vec![
+            ((v1 - v0) / dt, v0 - dev),
+            ((v1 + 2.0 * dev - v0) / dt, v0 - dev),
+            ((v1 - v0) / dt, v0 + dev),
+            ((v1 - 2.0 * dev - v0) / dt, v0 + dev),
+        ];
+        let mut end = start + 1;
+        while let Some(&(t, v)) = points.get(end + 1) {
+            assert!(t > points[end].0, "timestamps must be strictly increasing");
+            let dt = (t - t0) as f64;
+            let tol = 1e-12 * v.abs().max(1.0);
+            let clipped = clip(
+                &clip(&poly, dt, v + dev + tol, 1.0),
+                dt,
+                -(v - dev - tol),
+                -1.0,
+            );
+            if clipped.is_empty() {
+                break;
+            }
+            poly = clipped;
+            end += 1;
+        }
+        // The centroid of the vertices lies inside the polygon: a line that fits every point.
+        let k = poly.len() as f64;
+        let (a, b) = poly
+            .iter()
+            .fold((0.0, 0.0), |s, p| (s.0 + p.0 / k, s.1 + p.1 / k));
+        let t1 = points[end].0;
+        kept.push((t0, snap(b, step)));
+        kept.push((t1, snap(b + a * (t1 - t0) as f64, step)));
+        start = end + 1;
+    }
+    kept
+}
+
+/// The part of convex polygon `poly` (vertices (a, b), in order) where
+/// `sign * (b + a * dt) <= limit` (Sutherland-Hodgman against one half-plane).
+// ponytail: O(points x vertices); the hull-based O(n) algorithm of Luo and Yi if it gets hot.
+fn clip(poly: &[(f64, f64)], dt: f64, limit: f64, sign: f64) -> Vec<(f64, f64)> {
+    let f = |p: (f64, f64)| sign * (p.1 + p.0 * dt) - limit;
+    let mut out = Vec::new();
+    for (i, &p) in poly.iter().enumerate() {
+        let q = poly[(i + 1) % poly.len()];
+        let (fp, fq) = (f(p), f(q));
+        if fp <= 0.0 {
+            out.push(p);
+        }
+        if (fp < 0.0 && fq > 0.0) || (fp > 0.0 && fq < 0.0) {
+            let r = fp / (fp - fq);
+            out.push((p.0 + r * (q.0 - p.0), p.1 + r * (q.1 - p.1)));
+        }
+    }
+    out
+}
+
 /// Deadband for step tags (setpoints, states). Stores a point when the value moves more
 /// than `dev` from the last stored value; holding each stored value until the next one
 /// ([`hold`]) reproduces every input to within `dev`. Stored values are multiples of `step`
@@ -166,18 +248,25 @@ mod tests {
         let data = synthetic(20_000, 0.2);
         for dev in [0.05, 0.1, 0.5, 1.0] {
             for step in [0.0, default_step(dev), 2.0 * dev] {
-                let kept = swinging_door(&data, dev, step);
-                // At step = 2 * dev the doors have zero width and noisy data keeps every point.
-                assert!(step == 2.0 * dev || kept.len() < data.len());
-                assert!(on_grid(&kept, step), "dev {dev} step {step}: off grid");
-                assert_eq!(kept.first().unwrap().0, data[0].0);
-                assert_eq!(kept.last().unwrap().0, data.last().unwrap().0);
-                for &(t, v) in &data {
-                    let err = (interpolate(&kept, t) - v).abs();
+                for (name, kept) in [
+                    ("door", swinging_door(&data, dev, step)),
+                    ("pla", pla(&data, dev, step)),
+                ] {
+                    // At step = 2 * dev the band has zero width and noisy data keeps every point.
+                    assert!(step == 2.0 * dev || kept.len() < data.len(), "{name}");
                     assert!(
-                        err <= dev + 1e-9,
-                        "dev {dev} step {step}: error {err} at t={t}"
+                        on_grid(&kept, step),
+                        "{name} dev {dev} step {step}: off grid"
                     );
+                    assert_eq!(kept.first().unwrap().0, data[0].0);
+                    assert_eq!(kept.last().unwrap().0, data.last().unwrap().0);
+                    for &(t, v) in &data {
+                        let err = (interpolate(&kept, t) - v).abs();
+                        assert!(
+                            err <= dev + 1e-9,
+                            "{name} dev {dev} step {step}: error {err} at t={t}"
+                        );
+                    }
                 }
             }
         }
@@ -187,6 +276,20 @@ mod tests {
     fn straight_line_keeps_two_points() {
         let line: Vec<Point> = (0..100).map(|i| (i, 2.0 * i as f64)).collect();
         assert_eq!(swinging_door(&line, 0.0, 0.0), vec![(0, 0.0), (99, 198.0)]);
+        assert_eq!(pla(&line, 0.0, 0.0), vec![(0, 0.0), (99, 198.0)]);
+    }
+
+    #[test]
+    fn pla_splits_at_a_jump() {
+        let jump: Vec<Point> = (0..10)
+            .map(|i| (i, if i < 5 { 0.0 } else { 10.0 }))
+            .collect();
+        assert_eq!(
+            pla(&jump, 0.1, 0.1),
+            vec![(0, 0.0), (4, 0.0), (5, 10.0), (9, 10.0)]
+        );
+        assert_eq!(pla(&jump[..1], 0.1, 0.0), vec![(0, 0.0)]);
+        assert!(pla(&[], 0.1, 0.0).is_empty());
     }
 
     #[test]

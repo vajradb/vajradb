@@ -20,7 +20,7 @@ One crate, `vajradb`, split into more when a second piece (the server, the colle
 
 | Module | What it does |
 |---|---|
-| `codec` | Error-bounded compression. Today: swinging door for continuous tags and deadband for step tags, both snapping to a per-tag grid, and an example that measures how many points they keep (`cargo run --example ratio`) |
+| `codec` | Error-bounded compression. Today: swinging door and `pla` (segments that need not connect) for continuous tags and deadband for step tags, all snapping to a per-tag grid, and an example that measures how many points they keep (`cargo run --example ratio`) |
 | `file` | Kept points as Arrow record batches, written to and read from Vortex and Parquet files |
 
 ## Docs
