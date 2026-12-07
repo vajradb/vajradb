@@ -30,7 +30,7 @@ One crate today, `vajradb`. It becomes a workspace with separate binaries (serve
 
 The docs are an [mdBook](https://rust-lang.github.io/mdBook/) built from `docs/` (`mdbook serve` to read them locally).
 
-- [User guide](docs/user/introduction.md): getting started, tags and compression, quality codes, data on disk
+- [User guide](docs/introduction.md): getting started, tags and compression, quality codes, data on disk
 - [Design](docs/design.md): data model, storage, queries, deployment, internal subsystems and scope
 - [Compression](docs/compression.md): the codecs and their error bound, numbers on public datasets, lossless storage, quality codes and open questions
 

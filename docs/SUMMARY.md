@@ -1,6 +1,6 @@
 # Summary
 
-[Introduction](user/introduction.md)
+[Introduction](introduction.md)
 
 # User guide
 

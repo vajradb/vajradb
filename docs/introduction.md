@@ -22,8 +22,8 @@ Nothing here is ready to store real plant data yet. This guide describes what wo
 
 ## Where to go next
 
-- [Getting started](getting-started.md): build VajraDB and measure compression on your own data.
-- [Tags and compression](tags.md): how the error bound works and which codec to use.
-- [Quality codes](quality.md): how good, uncertain and bad readings are stored.
-- [Data on disk](data-on-disk.md): the files VajraDB writes and how to read them with other tools.
-- The [design](../design.md) and [compression](../compression.md) chapters explain the decisions behind all of this, with measurements.
+- [Getting started](user/getting-started.md): build VajraDB and measure compression on your own data.
+- [Tags and compression](user/tags.md): how the error bound works and which codec to use.
+- [Quality codes](user/quality.md): how good, uncertain and bad readings are stored.
+- [Data on disk](user/data-on-disk.md): the files VajraDB writes and how to read them with other tools.
+- The [design](design.md) and [compression](compression.md) chapters explain the decisions behind all of this, with measurements.
