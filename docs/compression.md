@@ -2,6 +2,8 @@
 
 What the `codec` module does today, the guarantee it gives, and the questions still open.
 
+Every codec is streaming (`SwingingDoor`, `Pla`, `Deadband`): `push` takes one point and appends any point that is now final, and `finish` ends a block. The functions named below run one over a slice. A codec never revises a point it has emitted, so the snapshot can log and serve them at once.
+
 ## Continuous tags: swinging door with a strict bound
 
 `codec::swinging_door(points, dev, step)` keeps only the points needed so that linear interpolation between kept points is within `dev` of every input value.

@@ -79,7 +79,7 @@ Points flow from `api` to `snapshot`, which logs them, updates the current value
 - **One process, not one per subsystem.** Established historians often run each subsystem as its own service, talking over IPC. VajraDB keeps them in the server process as modules of the `vajradb` library, calling each other directly or through channels where work is asynchronous (sealing). Separate processes are kept for where isolation pays: the collectors (see Deployment).
 - **No trait or crate per subsystem** until a second implementation needs one. The boundaries still allow moving a subsystem into its own crate or process later.
 - **Other subsystems such historians have are not needed.** Logging replaces the message log; sealed files are immutable, so backup is copying files; totalizers, batch and licensing are out of scope.
-- **Codecs run streaming.** As in established historians, compression happens in the snapshot, one point at a time, so each codec has a streaming form: per-tag state that takes a point and returns any points now final. The slice functions in `codec` stay as the reference the streaming forms are tested against.
+- **Codecs run streaming.** As in established historians, compression happens in the snapshot, one point at a time, so each codec is streaming: per-tag state that takes a point and returns any points now final, plus a call that ends a block. The slice functions in `codec` run the same code over a slice.
 
 ## Scope
 

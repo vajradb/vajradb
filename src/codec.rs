@@ -4,6 +4,10 @@
 //! within `dev` of every original point. [`deadband`] is for step tags: holding each kept
 //! value until the next one stays within `dev`. All snap stored values to multiples of
 //! `step`, so they can later be stored as whole numbers `value / step`.
+//!
+//! Each codec is a streaming struct ([`SwingingDoor`], [`Pla`], [`Deadband`]): `push` takes
+//! one point and appends any point now final, `finish` appends the rest. The functions of
+//! the same names run one over a slice.
 
 /// One sample: timestamp (any integer unit, strictly increasing) and value.
 pub type Point = (i64, f64);
@@ -34,45 +38,91 @@ fn check(dev: f64, step: f64) {
     );
 }
 
-/// Swinging door trending. Returns the points to store; linear interpolation between
-/// them reproduces every input value to within `dev`. Stored values are multiples of
-/// `step` (0 = no snapping), and a point is always stored at the first and last timestamp.
+/// Runs a streaming codec over a slice: every point through `push`, then `finish`.
+fn run<C>(
+    points: &[Point],
+    mut codec: C,
+    push: fn(&mut C, Point, &mut Vec<Point>),
+    finish: fn(C, &mut Vec<Point>),
+) -> Vec<Point> {
+    let mut out = Vec::new();
+    for &p in points {
+        push(&mut codec, p, &mut out);
+    }
+    finish(codec, &mut out);
+    out
+}
+
+/// Swinging door trending over a slice: the points to store. See [`SwingingDoor`].
+pub fn swinging_door(points: &[Point], dev: f64, step: f64) -> Vec<Point> {
+    run(
+        points,
+        SwingingDoor::new(dev, step),
+        SwingingDoor::push,
+        SwingingDoor::finish,
+    )
+}
+
+/// Swinging door trending, one point at a time. Linear interpolation between the stored
+/// points reproduces every input value to within `dev`. Stored values are multiples of `step`
+/// (0 = no snapping), and a point is always stored at the first and last timestamp.
 ///
 /// Unlike classic swinging door, which stores the raw value where the doors close (and can
 /// then miss an earlier point by up to 3 × `dev`), each stored point lies on a line inside
 /// every error band of its segment, so the bound holds. The doors use `dev - step / 2`:
 /// each segment starts at an exact stored point and only its end moves when snapped, by at
 /// most `step / 2`.
-///
-/// Panics if timestamps are not strictly increasing, or `dev` or `step` is out of range.
-pub fn swinging_door(points: &[Point], dev: f64, step: f64) -> Vec<Point> {
-    check(dev, step);
-    let Some(&first) = points.first() else {
-        return Vec::new();
-    };
-    let dev = dev - step / 2.0;
-    let mut anchor = (first.0, snap(first.1, step));
-    let mut kept = vec![anchor];
-    let (mut upper, mut lower) = (f64::INFINITY, f64::NEG_INFINITY);
-    let mut prev = first;
+pub struct SwingingDoor {
+    dev: f64,
+    step: f64,
+    /// The last stored point, the doors' slopes from it, and the last point seen.
+    state: Option<(Point, f64, f64, Point)>,
+}
 
-    for &p in &points[1..] {
-        assert!(p.0 > prev.0, "timestamps must be strictly increasing");
-        let (up, lo) = doors(anchor, p, dev);
-        if lower.max(lo) > upper.min(up) {
-            // p can't join this segment: end it at prev, on a line inside every band so far.
-            anchor = on_line(anchor, prev.0, lower, upper, step);
-            kept.push(anchor);
-            (upper, lower) = doors(anchor, p, dev);
-        } else {
-            (upper, lower) = (upper.min(up), lower.max(lo));
+impl SwingingDoor {
+    /// Panics if `dev` or `step` is out of range.
+    pub fn new(dev: f64, step: f64) -> Self {
+        check(dev, step);
+        let dev = dev - step / 2.0;
+        Self {
+            dev,
+            step,
+            state: None,
         }
-        prev = p;
     }
-    if prev.0 != anchor.0 {
-        kept.push(on_line(anchor, prev.0, lower, upper, step));
+
+    /// Takes the next point and appends to `out` any point now final: the first point, or
+    /// the end of a segment that `p` can't join. Panics if `p` is not after the last point.
+    pub fn push(&mut self, p: Point, out: &mut Vec<Point>) {
+        let Some((anchor, upper, lower, prev)) = self.state else {
+            let anchor = (p.0, snap(p.1, self.step));
+            out.push(anchor);
+            self.state = Some((anchor, f64::INFINITY, f64::NEG_INFINITY, p));
+            return;
+        };
+        assert!(p.0 > prev.0, "timestamps must be strictly increasing");
+        let (up, lo) = doors(anchor, p, self.dev);
+        self.state = Some(if lower.max(lo) > upper.min(up) {
+            // p can't join this segment: end it at prev, on a line inside every band so far.
+            let end = on_line(anchor, prev.0, lower, upper, self.step);
+            out.push(end);
+            let (up, lo) = doors(end, p, self.dev);
+            (end, up, lo, p)
+        } else {
+            (anchor, upper.min(up), lower.max(lo), p)
+        });
     }
-    kept
+}
+
+impl SwingingDoor {
+    /// Appends the last point to store, ending the series (or a block).
+    pub fn finish(self, out: &mut Vec<Point>) {
+        if let Some((anchor, upper, lower, prev)) = self.state
+            && prev.0 != anchor.0
+        {
+            out.push(on_line(anchor, prev.0, lower, upper, self.step));
+        }
+    }
 }
 
 /// The point at time `t` on the line from `a` with the middle slope between the doors,
@@ -90,72 +140,109 @@ fn doors(a: Point, p: Point, dev: f64) -> (f64, f64) {
     ((p.1 + dev - a.1) / dt, (p.1 - dev - a.1) / dt)
 }
 
-/// Optimal piecewise linear approximation with segments that need not connect: the fewest
-/// segments such that each passes within `dev` of every point it covers (O'Rourke 1981; the
-/// optimal streaming PLA of Luo and Yi, ICDE 2015). Each segment is stored as its two end
-/// points, so [`interpolate`] reads it back; between segments it joins consecutive samples,
-/// where there is nothing to bound. Stored values are multiples of `step` (0 = no snapping),
-/// and a point is always stored at the first and last timestamp.
+/// Segments that need not connect, over a slice: the points to store. See [`Pla`].
+pub fn pla(points: &[Point], dev: f64, step: f64) -> Vec<Point> {
+    run(points, Pla::new(dev, step), Pla::push, Pla::finish)
+}
+
+/// Optimal piecewise linear approximation with segments that need not connect, one point at
+/// a time: the fewest segments such that each passes within `dev` of every point it covers
+/// (O'Rourke 1981; the optimal streaming PLA of Luo and Yi, ICDE 2015). Each segment is
+/// stored as its two end points, so [`interpolate`] reads it back; between segments it joins
+/// consecutive samples, where there is nothing to bound. Stored values are multiples of
+/// `step` (0 = no snapping), and a point is always stored at the first and last timestamp.
 ///
 /// Segments are fitted with `dev - step / 2` and both ends are then snapped, each moving by at
 /// most `step / 2`, so the total error stays within `dev`.
-///
-/// Panics if timestamps are not strictly increasing, or `dev` or `step` is out of range.
-pub fn pla(points: &[Point], dev: f64, step: f64) -> Vec<Point> {
-    check(dev, step);
-    let dev = dev - step / 2.0;
-    let mut kept = Vec::new();
-    let mut start = 0;
-    while start < points.len() {
-        let t0 = points[start].0;
-        let Some(&p1) = points.get(start + 1) else {
-            kept.push((t0, snap(points[start].1, step)));
-            break;
+pub struct Pla {
+    dev: f64,
+    step: f64,
+    /// The open segment: its first point, its last point, and the feasible lines
+    /// `v = b + a * (t - t0)` as a convex polygon of (a, b), empty while it has one point.
+    seg: Option<(Point, Point, Polygon)>,
+}
+
+impl Pla {
+    /// Panics if `dev` or `step` is out of range.
+    pub fn new(dev: f64, step: f64) -> Self {
+        check(dev, step);
+        let dev = dev - step / 2.0;
+        Self {
+            dev,
+            step,
+            seg: None,
+        }
+    }
+
+    /// Takes the next point and appends to `out` the two ends of the open segment if `p`
+    /// can't join it. Panics if `p` is not after the last point.
+    pub fn push(&mut self, p: Point, out: &mut Vec<Point>) {
+        let dev = self.dev;
+        let Some((first, last, poly)) = &mut self.seg else {
+            self.seg = Some((p, p, Vec::new()));
+            return;
         };
-        assert!(p1.0 > t0, "timestamps must be strictly increasing");
-        // Feasible lines v = b + a * (t - t0) as a convex polygon of (a, b): the first two
-        // points' bands give a parallelogram, each further point clips it to its band.
-        let (v0, v1, dt) = (points[start].1, p1.1, (p1.0 - t0) as f64);
-        let mut poly = vec![
-            ((v1 - v0) / dt, v0 - dev),
-            ((v1 + 2.0 * dev - v0) / dt, v0 - dev),
-            ((v1 - v0) / dt, v0 + dev),
-            ((v1 - 2.0 * dev - v0) / dt, v0 + dev),
-        ];
-        let mut end = start + 1;
-        while let Some(&(t, v)) = points.get(end + 1) {
-            assert!(t > points[end].0, "timestamps must be strictly increasing");
-            let dt = (t - t0) as f64;
-            let tol = 1e-12 * v.abs().max(1.0);
-            let clipped = clip(
-                &clip(&poly, dt, v + dev + tol, 1.0),
-                dt,
-                -(v - dev - tol),
-                -1.0,
-            );
-            if clipped.is_empty() {
-                break;
-            }
-            poly = clipped;
-            end += 1;
+        assert!(p.0 > last.0, "timestamps must be strictly increasing");
+        let (t0, v0) = *first;
+        let dt = (p.0 - t0) as f64;
+        if poly.is_empty() {
+            // The first two points' bands give a parallelogram.
+            let v1 = p.1;
+            *poly = vec![
+                ((v1 - v0) / dt, v0 - dev),
+                ((v1 + 2.0 * dev - v0) / dt, v0 - dev),
+                ((v1 - v0) / dt, v0 + dev),
+                ((v1 - 2.0 * dev - v0) / dt, v0 + dev),
+            ];
+            *last = p;
+            return;
+        }
+        let tol = 1e-12 * p.1.abs().max(1.0);
+        let clipped = clip(
+            &clip(poly, dt, p.1 + dev + tol, 1.0),
+            dt,
+            -(p.1 - dev - tol),
+            -1.0,
+        );
+        if clipped.is_empty() {
+            self.emit(out);
+            self.seg = Some((p, p, Vec::new()));
+        } else {
+            *poly = clipped;
+            *last = p;
+        }
+    }
+
+    /// Appends the ends of the open segment, ending the series (or a block).
+    pub fn finish(mut self, out: &mut Vec<Point>) {
+        self.emit(out);
+    }
+
+    fn emit(&mut self, out: &mut Vec<Point>) {
+        let Some(((t0, v0), (t1, _), poly)) = self.seg.take() else {
+            return;
+        };
+        if poly.is_empty() {
+            out.push((t0, snap(v0, self.step)));
+            return;
         }
         // The centroid of the vertices lies inside the polygon: a line that fits every point.
         let k = poly.len() as f64;
         let (a, b) = poly
             .iter()
             .fold((0.0, 0.0), |s, p| (s.0 + p.0 / k, s.1 + p.1 / k));
-        let t1 = points[end].0;
-        kept.push((t0, snap(b, step)));
-        kept.push((t1, snap(b + a * (t1 - t0) as f64, step)));
-        start = end + 1;
+        out.push((t0, snap(b, self.step)));
+        out.push((t1, snap(b + a * (t1 - t0) as f64, self.step)));
     }
-    kept
 }
+
+/// A convex polygon of lines `(slope, start value)`, as vertices in order.
+type Polygon = Vec<(f64, f64)>;
 
 /// The part of convex polygon `poly` (vertices (a, b), in order) where
 /// `sign * (b + a * dt) <= limit` (Sutherland-Hodgman against one half-plane).
 // ponytail: O(points x vertices); the hull-based O(n) algorithm of Luo and Yi if it gets hot.
-fn clip(poly: &[(f64, f64)], dt: f64, limit: f64, sign: f64) -> Vec<(f64, f64)> {
+fn clip(poly: &[(f64, f64)], dt: f64, limit: f64, sign: f64) -> Polygon {
     let f = |p: (f64, f64)| sign * (p.1 + p.0 * dt) - limit;
     let mut out = Vec::new();
     for (i, &p) in poly.iter().enumerate() {
@@ -172,31 +259,69 @@ fn clip(poly: &[(f64, f64)], dt: f64, limit: f64, sign: f64) -> Vec<(f64, f64)> 
     out
 }
 
-/// Deadband for step tags (setpoints, states). Stores a point when the value moves more
-/// than `dev` from the last stored value; holding each stored value until the next one
-/// ([`hold`]) reproduces every input to within `dev`. Stored values are multiples of `step`
-/// (0 = no snapping), and a point is always stored at the first and last timestamp.
-///
-/// Panics if timestamps are not strictly increasing, or `dev` or `step` is out of range.
+/// Deadband over a slice: the points to store. See [`Deadband`].
 pub fn deadband(points: &[Point], dev: f64, step: f64) -> Vec<Point> {
-    check(dev, step);
-    let Some(&first) = points.first() else {
-        return Vec::new();
-    };
-    let mut kept = vec![(first.0, snap(first.1, step))];
-    let mut prev_t = first.0;
-    for &(t, v) in &points[1..] {
-        assert!(t > prev_t, "timestamps must be strictly increasing");
-        if (v - kept.last().unwrap().1).abs() > dev {
-            kept.push((t, snap(v, step)));
+    run(
+        points,
+        Deadband::new(dev, step),
+        Deadband::push,
+        Deadband::finish,
+    )
+}
+
+/// Deadband for step tags (setpoints, states), one point at a time. Stores a point when the
+/// value moves more than `dev` from the last stored value; holding each stored value until
+/// the next one ([`hold`]) reproduces every input to within `dev`. Stored values are
+/// multiples of `step` (0 = no snapping), and a point is always stored at the first and last
+/// timestamp.
+pub struct Deadband {
+    dev: f64,
+    step: f64,
+    /// The last stored point and the last timestamp seen.
+    state: Option<(Point, i64)>,
+}
+
+impl Deadband {
+    /// Panics if `dev` or `step` is out of range.
+    pub fn new(dev: f64, step: f64) -> Self {
+        check(dev, step);
+        Self {
+            dev,
+            step,
+            state: None,
         }
-        prev_t = t;
     }
-    let held = kept.last().unwrap().1;
-    if kept.last().unwrap().0 != prev_t {
-        kept.push((prev_t, held));
+
+    /// Takes the next point and appends it to `out`, snapped, if it is the first or has moved
+    /// more than `dev` from the last stored value. Panics if `p` is not after the last point.
+    pub fn push(&mut self, (t, v): Point, out: &mut Vec<Point>) {
+        let kept = match self.state {
+            None => None,
+            Some((kept, prev_t)) => {
+                assert!(t > prev_t, "timestamps must be strictly increasing");
+                Some(kept)
+            }
+        };
+        let kept = match kept {
+            Some(kept) if (v - kept.1).abs() <= self.dev => kept,
+            _ => {
+                let p = (t, snap(v, self.step));
+                out.push(p);
+                p
+            }
+        };
+        self.state = Some((kept, t));
     }
-    kept
+
+    /// Appends the held value at the last timestamp, if not already stored, ending the series
+    /// (or a block).
+    pub fn finish(self, out: &mut Vec<Point>) {
+        if let Some((kept, prev_t)) = self.state
+            && kept.0 != prev_t
+        {
+            out.push((prev_t, kept.1));
+        }
+    }
 }
 
 /// Linear interpolation of `kept` at time `t` (inside its range).
@@ -290,6 +415,32 @@ mod tests {
         );
         assert_eq!(pla(&jump[..1], 0.1, 0.0), vec![(0, 0.0)]);
         assert!(pla(&[], 0.1, 0.0).is_empty());
+    }
+
+    #[test]
+    fn push_emits_points_as_soon_as_final() {
+        // Flat at 0 until t = 4, then 10: pushing t = 5 makes the first segment final.
+        let jump: Vec<Point> = (0..10)
+            .map(|i| (i, if i < 5 { 0.0 } else { 10.0 }))
+            .collect();
+        let (dev, step) = (0.1, 0.1);
+        let (mut door, mut line, mut band) = (
+            SwingingDoor::new(dev, step),
+            Pla::new(dev, step),
+            Deadband::new(dev, step),
+        );
+        let (mut d, mut l, mut b) = (Vec::new(), Vec::new(), Vec::new());
+        for &p in &jump[..6] {
+            door.push(p, &mut d);
+            line.push(p, &mut l);
+            band.push(p, &mut b);
+        }
+        assert_eq!(d, vec![(0, 0.0), (4, 0.0)]);
+        assert_eq!(l, vec![(0, 0.0), (4, 0.0)]);
+        assert_eq!(b, vec![(0, 0.0), (5, 10.0)]);
+        // A block ends with finish; a fresh codec starts the next one.
+        door.finish(&mut d);
+        assert_eq!(d.last(), Some(&(5, 10.0)));
     }
 
     #[test]
