@@ -1,0 +1,40 @@
+# Data on disk
+
+VajraDB keeps recent readings in a write-ahead log and seals them periodically into immutable files. All of it lives in one directory:
+
+```text
+data/
+  snapshot/wal                      recent readings, not yet sealed
+  archive/<hash>.vortex             one file per seal, all tags
+  archive/<hash>.summary.vortex     per-tag summaries of that file
+```
+
+## The write-ahead log
+
+Every write is appended to `snapshot/wal` and synced to disk before it is acknowledged, so an acknowledged reading survives a crash or power loss. On restart VajraDB replays the log. After each seal the log is emptied. It is VajraDB's own binary format and not meant to be read by other tools.
+
+## Archive files
+
+Sealed data is stored in [Vortex](https://github.com/vortex-data/vortex), an open columnar format. Each data file holds every tag's block from one seal:
+
+| Column | Type | Content |
+|---|---|---|
+| `tag` | text | Tag name |
+| `t` | 64-bit integer | Timestamp |
+| `v` | 64-bit integer | The value as a whole number (see below) |
+| `q` | 32-bit unsigned integer | [Quality code](quality.md) |
+
+To keep files small, values are stored as whole numbers and decoded with the tag's row in the summary file:
+
+- If `step` is above 0, the value is `v × step`.
+- Otherwise the tag is lossless: if `decimals` is 0 or more, the value is `v / 10^decimals`; if it is -1, `v` holds the raw bits of a 64-bit float.
+
+The summary file also gives, per tag, the first and last reading, the minimum and maximum, and the time-weighted integral with the time it covers.
+
+Files are never modified after they are written, which makes backup a matter of copying them.
+
+## Reading the files with DuckDB
+
+The [design](../design.md#storage) chapter gives a DuckDB view, `points`, that joins each data file with its summary and returns plain `(tag, t, value, quality)`. It has not been tested against DuckDB yet, and it cannot decode lossless blocks stored as raw bits. The planned `vajradb-cli export` command will write any tag as plain Parquet or CSV with no such gap.
+
+The file format is an implementation detail: VajraDB may change formats in the future, keeping old files readable. For anything long-lived, prefer the server's query API or the export command over reading the files directly.

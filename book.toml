@@ -1,0 +1,10 @@
+[book]
+title = "VajraDB"
+src = "docs"
+
+[build]
+build-dir = "target/book"
+
+[output.html]
+git-repository-url = "https://github.com/vajradb/vajradb"
+edit-url-template = "https://github.com/vajradb/vajradb/edit/main/{path}"

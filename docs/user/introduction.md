@@ -1,0 +1,29 @@
+# VajraDB
+
+VajraDB is an open-source time-series historian for industrial data: readings from sensors, PLCs and plant systems, stored one series per tag, small on disk, with a guaranteed error.
+
+Each tag says how far a stored value may stray from what the sensor reported. VajraDB keeps only the points it needs to stay within that bound, stores what is left in open columnar files ([Vortex](https://github.com/vortex-data/vortex)), and keeps each reading's quality code alongside it. Tags that need every reading are stored losslessly, bit for bit.
+
+## Status
+
+VajraDB is early. What exists today is a Rust library:
+
+| Part | State |
+|---|---|
+| Compression codecs (swinging door, optimal line segments, deadband, lossless) | Built |
+| Write-ahead log, crash recovery, quality codes | Built |
+| Archive files with per-tag summaries | Built |
+| Catalog of tags and their settings | Planned |
+| Historian server with an HTTP query API | Planned |
+| MQTT and OPC UA collectors | Planned |
+| SQL over Arrow Flight SQL, command-line tool | Planned |
+
+Nothing here is ready to store real plant data yet. This guide describes what works now and marks what is planned.
+
+## Where to go next
+
+- [Getting started](getting-started.md): build VajraDB and measure compression on your own data.
+- [Tags and compression](tags.md): how the error bound works and which codec to use.
+- [Quality codes](quality.md): how good, uncertain and bad readings are stored.
+- [Data on disk](data-on-disk.md): the files VajraDB writes and how to read them with other tools.
+- The [design](../design.md) and [compression](../compression.md) chapters explain the decisions behind all of this, with measurements.

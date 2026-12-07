@@ -1,0 +1,36 @@
+name: Docs
+
+on:
+  push:
+    branches: [main]
+    paths: [docs/**, assets/**, book.toml, .github/workflows/docs.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: mdbook
+      - run: mdbook build
+      # The landing site (vajradb.github.io) loads the logo from here, so it lives only in this repo.
+      - run: cp -r assets target/book/assets
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: target/book
+      - id: deployment
+        uses: actions/deploy-pages@v4

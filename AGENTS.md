@@ -19,7 +19,8 @@ Read before changing anything non-trivial:
 - `src/archive.rs`: the archive subsystem: one Vortex data file per seal (`tag`, `t`, `v` as whole numbers, `q`) plus a summary file per data file (decoding, row range, count, first, last, min, max, time-weighted integral per tag), written atomically and named by content hash so re-delivered blocks are no-ops.
 - `examples/ratio.rs`: points kept and bytes per point at each error bound, on a synthetic signal or a CSV file.
 - `scripts/public-datasets.sh`: downloads the public datasets (cached in `target/datasets`) and runs the ratio example on each.
-- `docs/`: design and compression docs; `docs/design.md` describes the binaries planned around this crate (Deployment) and the subsystems inside the server (Internals). `assets/`: logos (generated SVGs, PNGs rendered with `rsvg-convert`).
+- `book.toml`, `docs/SUMMARY.md`: the docs as an mdBook, published to vajradb.github.io/vajradb/ by `.github/workflows/docs.yml` together with `assets/` (the landing site at vajradb.github.io loads the logo from there). A new page in `docs/` goes in `SUMMARY.md`.
+- `docs/`: an mdBook (`book.toml` at the root, `docs/SUMMARY.md` lists the chapters): the user guide in `docs/user/`, and the design and compression docs; `docs/design.md` describes the binaries planned around this crate (Deployment) and the subsystems inside the server (Internals). `assets/`: logos (generated SVGs, PNGs rendered with `rsvg-convert`).
 
 ## Commands
 
@@ -43,7 +44,7 @@ cargo test
 - **Keep the file format replaceable.** Only `src/file.rs` may call Vortex or Parquet APIs; other modules work with Arrow record batches. Don't make a query depend on a format-specific feature without an Arrow fallback. See "The file format is an implementation detail" in docs/design.md.
 - **Keep it simple.** No abstraction until a second use needs it. No new dependency for what a few lines can do; a dependency that a design decision calls for (for example Vortex or Parquet, see docs/design.md) is fine.
 - **Document guarantees.** Public items say what they guarantee and when they panic.
-- **Every behaviour change has a test**, and updates `docs/` and the README when it changes what they say.
+- **Every behaviour change has a test**, and updates `docs/` (the user guide too, when users would notice) and the README when it changes what they say. A new page goes in `docs/SUMMARY.md`.
 - **Decisions go in the docs.** A design decision is recorded in `docs/design.md` or `docs/compression.md`, not only in an issue or a commit.
 
 ## Commits and issues
