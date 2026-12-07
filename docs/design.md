@@ -14,7 +14,7 @@ This document describes where the design is heading. Most of it is not built yet
 
 1. **Collector**: exception reporting drops readings within a deadband of the last one sent.
 2. **Archive**: error-bounded lossy compression, with stored values snapped to a per-tag grid. Today: the Swing filter for continuous tags and deadband for step tags. Next: segments that need not connect (Slide filter, optimal PLA), then merging similar segments (Sim-Piece, Mix-Piece). Tags in `lossless` mode skip this stage.
-3. **Lossless encoding** of what is left, by the file format rather than hand-written code: timestamps and grid-step values are integers, and Vortex's compact preset encodes numbers with Pco (pcodec), which also covers lossless tags' floats; quality codes are run-length encoded. See Storage.
+3. **Lossless encoding** of what is left, by the file format rather than hand-written code: timestamps and values are stored as integers (grid steps for bounded tags, the data's own decimals for lossless ones), and Vortex's compact preset encodes them with Pco (pcodec); quality codes are run-length encoded. See Storage.
 
 Results are reported as **bytes per point at a stated error bound**, on public benchmark datasets (so numbers sit next to published ones) and on real plant data. The reference point is Gorilla's ~1.37 bytes per point, lossless, on Facebook's monitoring data.
 

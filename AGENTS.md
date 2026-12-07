@@ -14,7 +14,7 @@ Read before changing anything non-trivial:
 
 - `src/lib.rs`: crate root. One crate, `vajradb`; split into more only when a second piece (server, collectors) arrives.
 - `src/codec.rs`: error-bounded compression: `swinging_door` (Swing filter) and `pla` (optimal disjoint segments) for continuous tags, `deadband` (step tags), `default_step`, readers `interpolate` and `hold`, and the `synthetic` test signal. Unit tests live at the bottom.
-- `src/file.rs`: kept points as Arrow record batches (`t` Int64; `v` Int64 grid steps, or Float64 when step is 0) written to and read from Vortex and Parquet, synchronously (Vortex runs on a `SingleThreadRuntime`). The step is a per-tag setting, not stored in the file.
+- `src/file.rs`: kept points as Arrow record batches (`t` Int64; `v` Int64 grid steps, or with step 0 stored exactly: Int64 at the data's own decimals, or Float64) written to and read from Vortex and Parquet, synchronously (Vortex runs on a `SingleThreadRuntime`). The step is a per-tag setting, not stored in the file.
 - `examples/ratio.rs`: points kept and bytes per point at each error bound, on a synthetic signal or a CSV file.
 - `scripts/public-datasets.sh`: downloads the public datasets (cached in `target/datasets`) and runs the ratio example on each.
 - `docs/`: design and compression docs. `assets/`: logos (generated SVGs, PNGs rendered with `rsvg-convert`).

@@ -1,5 +1,5 @@
 //! Points kept and bytes per point at each deviation, for each codec. Panics if any codec
-//! misses an input by more than the deviation.
+//! misses an input by more than the deviation, or if lossless storage changes a value.
 //!
 //! ```sh
 //! cargo run --release --example ratio              # synthetic noisy sine
@@ -13,7 +13,9 @@
 use vajradb::codec::{
     Point, deadband, default_step, hold, interpolate, pla, swinging_door, synthetic,
 };
-use vajradb::file::{points_from_csv, to_batch, write_parquet, write_vortex};
+use vajradb::file::{
+    from_batch, points_from_csv, read_vortex, to_batch, write_parquet, write_vortex,
+};
 
 fn main() {
     let (data, devs) = match std::env::args().nth(1) {
@@ -53,7 +55,15 @@ fn main() {
         "{:>10}  {:>8}  {:>8}  {:>6}  {:>8}  {:>6}  {:>8}  {:>6}  {:>7}",
         "dev", "step", "door", "B/pt", "pla", "B/pt", "deadband", "B/pt", "parquet"
     );
-    let lossless = to_batch(&data, 0.0);
+    // Lossless: step 0 must give back every value bit for bit.
+    let lossless = write_vortex(&to_batch(&data, 0.0)).expect("vortex write");
+    let back = from_batch(&read_vortex(lossless.clone()).expect("vortex read"), 0.0).unwrap();
+    assert!(
+        back.iter()
+            .zip(&data)
+            .all(|(b, d)| b.0 == d.0 && b.1.to_bits() == d.1.to_bits()),
+        "lossless round trip changed a value"
+    );
     let parquet = |kept: &[Point], step| {
         write_parquet(&to_batch(kept, step))
             .expect("parquet write")
@@ -65,7 +75,7 @@ fn main() {
         "lossless",
         "-",
         data.len(),
-        write_vortex(&lossless).expect("vortex write").len() as f64 / n,
+        lossless.len() as f64 / n,
         "",
         "",
         "",

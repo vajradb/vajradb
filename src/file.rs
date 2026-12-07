@@ -1,10 +1,12 @@
 //! Kept points as Arrow record batches, written to and read from Vortex and Parquet files.
 //!
-//! A batch has two columns: `t` (Int64 timestamps) and `v`. When a tag has a grid step, `v`
-//! holds whole numbers of steps (Int64), so the file format packs it as integers; with step 0
-//! (no snapping, or lossless tags) `v` holds the raw values (Float64). The file formats do the
-//! encoding: Vortex with its compact preset (Pco for numbers), Parquet with its own encodings
-//! and zstd.
+//! A batch has columns `t` (Int64 timestamps) and `v`. When a tag has a grid step, `v` holds
+//! whole numbers of steps (Int64), so the file format packs it as integers. With step 0 (no
+//! snapping, as for lossless tags) values are stored exactly: as whole numbers `v * 10^d` with
+//! the fewest decimals `d` that give every value back bit for bit, plus a constant `decimals`
+//! column holding `d`, or as raw Float64 when no such `d` exists. The file formats do the
+//! rest: Vortex with its compact preset (Pco for numbers), Parquet with its own encodings and
+//! zstd.
 //!
 //! The step is not stored in the file: it is a per-tag setting, passed back in on read.
 
@@ -32,24 +34,48 @@ use crate::codec::Point;
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 /// The points as a record batch. With `step > 0`, values must already be multiples of `step`
-/// (as the codecs store them); they are stored as `round(v / step)`.
+/// (as the codecs store them); they are stored as `round(v / step)`. With step 0 they are
+/// stored exactly, any `f64` included: [`from_batch`] gives back the same bits.
 pub fn to_batch(points: &[Point], step: f64) -> RecordBatch {
     let t = Int64Array::from_iter_values(points.iter().map(|p| p.0));
-    let (v, vtype): (Arc<dyn Array>, _) = if step > 0.0 {
-        let k = points.iter().map(|p| (p.1 / step).round() as i64);
-        (Arc::new(Int64Array::from_iter_values(k)), DataType::Int64)
+    let mut fields = vec![Field::new("t", DataType::Int64, false)];
+    let mut columns: Vec<Arc<dyn Array>> = vec![Arc::new(t)];
+    let ints = |k: &mut dyn Iterator<Item = i64>| Arc::new(Int64Array::from_iter_values(k));
+    if step > 0.0 {
+        fields.push(Field::new("v", DataType::Int64, false));
+        columns.push(ints(
+            &mut points.iter().map(|p| (p.1 / step).round() as i64),
+        ));
+    } else if let Some(d) = decimals(points) {
+        let scale = 10f64.powi(d);
+        fields.push(Field::new("v", DataType::Int64, false));
+        columns.push(ints(
+            &mut points.iter().map(|p| (p.1 * scale).round() as i64),
+        ));
+        fields.push(Field::new("decimals", DataType::Int64, false));
+        columns.push(ints(&mut points.iter().map(|_| d as i64)));
     } else {
-        let v = points.iter().map(|p| p.1);
-        (
-            Arc::new(Float64Array::from_iter_values(v)),
-            DataType::Float64,
-        )
-    };
-    let schema = Schema::new(vec![
-        Field::new("t", DataType::Int64, false),
-        Field::new("v", vtype, false),
-    ]);
-    RecordBatch::try_new(Arc::new(schema), vec![Arc::new(t), v]).expect("columns match schema")
+        fields.push(Field::new("v", DataType::Float64, false));
+        columns.push(Arc::new(Float64Array::from_iter_values(
+            points.iter().map(|p| p.1),
+        )));
+    }
+    RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).expect("columns match schema")
+}
+
+/// The fewest decimals `d` (at most 15) such that every value comes back bit for bit from
+/// its whole number `round(v * 10^d)` as [`from_batch`] reads it (so -0.0 never qualifies),
+/// with the whole number below 2^53 so it fits an f64 without loss.
+// ponytail: up to 16 passes over the points; one pass with per-value digits if it shows up.
+fn decimals(points: &[Point]) -> Option<i32> {
+    (0..=15).find(|&d| {
+        let scale = 10f64.powi(d);
+        points.iter().all(|p| {
+            let k = (p.1 * scale).round();
+            k.abs() < 9_007_199_254_740_992.0
+                && ((k as i64) as f64 / scale).to_bits() == p.1.to_bits()
+        })
+    })
 }
 
 /// The points in a batch made by [`to_batch`] with the same `step`.
@@ -58,6 +84,11 @@ pub fn from_batch(batch: &RecordBatch, step: f64) -> Result<Vec<Point>> {
     let v: Vec<f64> = if step > 0.0 {
         let k = column::<Int64Array>(batch, "v")?;
         k.values().iter().map(|&k| k as f64 * step).collect()
+    } else if batch.column_by_name("decimals").is_some() {
+        let k = column::<Int64Array>(batch, "v")?;
+        let d = column::<Int64Array>(batch, "decimals")?;
+        let scale = 10f64.powi(d.values().first().map_or(0, |&d| d as i32));
+        k.values().iter().map(|&k| k as f64 / scale).collect()
     } else {
         column::<Float64Array>(batch, "v")?.values().to_vec()
     };
@@ -199,6 +230,35 @@ mod tests {
                     points,
                     "{name}, step {step}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn step_zero_is_bit_exact() {
+        let bits = |p: &[Point]| p.iter().map(|p| (p.0, p.1.to_bits())).collect::<Vec<_>>();
+        for (values, decimal) in [
+            (vec![100.98582, -0.5, 0.0, 12.0, 3.0e-5], true),
+            (vec![0.1 + 0.2, 1.0], false), // 0.30000000000000004: no short decimal form
+            (vec![-0.0, 1.5], false),      // -0.0 would come back as 0.0
+            (vec![f64::NAN, f64::INFINITY, 1e300], false),
+        ] {
+            let points: Vec<Point> = values
+                .into_iter()
+                .enumerate()
+                .map(|(i, v)| (i as i64, v))
+                .collect();
+            let batch = to_batch(&points, 0.0);
+            assert_eq!(
+                batch.column_by_name("decimals").is_some(),
+                decimal,
+                "{points:?}"
+            );
+            for back in [
+                read_parquet(write_parquet(&batch).unwrap()).unwrap(),
+                read_vortex(write_vortex(&batch).unwrap()).unwrap(),
+            ] {
+                assert_eq!(bits(&from_batch(&back, 0.0).unwrap()), bits(&points));
             }
         }
     }

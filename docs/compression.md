@@ -52,7 +52,7 @@ What they show:
 - **`pla` is 2.7x smaller than swinging door at dev 0.1**, where the noise band is about the noise width and connected segments keep breaking; at dev 0.01 it is slightly larger.
 - **Snapping to a grid pays off more than dropping points at tight bounds.** At dev 0.01 the door keeps 87% of the points, but storing them as whole grid steps still brings Vortex from 5.7 to 1.0 bytes per point.
 - **Vortex's compact preset beats Parquet with zstd** at every bound, by up to 5.6x. With Vortex's default preset (FastLanes bit-packing, no Pco), Vortex was 1.06 bytes per point at dev 0.1 and lost to Parquet at dev 0.2 and above.
-- **The lossless row is a worst case.** The synthetic values carry random noise in every bit of the mantissa, so nothing compresses them much. Real sensor values have a few decimal digits and should do far better (ALP and Pco target exactly that).
+- **The lossless row is a worst case.** The synthetic values carry random noise in every bit of the mantissa, so nothing compresses them much. Real sensor values have a few decimal digits and do far better (see Public datasets and Lossless storage).
 - **Fixed cost per file:** an empty Vortex file is about 1.6 KB, an empty Parquet file about 0.35 KB. At these sizes that is over a third of the smallest Vortex output (dev 1.0), so a file should hold many points or many tags.
 
 These are on synthetic data and say little about real plants. A sine is a continuous signal, so the deadband column only shows what it would cost to treat it as a step tag.
@@ -63,17 +63,17 @@ These are on synthetic data and say little about real plants. A sine is a contin
 
 | dataset | points | lossless | 0.1% | 0.5% | 1% | 2% | 5% |
 |---|---|---|---|---|---|---|---|
-| Cricket | 702,000 | 3.928 | 1.035 / 1.068 | 0.455 / 0.438 | 0.300 / 0.270 | 0.150 / 0.126 | 0.074 / 0.054 |
-| FaceFour | 39,200 | 2.622 | 0.959 / 0.971 | 0.720 / 0.721 | 0.623 / 0.615 | 0.458 / 0.445 | 0.216 / 0.217 |
-| Lightning | 122,694 | 3.470 | 0.859 / 0.867 | 0.380 / 0.349 | 0.258 / 0.225 | 0.135 / 0.111 | 0.066 / 0.052 |
-| MoteStrain | 106,848 | 3.632 | 0.885 / 0.925 | 0.424 / 0.437 | 0.316 / 0.336 | 0.245 / 0.252 | 0.138 / 0.125 |
-| Wafer | 1,088,928 | 1.854 | 0.333 / 0.320 | 0.166 / 0.159 | 0.135 / 0.136 | 0.114 / 0.118 | 0.073 / 0.065 |
+| Cricket | 702,000 | 3.524 | 1.035 / 1.068 | 0.455 / 0.438 | 0.300 / 0.270 | 0.150 / 0.126 | 0.074 / 0.054 |
+| FaceFour | 39,200 | 2.268 | 0.959 / 0.971 | 0.720 / 0.721 | 0.623 / 0.615 | 0.458 / 0.445 | 0.216 / 0.217 |
+| Lightning | 122,694 | 3.183 | 0.859 / 0.867 | 0.380 / 0.349 | 0.258 / 0.225 | 0.135 / 0.111 | 0.066 / 0.052 |
+| MoteStrain | 106,848 | 3.427 | 0.885 / 0.925 | 0.424 / 0.437 | 0.316 / 0.336 | 0.245 / 0.252 | 0.138 / 0.125 |
+| Wafer | 1,088,928 | 1.352 | 0.333 / 0.320 | 0.166 / 0.159 | 0.135 / 0.136 | 0.114 / 0.118 | 0.073 / 0.065 |
 | WindSpeed | 4,119,081 | 0.955 | **0.965** / **1.003** | 0.790 / 0.814 | 0.639 / 0.640 | 0.336 / 0.303 | 0.144 / 0.078 |
-| WindDirection | 1,169,510 | 1.604 | 1.555 / 1.571 | 1.053 / 1.076 | 0.938 / 0.958 | 0.534 / 0.517 | 0.336 / 0.282 |
-| Pressure | 12,098,677 | 0.359 | 0.075 / 0.048 | 0.015 / 0.007 | 0.008 / 0.003 | 0.005 / 0.001 | 0.001 / 0.001 |
+| WindDirection | 1,169,510 | 1.603 | 1.555 / 1.571 | 1.053 / 1.076 | 0.938 / 0.958 | 0.534 / 0.517 | 0.336 / 0.282 |
+| Pressure | 12,098,677 | 0.188 | 0.075 / 0.048 | 0.015 / 0.007 | 0.008 / 0.003 | 0.005 / 0.001 | 0.001 / 0.001 |
 
 What they show:
-- **Bounded storage wins on the UCR series**, by 2.7x to 5.6x at 0.1% of the range and 12x to 53x at 5%. Their values are 32-bit floats with many significant digits, so lossless storage has little to work with.
+- **Bounded storage wins on the UCR series**, by 2.4x to 4.1x at 0.1% of the range and 10x to 48x at 5% (swinging door). Their values are 32-bit floats printed with 12 to 14 decimals, so lossless storage has little to work with.
 - **Neither line codec wins everywhere.** `pla` is smaller at 5% on six series (up to 1.8x on WindSpeed) and on Pressure up to 2%, by 1.5x or more; swinging door is smaller at 0.1% on six series, by up to 5%, and up to 6% at 1% (MoteStrain).
 - **On the wind series it barely wins, or loses, at tight bounds.** WindSpeed has two decimals: at 0.1% the default step (0.001) is finer than its resolution (0.01), and the bounded file is larger than the lossless one. WindDirection is rough enough that the door keeps 93% of its points. Both are cases for picking the smaller of bounded and lossless storage per block (see Decisions).
 - **Deadband sometimes keeps fewer points than swinging door**: on Pressure, which moves in steps, at every bound, on FaceFour up to 1% and on Wafer from 0.5% up. Both readers meet the bound, so a block could also use whichever codec is smaller.
@@ -81,17 +81,33 @@ What they show:
 
 Sim-Piece and Mix-Piece on the same files and bounds are not measured yet. Their benchmark reports ratios against 8 bytes per point, so bytes per point is 8 divided by their ratio.
 
+## Lossless storage
+
+Values stored without a grid (step 0, as for lossless tags) are kept exactly. `file::to_batch` finds the fewest decimals `d` such that every value comes back bit for bit as the whole number `round(v × 10^d)` divided by `10^d`, and stores those whole numbers as Int64 with `d` in a constant column; when no `d` up to 15 works (noise in every bit, NaN, −0.0), it stores the raw Float64. Vortex then packs the whole numbers with Pco. Vortex bytes per point, lossless, with timestamps:
+
+| dataset | decimals | Float64 | whole numbers |
+|---|---|---|---|
+| Pressure | 5 | 0.359 | 0.188 |
+| Wafer | 12 | 1.854 | 1.352 |
+| FaceFour | 12 | 2.622 | 2.268 |
+| Cricket | 13 | 3.928 | 3.524 |
+| Lightning | 14 | 3.470 | 3.183 |
+| MoteStrain | 13 | 3.632 | 3.427 |
+| WindSpeed, WindDirection, 2-decimal sensor series | 2 | 0.955, 1.604, 0.683 | 0.955, 1.603, 0.678 |
+
+Vortex's own decimal float encoder, ALP, does worse on this data: with Pco for floats excluded so that ALP is chosen, Pressure is 0.398 and Lightning 4.185. The ratio example checks the round trip bit for bit on every file it reads.
+
 ## Decisions
 
-- **Stored values are whole numbers on a per-tag grid**, not arbitrary floats. Values on this path skip ALP, the decimal-aware float encoder; ALP is only for lossless tags.
-- **Encodings come from the file format.** Kept points are written as Arrow batches to Vortex files (Parquet as fallback). VajraDB does not hand-write integer or float encoders.
+- **Stored values are whole numbers**: on the per-tag grid for bounded tags, and at the data's own decimals for lossless ones (falling back to raw floats when there are none). VajraDB does this scaling itself, in a few lines, because it beats both Pco on raw floats and Vortex's ALP (see Lossless storage).
+- **Encodings come from the file format.** Kept points are written as Arrow batches to Vortex files (Parquet as fallback). Beyond scaling values to whole numbers, VajraDB does not hand-write integer or float encoders.
 - **Vortex uses its compact preset**, which encodes numbers with Pco (pcodec) and binary with zstd. It is several times smaller than Vortex's default preset on this data (see Current numbers), at some cost in decoding speed; for stored historian data, size matters more. Revisit if query latency suffers. The `file` module does this: values go in as whole numbers of grid steps (Int64), or as raw Float64 when the step is 0, and come back exactly.
 - **Step tags use deadband**, not swinging door.
-- **A block is stored losslessly when that is smaller than its bounded form.** At bounds close to the data's own resolution there is little to drop, and the kept points' irregular timestamps cost more than the raw, regular ones. Measured with `dev` at 0.1% of the range: on WindSpeed (resolution 0.01) the kept values take 0.905 bytes per point against 0.954 raw, but their timestamps take 0.060 against 0.002, so the bounded block is larger; the 2-decimal sensor series in the same position is 0.738 against 0.683. Writing both and keeping the smaller costs one extra encode per sealed block and makes the stored size never worse than lossless. *(Not built yet.)*
+- **A block is stored losslessly when that is smaller than its bounded form.** At bounds close to the data's own resolution there is little to drop, and the kept points' irregular timestamps cost more than the raw, regular ones. Measured with `dev` at 0.1% of the range: on WindSpeed (resolution 0.01) the kept values take 0.905 bytes per point against 0.954 raw, but their timestamps take 0.060 against 0.002, so the bounded block is larger; the 2-decimal sensor series in the same position is 0.738 against 0.678. Writing both and keeping the smaller costs one extra encode per sealed block and makes the stored size never worse than lossless. *(Not built yet.)*
 - **The default step stays `dev / 4` rounded down to a power of ten.** Setting it to the data's resolution where that is coarser only helped at 0.1% of the range (WindSpeed 0.965 to 0.938, the sensor series 0.738 to 0.691) and changed nothing at wider bounds, too little for detecting resolution from the data. A tag can still set its step to the sensor's resolution, and the lossless fallback covers the rest.
 - **A sealed block of a continuous tag keeps the smaller of swinging door and `pla`.** Neither wins everywhere (see Public datasets), and both are read by interpolation, so the reader does not need to know which one wrote the block. Together with the lossless fallback above, sealing encodes a block three ways and keeps the smallest. *(Not built yet.)*
 - **Deadband is not used for continuous tags, even where it is smaller.** It keeps fewer points than the line codecs on some series, but its held values draw a continuous signal as a staircase. `pla` takes most of that gain on Pressure, though not at 0.1% (deadband 0.043, `pla` 0.048) or on Wafer.
-- **Raw values come from lossless mode, not classic swinging door.** Each tag is either `bounded` (the default) or `lossless`. A lossless tag skips the error-bounded stage and goes straight to lossless encoding. Classic swinging door is not offered: it stores real readings but breaks the bound. *(Not built yet.)*
+- **Raw values come from lossless mode, not classic swinging door.** Each tag is either `bounded` (the default) or `lossless`. A lossless tag skips the error-bounded stage and is written with step 0, which stores every value exactly (see Lossless storage). Classic swinging door is not offered: it stores real readings but breaks the bound. *(The storage side is built; per-tag settings arrive with the storage engine.)*
 
 ## Open questions
 
