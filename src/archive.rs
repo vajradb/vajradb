@@ -1,0 +1,532 @@
+//! The archive subsystem: sealed blocks stored in immutable Vortex files, with a summary per
+//! tag per file.
+//!
+//! Each [`Archive::write`] (one seal) makes one data file holding every tag's block, rows
+//! grouped by tag and ordered by time:
+//!
+//! | column | type | |
+//! |---|---|---|
+//! | `tag` | Utf8 | |
+//! | `t` | Int64 | timestamp |
+//! | `v` | Int64 | the value as a whole number, decoded with the tag's summary |
+//! | `q` | UInt32 | quality, an OPC UA status code |
+//!
+//! `v` is `round(v / step)` for a bounded tag; for a lossless one, `round(v * 10^decimals)`
+//! with the fewest decimals that give every value back bit for bit, or the value's raw bits
+//! (`decimals` = -1) when there are none. A summary file beside it holds, per tag, how to
+//! decode `v`, the tag's rows, and the figures aggregates need without reading the points:
+//! count, first and last point, min and max, and the time-weighted integral with the time it
+//! covers. Bad stretches count in neither min, max nor the integral.
+//!
+//! Files are named by a hash of their contents and written to a temporary name, synced and
+//! renamed, the summary last: a file counts only once its summary exists, and writing the
+//! same blocks again (as the snapshot does after a crash mid-seal) finds them already there.
+
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use arrow_array::{
+    Array, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray, StringViewArray,
+    UInt32Array,
+};
+use twox_hash::XxHash64;
+
+use crate::codec::Point;
+use crate::file::{Result, column, decimals, read_vortex, write_vortex};
+use crate::snapshot::{Block, Quality, is_bad};
+
+/// One tag's block in one data file: how to decode it, and figures for aggregates.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Summary {
+    pub tag: String,
+    /// Grid step (bounded tags) or 0 (lossless, decoded with `decimals`).
+    pub step: f64,
+    /// For lossless tags: decimals of the whole numbers, or -1 for raw bits.
+    pub decimals: i64,
+    /// Read by holding each value (step tags) rather than by linear interpolation.
+    pub hold: bool,
+    /// The tag's rows in the data file.
+    pub offset: usize,
+    pub count: usize,
+    pub first: (Point, Quality),
+    pub last: (Point, Quality),
+    /// Over points that are not Bad; NaN if there are none.
+    pub min: f64,
+    pub max: f64,
+    /// The time-weighted integral of the stored signal, read as `hold` says, over the
+    /// intervals that are not Bad, and the time those intervals cover. An interval between
+    /// two points takes the worse of their qualities (with `hold`, the first point's).
+    pub integral: f64,
+    pub duration: i64,
+}
+
+/// Sealed files in a directory and the summaries of their blocks.
+pub struct Archive {
+    dir: PathBuf,
+    /// Per tag: (data file name, summary), in time order.
+    index: HashMap<String, Vec<(String, Summary)>>,
+}
+
+impl Archive {
+    /// Opens the archive in `dir`, creating it if needed. Data files whose summary was never
+    /// written, and temporary files, are left from a crash mid-write and are removed.
+    pub fn open(dir: &Path) -> Result<Self> {
+        fs::create_dir_all(dir)?;
+        let mut archive = Archive {
+            dir: dir.to_path_buf(),
+            index: HashMap::new(),
+        };
+        let mut names: Vec<String> = fs::read_dir(dir)?
+            .map(|e| Ok(e?.file_name().to_string_lossy().into_owned()))
+            .collect::<Result<_>>()?;
+        names.sort();
+        for name in &names {
+            if let Some(stem) = name.strip_suffix(".summary.vortex") {
+                let summaries = read_summaries(fs::read(dir.join(name))?)?;
+                archive.add(&format!("{stem}.vortex"), summaries);
+            } else if name.ends_with(".tmp")
+                || (name.ends_with(".vortex")
+                    && !names.contains(&name.replace(".vortex", ".summary.vortex")))
+            {
+                fs::remove_file(dir.join(name))?;
+            }
+        }
+        Ok(archive)
+    }
+
+    /// Stores the blocks of one seal as a data file and its summary, and returns once both
+    /// are on disk. Writing blocks the archive already has does nothing.
+    pub fn write(&mut self, blocks: Vec<Block>) -> Result<()> {
+        if blocks.is_empty() {
+            return Ok(());
+        }
+        let name = format!("{:016x}", hash(&blocks));
+        let data_name = format!("{name}.vortex");
+        if self.dir.join(format!("{name}.summary.vortex")).exists() {
+            return Ok(());
+        }
+        let (data, summaries) = encode(&blocks);
+        self.put(&data_name, &write_vortex(&data)?)?;
+        self.put(
+            &format!("{name}.summary.vortex"),
+            &write_vortex(&summary_batch(&summaries))?,
+        )?;
+        // The renames are durable once the directory is synced. Windows can't open a
+        // directory as a file; NTFS journals renames itself.
+        #[cfg(unix)]
+        File::open(&self.dir)?.sync_all()?;
+        self.add(&data_name, summaries);
+        Ok(())
+    }
+
+    /// The summaries of `tag`'s blocks, in time order.
+    pub fn summaries(&self, tag: &str) -> Vec<&Summary> {
+        self.index
+            .get(tag)
+            .map_or_else(Vec::new, |f| f.iter().map(|(_, s)| s).collect())
+    }
+
+    /// Every stored point of `tag`, in time order, and the quality of each.
+    // ponytail: reads each whole data file; read only the tag's rows once files get large.
+    pub fn read(&self, tag: &str) -> Result<(Vec<Point>, Vec<Quality>)> {
+        let (mut points, mut quality) = (Vec::new(), Vec::new());
+        for (file, s) in self.index.get(tag).into_iter().flatten() {
+            let batch = read_vortex(fs::read(self.dir.join(file))?)?;
+            let batch = batch.slice(s.offset, s.count);
+            let t = column::<Int64Array>(&batch, "t")?.values();
+            let k = column::<Int64Array>(&batch, "v")?.values();
+            let q = column::<UInt32Array>(&batch, "q")?.values();
+            points.extend(t.iter().zip(k.iter()).map(|(&t, &k)| (t, decode(s, k))));
+            quality.extend(q.iter().copied());
+        }
+        Ok((points, quality))
+    }
+
+    fn add(&mut self, file: &str, summaries: Vec<Summary>) {
+        for s in summaries {
+            let files = self.index.entry(s.tag.clone()).or_default();
+            files.push((file.to_string(), s));
+            files.sort_by_key(|(_, s)| s.first.0.0);
+        }
+    }
+
+    /// Writes `bytes` to `name` atomically: a synced temporary file, then a rename.
+    fn put(&self, name: &str, bytes: &[u8]) -> Result<()> {
+        let tmp = self.dir.join(format!("{name}.tmp"));
+        let mut f = File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        fs::rename(tmp, self.dir.join(name))?;
+        Ok(())
+    }
+}
+
+fn hash(blocks: &[Block]) -> u64 {
+    let mut bytes = Vec::new();
+    for b in blocks {
+        bytes.extend(b.tag.as_bytes());
+        bytes.push(0);
+        bytes.extend(b.step.to_le_bytes());
+        bytes.push(b.hold as u8);
+        for (p, q) in b.points.iter().zip(&b.quality) {
+            bytes.extend(p.0.to_le_bytes());
+            bytes.extend(p.1.to_le_bytes());
+            bytes.extend(q.to_le_bytes());
+        }
+    }
+    XxHash64::oneshot(0, &bytes)
+}
+
+/// The data batch for `blocks` and the summary of each.
+fn encode(blocks: &[Block]) -> (RecordBatch, Vec<Summary>) {
+    let (mut tag, mut t, mut v, mut q) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut summaries = Vec::new();
+    for b in blocks {
+        let decimals = if b.step > 0.0 {
+            0
+        } else {
+            decimals(&b.points).map_or(-1, i64::from)
+        };
+        let mut s = summarize(b, decimals);
+        s.offset = t.len();
+        for (p, &pq) in b.points.iter().zip(&b.quality) {
+            tag.push(b.tag.as_str());
+            t.push(p.0);
+            v.push(if b.step > 0.0 {
+                (p.1 / b.step).round() as i64
+            } else if decimals >= 0 {
+                (p.1 * 10f64.powi(decimals as i32)).round() as i64
+            } else {
+                p.1.to_bits() as i64
+            });
+            q.push(pq);
+        }
+        summaries.push(s);
+    }
+    let batch = RecordBatch::try_from_iter([
+        ("tag", Arc::new(StringArray::from(tag)) as Arc<dyn Array>),
+        ("t", Arc::new(Int64Array::from(t))),
+        ("v", Arc::new(Int64Array::from(v))),
+        ("q", Arc::new(UInt32Array::from(q))),
+    ])
+    .expect("columns match");
+    (batch, summaries)
+}
+
+fn decode(s: &Summary, k: i64) -> f64 {
+    if s.step > 0.0 {
+        k as f64 * s.step
+    } else if s.decimals >= 0 {
+        k as f64 / 10f64.powi(s.decimals as i32)
+    } else {
+        f64::from_bits(k as u64)
+    }
+}
+
+/// The summary of `b`, for values as they will read back (snapped to the grid already).
+fn summarize(b: &Block, decimals: i64) -> Summary {
+    let n = b.points.len();
+    let good = || {
+        b.points
+            .iter()
+            .zip(&b.quality)
+            .filter(|(_, q)| !is_bad(**q))
+            .map(|(p, _)| p.1)
+    };
+    let (mut integral, mut duration) = (0.0, 0);
+    for i in 1..n {
+        let (a, z) = (b.points[i - 1], b.points[i]);
+        let q = if b.hold {
+            b.quality[i - 1]
+        } else {
+            b.quality[i - 1].max(b.quality[i]) // the higher severity bits are the worse
+        };
+        if is_bad(q) {
+            continue;
+        }
+        let dt = z.0 - a.0;
+        integral += dt as f64 * if b.hold { a.1 } else { (a.1 + z.1) / 2.0 };
+        duration += dt;
+    }
+    let none = good().next().is_none();
+    Summary {
+        tag: b.tag.clone(),
+        step: b.step,
+        decimals,
+        hold: b.hold,
+        offset: 0,
+        count: n,
+        first: (b.points[0], b.quality[0]),
+        last: (b.points[n - 1], b.quality[n - 1]),
+        min: if none {
+            f64::NAN
+        } else {
+            good().fold(f64::INFINITY, f64::min)
+        },
+        max: if none {
+            f64::NAN
+        } else {
+            good().fold(f64::NEG_INFINITY, f64::max)
+        },
+        integral,
+        duration,
+    }
+}
+
+fn summary_batch(summaries: &[Summary]) -> RecordBatch {
+    let f =
+        |g: fn(&Summary) -> f64| Arc::new(Float64Array::from_iter_values(summaries.iter().map(g)));
+    let i =
+        |g: fn(&Summary) -> i64| Arc::new(Int64Array::from_iter_values(summaries.iter().map(g)));
+    let u =
+        |g: fn(&Summary) -> u32| Arc::new(UInt32Array::from_iter_values(summaries.iter().map(g)));
+    RecordBatch::try_from_iter([
+        (
+            "tag",
+            Arc::new(StringArray::from_iter_values(
+                summaries.iter().map(|s| &s.tag),
+            )) as Arc<dyn Array>,
+        ),
+        ("step", f(|s| s.step)),
+        ("decimals", i(|s| s.decimals)),
+        (
+            "hold",
+            Arc::new(BooleanArray::from_iter(
+                summaries.iter().map(|s| Some(s.hold)),
+            )),
+        ),
+        ("offset", i(|s| s.offset as i64)),
+        ("count", i(|s| s.count as i64)),
+        ("first_t", i(|s| s.first.0.0)),
+        ("first_v", f(|s| s.first.0.1)),
+        ("first_q", u(|s| s.first.1)),
+        ("last_t", i(|s| s.last.0.0)),
+        ("last_v", f(|s| s.last.0.1)),
+        ("last_q", u(|s| s.last.1)),
+        ("min", f(|s| s.min)),
+        ("max", f(|s| s.max)),
+        ("integral", f(|s| s.integral)),
+        ("duration", i(|s| s.duration)),
+    ])
+    .expect("columns match")
+}
+
+fn read_summaries(bytes: Vec<u8>) -> Result<Vec<Summary>> {
+    let b = read_vortex(bytes)?;
+    let f = |name| column::<Float64Array>(&b, name).map(|c| c.values().to_vec());
+    let i = |name| column::<Int64Array>(&b, name).map(|c| c.values().to_vec());
+    let u = |name| column::<UInt32Array>(&b, name).map(|c| c.values().to_vec());
+    let tag = column::<StringViewArray>(&b, "tag")?; // Vortex reads strings back as views
+    let hold = column::<BooleanArray>(&b, "hold")?;
+    let (step, decimals, offset, count) = (f("step")?, i("decimals")?, i("offset")?, i("count")?);
+    let (first_t, first_v, first_q) = (i("first_t")?, f("first_v")?, u("first_q")?);
+    let (last_t, last_v, last_q) = (i("last_t")?, f("last_v")?, u("last_q")?);
+    let (min, max, integral, duration) = (f("min")?, f("max")?, f("integral")?, i("duration")?);
+    Ok((0..b.num_rows())
+        .map(|r| Summary {
+            tag: tag.value(r).to_string(),
+            step: step[r],
+            decimals: decimals[r],
+            hold: hold.value(r),
+            offset: offset[r] as usize,
+            count: count[r] as usize,
+            first: ((first_t[r], first_v[r]), first_q[r]),
+            last: ((last_t[r], last_v[r]), last_q[r]),
+            min: min[r],
+            max: max[r],
+            integral: integral[r],
+            duration: duration[r],
+        })
+        .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codec::{hold, interpolate};
+    use crate::snapshot::{Codec, GOOD, Settings, Snapshot};
+
+    const UNCERTAIN: Quality = 0x4000_0000;
+    const BAD: Quality = 0x8000_0000;
+
+    fn settings(tag: &str) -> Settings {
+        let (codec, dev, step) = match tag {
+            "door" => (Codec::SwingingDoor, 0.5, 0.1),
+            "pla" => (Codec::Pla, 0.5, 0.1),
+            "band" => (Codec::Deadband, 0.5, 0.1),
+            _ => (Codec::Lossless, 0.0, 0.0), // "exact" (2 decimals) and "raw" (any float)
+        };
+        Settings { codec, dev, step }
+    }
+
+    fn quality(i: i64) -> Quality {
+        match i % 1000 {
+            200..300 => UNCERTAIN,
+            600..650 => BAD,
+            _ => GOOD,
+        }
+    }
+
+    fn value(tag: &str, i: i64) -> f64 {
+        let v = 50.0 + 10.0 * (i as f64 / 40.0).sin();
+        match tag {
+            _ if is_bad(quality(i)) && tag != "exact" => f64::NAN,
+            "exact" => (v * 100.0).round() / 100.0,
+            "raw" => v + 1e-9 * i as f64,
+            _ => v,
+        }
+    }
+
+    const TAGS: [&str; 5] = ["door", "pla", "band", "exact", "raw"];
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("vajradb-archive-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    /// Two seals of 1,000 points per tag, from the snapshot into the archive; returns the
+    /// blocks the snapshot handed over.
+    fn fill(dir: &Path) -> Vec<Block> {
+        let mut snapshot = Snapshot::open(&dir.join("snapshot"), settings).unwrap();
+        let mut archive = Archive::open(&dir.join("archive")).unwrap();
+        let mut sealed = Vec::new();
+        for seal in 0..2 {
+            for i in seal * 1000..(seal + 1) * 1000 {
+                let batch = TAGS.map(|t| (t, (i, value(t, i)), quality(i)));
+                snapshot.write(&batch).unwrap();
+            }
+            snapshot
+                .seal(|blocks| {
+                    sealed.extend(blocks.clone());
+                    archive.write(blocks)
+                })
+                .unwrap();
+        }
+        sealed
+    }
+
+    #[test]
+    fn blocks_round_trip_with_quality() {
+        let dir = temp_dir("round-trip");
+        let sealed = fill(&dir);
+        let archive = Archive::open(&dir.join("archive")).unwrap();
+        for tag in TAGS {
+            let mut points: Vec<Point> = Vec::new();
+            let mut quality: Vec<Quality> = Vec::new();
+            for b in sealed.iter().filter(|b| b.tag == tag) {
+                points.extend(&b.points);
+                quality.extend(&b.quality);
+            }
+            let (back, back_q) = archive.read(tag).unwrap();
+            let bits = |p: &[Point]| p.iter().map(|p| (p.0, p.1.to_bits())).collect::<Vec<_>>();
+            assert_eq!(bits(&back), bits(&points), "{tag}");
+            assert_eq!(back_q, quality, "{tag}");
+            assert_eq!(archive.summaries(tag).len(), 2, "{tag}: one block per seal");
+        }
+        // Lossless storage picks its encoding per block.
+        assert_eq!(archive.summaries("exact")[0].decimals, 2);
+        assert_eq!(archive.summaries("raw")[0].decimals, -1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn summaries_match_the_decoded_points() {
+        let dir = temp_dir("summaries");
+        fill(&dir);
+        let archive = Archive::open(&dir.join("archive")).unwrap();
+        for tag in TAGS {
+            let (points, quality) = archive.read(tag).unwrap();
+            let mut at = 0;
+            for s in archive.summaries(tag) {
+                let (p, q) = (&points[at..at + s.count], &quality[at..at + s.count]);
+                at += s.count;
+                assert_eq!(s.first, (p[0], q[0]), "{tag}");
+                assert_eq!(s.last, (p[s.count - 1], q[s.count - 1]), "{tag}");
+                let good: Vec<f64> = p
+                    .iter()
+                    .zip(q)
+                    .filter(|(_, q)| !is_bad(**q))
+                    .map(|(p, _)| p.1)
+                    .collect();
+                assert_eq!(
+                    s.min,
+                    good.iter().copied().fold(f64::INFINITY, f64::min),
+                    "{tag}"
+                );
+                assert_eq!(
+                    s.max,
+                    good.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+                    "{tag}"
+                );
+                // The integral, one time unit at a time with the readers, skipping units whose
+                // reading would be Bad.
+                let (mut integral, mut duration) = (0.0, 0);
+                for t in p[0].0..p[s.count - 1].0 {
+                    let i = p.partition_point(|x| x.0 <= t) - 1; // the point at or before t
+                    let worst = if s.hold { q[i] } else { q[i].max(q[i + 1]) };
+                    if is_bad(worst) {
+                        continue;
+                    }
+                    integral += if s.hold {
+                        hold(p, t)
+                    } else {
+                        (interpolate(p, t) + interpolate(p, t + 1)) / 2.0
+                    };
+                    duration += 1;
+                }
+                assert_eq!(s.duration, duration, "{tag}");
+                assert!(
+                    (s.integral - integral).abs() < 1e-6 * integral.abs(),
+                    "{tag}: {} vs {integral}",
+                    s.integral
+                );
+            }
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn writing_the_same_blocks_again_changes_nothing() {
+        let dir = temp_dir("again");
+        let sealed = fill(&dir);
+        let mut archive = Archive::open(&dir.join("archive")).unwrap();
+        let files = || fs::read_dir(dir.join("archive")).unwrap().count();
+        let before = files();
+        // The second seal's blocks, as the snapshot re-delivers them after a crash mid-seal.
+        let again: Vec<Block> = sealed
+            .iter()
+            .filter(|b| b.points[0].0 >= 1000)
+            .cloned()
+            .collect();
+        archive.write(again).unwrap();
+        assert_eq!(files(), before);
+        let door: usize = sealed
+            .iter()
+            .filter(|b| b.tag == "door")
+            .map(|b| b.points.len())
+            .sum();
+        assert_eq!(archive.read("door").unwrap().0.len(), door);
+        assert_eq!(archive.summaries("door").len(), 2);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_crash_mid_write_leaves_no_half_file() {
+        let dir = temp_dir("crash");
+        fill(&dir);
+        let adir = dir.join("archive");
+        // A data file whose summary was never written, and a temporary file.
+        fs::write(adir.join("00000000000000ff.vortex"), b"partial").unwrap();
+        fs::write(adir.join("00000000000000ff.summary.vortex.tmp"), b"partial").unwrap();
+        let archive = Archive::open(&adir).unwrap();
+        assert!(!adir.join("00000000000000ff.vortex").exists());
+        assert!(!adir.join("00000000000000ff.summary.vortex.tmp").exists());
+        assert_eq!(archive.summaries("door").len(), 2);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

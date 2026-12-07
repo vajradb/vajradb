@@ -67,7 +67,7 @@ pub fn to_batch(points: &[Point], step: f64) -> RecordBatch {
 /// its whole number `round(v * 10^d)` as [`from_batch`] reads it (so -0.0 never qualifies),
 /// with the whole number below 2^53 so it fits an f64 without loss.
 // ponytail: up to 16 passes over the points; one pass with per-value digits if it shows up.
-fn decimals(points: &[Point]) -> Option<i32> {
+pub(crate) fn decimals(points: &[Point]) -> Option<i32> {
     (0..=15).find(|&d| {
         let scale = 10f64.powi(d);
         points.iter().all(|p| {
@@ -125,7 +125,7 @@ pub fn points_from_csv(text: &str) -> Result<Vec<Point>> {
     Ok(points)
 }
 
-fn column<'a, A: 'static>(batch: &'a RecordBatch, name: &str) -> Result<&'a A> {
+pub(crate) fn column<'a, A: 'static>(batch: &'a RecordBatch, name: &str) -> Result<&'a A> {
     batch
         .column_by_name(name)
         .and_then(|c| c.as_any().downcast_ref::<A>())

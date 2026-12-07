@@ -113,7 +113,7 @@ Vortex's own decimal float encoder, ALP, does worse on this data: with Pco for f
 
 ## Quality
 
-Every reading carries a quality code. The snapshot carries it as below (the `snapshot` module); the archive's files do not yet.
+Every reading carries a quality code. The snapshot and the archive carry it as below (the `snapshot` and `archive` modules).
 
 - **Codes are OPC UA status codes**: a `u32` per point, 0 meaning Good. The top two bits give the severity, Good, Uncertain (`0x40000000`) or Bad (`0x80000000`); the rest hold the sub-code and the limit bits. The OPC UA collector passes them through. OPC DA qualities, which Sparkplug B payloads carry by convention (192 is Good), map onto them. A reading without a quality is Good.
 - **A quality change ends a segment.** The snapshot runs a tag's codec separately on each stretch of equal status code: at a change it finishes the codec, storing the stretch's last point, and starts afresh at the next point. The bound holds within every stretch and no line crosses a change. A change costs a point or two, and quality changes are rare.

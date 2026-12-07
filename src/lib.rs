@@ -1,5 +1,6 @@
 //! VajraDB: an open-source time-series historian for industrial data.
 
+pub mod archive;
 pub mod codec;
 pub mod file;
 pub mod snapshot;

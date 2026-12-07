@@ -4,7 +4,7 @@
 
 An open-source time-series historian for industrial data: sensors, PLCs and plant systems.
 
-> **Status**: early. The compression codecs, the file layer and the write-ahead log exist; the archive, the server and the collectors do not yet. Nothing here is ready to store real data.
+> **Status**: early. The compression codecs, the file layer, the write-ahead log and the archive exist; the server and the collectors do not yet. Nothing here is ready to store real data.
 
 ## Goals
 
@@ -24,6 +24,7 @@ One crate today, `vajradb`. It becomes a workspace with separate binaries (serve
 | `codec` | Error-bounded compression. Today: swinging door and `pla` (segments that need not connect) for continuous tags and deadband for step tags, all snapping to a per-tag grid, and an example that measures how many points they keep (`cargo run --example ratio`) |
 | `file` | Kept points as Arrow record batches, written to and read from Vortex and Parquet files; lossless values come back bit for bit |
 | `snapshot` | Each tag's current value and unsealed points with their quality, behind a write-ahead log that survives a crash, compressed as they arrive and sealed into blocks for the archive |
+| `archive` | Sealed blocks in immutable Vortex files, one per seal, with per-tag summaries (min, max, first, last, time-weighted integral) for aggregates |
 
 ## Docs
 

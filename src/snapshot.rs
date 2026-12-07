@@ -63,11 +63,13 @@ pub struct Settings {
 }
 
 /// A sealed block: one tag's stored points, on the grid `step` (0 for lossless), and the
-/// quality of each.
+/// quality of each. `hold` says how the points are read: each value held until the next
+/// ([`crate::codec::hold`], step tags) or linear interpolation between them.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Block {
     pub tag: String,
     pub step: f64,
+    pub hold: bool,
     pub points: Vec<Point>,
     pub quality: Vec<Quality>,
 }
@@ -245,6 +247,7 @@ impl Snapshot {
                 blocks.push(Block {
                     tag: tag.clone(),
                     step,
+                    hold: g.settings.codec == Codec::Deadband,
                     points,
                     quality,
                 });
