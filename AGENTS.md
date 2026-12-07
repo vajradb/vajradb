@@ -1,0 +1,53 @@
+# AGENTS.md
+
+Instructions for coding agents working in this repository. Humans: see [CONTRIBUTING.md](CONTRIBUTING.md); this file adds what an agent needs on top of it.
+
+## Project
+
+VajraDB is an open-source time-series historian for industrial data, written in Rust (2024 edition) under Apache 2.0. It stores one series per tag and compresses it to a guaranteed per-tag error. It is early: only the `codec` module exists.
+
+Read before changing anything non-trivial:
+- [docs/design.md](docs/design.md): where the design is heading (data model, storage, queries, collectors, prior art).
+- [docs/compression.md](docs/compression.md): what the codec does today, its guarantees, decisions and open questions.
+
+## Layout
+
+- `src/lib.rs`: crate root. One crate, `vajradb`; split into more only when a second piece (server, collectors) arrives.
+- `src/codec.rs`: error-bounded compression: `swinging_door` (Swing filter, continuous tags), `deadband` (step tags), `default_step`, readers `interpolate` and `hold`, and the `synthetic` test signal. Unit tests live at the bottom.
+- `examples/ratio.rs`: points kept at each error bound.
+- `docs/`: design and compression docs. `assets/`: logos (generated SVGs, PNGs rendered with `rsvg-convert`).
+
+## Commands
+
+```sh
+cargo build
+cargo test
+cargo run --release --example ratio
+```
+
+Before every commit, run what CI runs; all three must pass:
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+## Rules
+
+- **The error bound is the product.** Any change to a codec must keep every reconstructed value within `dev` of its input. Extend the bound tests in `src/codec.rs` (all steps: 0, the default, 2 × `dev`) rather than weakening them, and report `cargo run --release --example ratio` before and after.
+- **Keep it simple.** No abstraction until a second use needs it. No new dependency for what a few lines can do; a dependency that a design decision calls for (for example Vortex or Parquet, see docs/design.md) is fine.
+- **Document guarantees.** Public items say what they guarantee and when they panic.
+- **Every behaviour change has a test**, and updates `docs/` and the README when it changes what they say.
+- **Decisions go in the docs.** A design decision is recorded in `docs/design.md` or `docs/compression.md`, not only in an issue or a commit.
+
+## Commits and issues
+
+- **Workflow:** while there is a single maintainer, commit directly to `main` after the checks above pass. Don't open branches or pull requests unless asked. Don't push unless asked.
+- **Messages:** imperative subject without an issue number ("Add deadband codec"), a body that says why, and trailers at the end: `Fixes: #N` to close an issue, `Refs: #N` to mention one. See the Tracker section of CONTRIBUTING.md.
+- **Sign off** every commit (`git commit -s`, DCO). Use the configured git identity only; add no AI co-author trailers or "generated with" lines.
+- **Issues:** work is planned as `epic` issues with sub-issues. Pick up the next open sub-issue whose dependencies (`Depends on:`) are closed. Deferred work becomes a new sub-issue under the right epic, not a TODO in code. No issue numbers in code comments.
+
+## Public repository
+
+Everything here is public. Never commit secrets, personal contact details, or private planning notes. Security issues are reported privately (SECURITY.md), never in public issues.
