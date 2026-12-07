@@ -3,7 +3,8 @@
 //! A batch has two columns: `t` (Int64 timestamps) and `v`. When a tag has a grid step, `v`
 //! holds whole numbers of steps (Int64), so the file format packs it as integers; with step 0
 //! (no snapping, or lossless tags) `v` holds the raw values (Float64). The file formats do the
-//! encoding: Vortex applies FastLanes bit-packing and ALP, Parquet its own encodings and zstd.
+//! encoding: Vortex with its compact preset (Pco for numbers), Parquet with its own encodings
+//! and zstd.
 //!
 //! The step is not stored in the file: it is a per-tag setting, passed back in on read.
 
@@ -19,7 +20,8 @@ use vortex::VortexSessionDefault;
 use vortex::array::VortexSessionExecute;
 use vortex::array::iter::ArrayIteratorExt;
 use vortex::arrow::{ArrowSessionExt, ExecuteArrowExt};
-use vortex::file::{OpenOptionsSessionExt, WriteOptionsSessionExt};
+use vortex::compressor::BtrBlocksCompressorBuilder;
+use vortex::file::{OpenOptionsSessionExt, WriteOptionsSessionExt, WriteStrategyBuilder};
 use vortex::io::runtime::BlockingRuntime;
 use vortex::io::runtime::single::SingleThreadRuntime;
 use vortex::io::session::RuntimeSessionExt;
@@ -89,7 +91,8 @@ pub fn read_parquet(bytes: Vec<u8>) -> Result<RecordBatch> {
     Ok(arrow_select::concat::concat_batches(&schema, &batches)?)
 }
 
-/// The batch as a Vortex file, with Vortex's default compression.
+/// The batch as a Vortex file, with Vortex's compact preset (Pco for numbers, zstd for binary):
+/// several times smaller than the default preset on VajraDB's data, at some cost in decode speed.
 pub fn write_vortex(batch: &RecordBatch) -> Result<Vec<u8>> {
     let runtime = SingleThreadRuntime::default();
     let session = vortex_session(&runtime);
@@ -97,8 +100,14 @@ pub fn write_vortex(batch: &RecordBatch) -> Result<Vec<u8>> {
         .arrow()
         .from_arrow_record_batch(batch.clone(), &batch.schema())?;
     let mut bytes = Vec::new();
+    let compact = BtrBlocksCompressorBuilder::from_session(&session).with_compact();
     session
         .write_options()
+        .with_strategy(
+            WriteStrategyBuilder::from_session(&session)
+                .with_btrblocks_builder(compact)
+                .build(),
+        )
         .blocking(&runtime)
         .write(&mut bytes, array.to_array_iterator())?;
     Ok(bytes)

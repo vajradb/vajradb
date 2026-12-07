@@ -26,23 +26,31 @@ The tests check the bound for both codecs at steps of 0, the default and 2 × `d
 
 ## Current numbers
 
-`cargo run --release --example ratio` compresses 100,000 points of a noisy sine (noise ±0.1) at the default step:
+`cargo run --release --example ratio` compresses 100,000 points of a noisy sine (noise ±0.1) at the default step. Bytes per point is the file size over the number of **input** points, so it compares directly with lossless figures such as Gorilla's ~1.37 bytes per point.
 
-| dev | step | swinging door | ratio | deadband | ratio |
-|---|---|---|---|---|---|
-| 0.01 | 0.001 | 86,941 | 1.2x | 91,239 | 1.1x |
-| 0.05 | 0.01 | 51,667 | 1.9x | 57,962 | 1.7x |
-| 0.1 | 0.01 | 21,126 | 4.7x | 26,740 | 3.7x |
-| 0.2 | 0.01 | 4,474 | 22.4x | 8,850 | 11.3x |
-| 0.5 | 0.1 | 1,233 | 81.1x | 3,919 | 25.5x |
-| 1.0 | 0.1 | 717 | 139.5x | 1,973 | 50.7x |
+| dev | step | swinging door | ratio | Vortex B/pt | Parquet B/pt | deadband | ratio |
+|---|---|---|---|---|---|---|---|
+| lossless | – | 100,000 | 1.0x | 5.725 | 13.044 | | |
+| 0.01 | 0.001 | 86,941 | 1.2x | 1.043 | 5.825 | 91,239 | 1.1x |
+| 0.05 | 0.01 | 51,667 | 1.9x | 0.527 | 3.064 | 57,962 | 1.7x |
+| 0.1 | 0.01 | 21,126 | 4.7x | 0.297 | 1.135 | 26,740 | 3.7x |
+| 0.2 | 0.01 | 4,474 | 22.4x | 0.106 | 0.271 | 8,850 | 11.3x |
+| 0.5 | 0.1 | 1,233 | 81.1x | 0.050 | 0.073 | 3,919 | 25.5x |
+| 1.0 | 0.1 | 717 | 139.5x | 0.043 | 0.050 | 1,973 | 50.7x |
 
-These count points, not bytes, on synthetic data. They say little about real plants. A sine is a continuous signal, so the deadband column only shows what it would cost to treat it as a step tag.
+What they show:
+- **Snapping to a grid pays off more than dropping points at tight bounds.** At dev 0.01 the door keeps 87% of the points, but storing them as whole grid steps still brings Vortex from 5.7 to 1.0 bytes per point.
+- **Vortex's compact preset beats Parquet with zstd** at every bound, by up to 5.6x. With Vortex's default preset (FastLanes bit-packing, no Pco), Vortex was 1.06 bytes per point at dev 0.1 and lost to Parquet at dev 0.2 and above.
+- **The lossless row is a worst case.** The synthetic values carry random noise in every bit of the mantissa, so nothing compresses them much. Real sensor values have a few decimal digits and should do far better (ALP and Pco target exactly that).
+- **Fixed cost per file:** an empty Vortex file is about 1.6 KB, an empty Parquet file about 0.35 KB. At these sizes that is over a third of the smallest Vortex output (dev 1.0), so a file should hold many points or many tags.
+
+These are on synthetic data and say little about real plants. A sine is a continuous signal, so the deadband column only shows what it would cost to treat it as a step tag.
 
 ## Decisions
 
 - **Stored values are whole numbers on a per-tag grid**, not arbitrary floats. Values on this path skip ALP, the decimal-aware float encoder; ALP is only for lossless tags.
-- **Encodings come from the file format.** Kept points are written as Arrow batches to Vortex files (Parquet as fallback), which apply FastLanes bit-packing and ALP. VajraDB does not hand-write integer or float encoders. The `file` module does this: values go in as whole numbers of grid steps (Int64), or as raw Float64 when the step is 0, and come back exactly.
+- **Encodings come from the file format.** Kept points are written as Arrow batches to Vortex files (Parquet as fallback). VajraDB does not hand-write integer or float encoders.
+- **Vortex uses its compact preset**, which encodes numbers with Pco (pcodec) and binary with zstd. It is several times smaller than Vortex's default preset on this data (see Current numbers), at some cost in decoding speed; for stored historian data, size matters more. Revisit if query latency suffers. The `file` module does this: values go in as whole numbers of grid steps (Int64), or as raw Float64 when the step is 0, and come back exactly.
 - **Step tags use deadband**, not swinging door.
 - **Raw values come from lossless mode, not classic swinging door.** Each tag is either `bounded` (the default) or `lossless`. A lossless tag skips the error-bounded stage and goes straight to lossless encoding. Classic swinging door is not offered: it stores real readings but breaks the bound. *(Not built yet.)*
 
@@ -53,8 +61,7 @@ These count points, not bytes, on synthetic data. They say little about real pla
 
 ## Next
 
-1. Report bytes per point from Vortex and Parquet file sizes. A first look on the synthetic signal: raw values take 6.6 bytes per point in Vortex and 13 in Parquet, but a small file of 1,233 kept points is smaller in Parquet (7.3 KB) than in Vortex (12.3 KB), which suggests a fixed per-file cost of roughly 10 KB in Vortex. Files should hold many points, or many tags.
-2. Measure on public datasets used in the literature (the UCR archive and the datasets in Matt et al.), then on real plant data.
-3. A codec whose segments need not connect (Slide filter or optimal streaming PLA), compared with the Swing filter in bytes per point.
-4. If it pays off, merge similar segments (Sim-Piece, Mix-Piece).
-5. Compare with TimescaleDB (configured as in [design.md](design.md)), IoTDB, ModelarDB and published PI figures on the same data, at the same error bound.
+1. Measure on public datasets used in the literature (the UCR archive and the datasets in Matt et al.), then on real plant data.
+2. A codec whose segments need not connect (Slide filter or optimal streaming PLA), compared with the Swing filter in bytes per point.
+3. If it pays off, merge similar segments (Sim-Piece, Mix-Piece).
+4. Compare with TimescaleDB (configured as in [design.md](design.md)), IoTDB, ModelarDB and published PI figures on the same data, at the same error bound.

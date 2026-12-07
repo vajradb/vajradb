@@ -14,14 +14,14 @@ This document describes where the design is heading. Most of it is not built yet
 
 1. **Collector**: exception reporting drops readings within a deadband of the last one sent.
 2. **Archive**: error-bounded lossy compression, with stored values snapped to a per-tag grid. Today: the Swing filter for continuous tags and deadband for step tags. Next: segments that need not connect (Slide filter, optimal PLA), then merging similar segments (Sim-Piece, Mix-Piece). Tags in `lossless` mode skip this stage.
-3. **Lossless encoding** of what is left, by the file format rather than hand-written code: timestamps and grid-step values are integers, packed with delta and FastLanes bit-packing; lossless tags' floats use ALP; quality codes are run-length encoded. See Storage.
+3. **Lossless encoding** of what is left, by the file format rather than hand-written code: timestamps and grid-step values are integers, and Vortex's compact preset encodes numbers with Pco (pcodec), which also covers lossless tags' floats; quality codes are run-length encoded. See Storage.
 
 Results are reported as **bytes per point at a stated error bound**, on public benchmark datasets (so numbers sit next to published ones) and on real plant data. The reference point is Gorilla's ~1.37 bytes per point, lossless, on Facebook's monitoring data.
 
 ## Storage
 
 - Per-tag in-memory buffers and a write-ahead log, sealed into immutable files (LSM-style).
-- **No custom file format.** Sealed segments are Arrow record batches written to [Vortex](https://github.com/vortex-data/vortex) files, an open columnar format (Linux Foundation, Apache 2.0, stable since 0.36) that ships ALP and FastLanes encodings. Parquet is the fallback if Vortex falls short. Either way, the warm and cold tiers are readable by other tools (DuckDB, DataFusion, Polars).
+- **No custom file format.** Sealed segments are Arrow record batches written to [Vortex](https://github.com/vortex-data/vortex) files, an open columnar format (Linux Foundation, Apache 2.0, stable since 0.36) that ships modern encodings (FastLanes, ALP, Pco). VajraDB writes it with the compact preset (Pco for numbers), several times smaller than the default on its data. Parquet is the fallback if Vortex falls short. Either way, the warm and cold tiers are readable by other tools (DuckDB, DataFusion, Polars).
 - Late and out-of-order data go into overlap files, merged on compaction.
 - Tiers: hot (raw, in memory and the write-ahead log), warm (local files), cold (the same files on object storage).
 - Summaries so many aggregates skip decompression: min, max and count come from the format's column statistics; VajraDB adds first, last and the time-weighted integral per file.
@@ -55,7 +55,7 @@ A concrete first use: the historian behind a Unified Namespace. Open-source stac
 Papers and formats:
 - **Error-bounded lines:** Swing and Slide filters (Elmeleegy et al., VLDB 2009), optimal streaming PLA (Luo and Yi, ICDE 2015), Sim-Piece (VLDB 2023), Mix-Piece. Also SZ and ZFP.
 - **Lossless floats:** Gorilla, Chimp, Elf and Elf+, Camel, DeXOR, ALP. Comparative studies: Hishida et al. (PVLDB 2025), Matt et al. (2025).
-- **Formats:** Vortex, FastLanes, Parquet, TsFile.
+- **Formats and encodings:** Vortex, FastLanes, Pco (pcodec), Parquet, TsFile.
 
 ### Relationship to ModelarDB
 
