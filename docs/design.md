@@ -29,6 +29,22 @@ Results are reported as **bytes per point at a stated error bound**, on public b
 - **One data file per seal, all tags in it.** Columns `tag`, `t`, `v` (the value as a whole number: grid steps for bounded tags; for lossless ones the data's own decimals, or the raw bits when there are none) and `q` (quality), rows grouped by tag and in time order. A Vortex file costs about 1.6 KB however small, so a file per tag would cost more than the data; measured on four public series at 1% of range, the shared file is 0.3% larger than four separate ones, `tag` and `q` columns included. The `archive` module does this.
 - **A summary per tag per file**, in a summary file beside the data: how to decode `v`, the tag's rows, count, first and last point, min and max, and the time-weighted integral with the time it covers, Bad stretches excluded. VajraDB computes them, since the format's column statistics mix the tags of a file. Aggregates over whole files read only summaries. A summary file costs about 10 KB per seal; merging them at compaction is the fix if that matters.
 - **Writes are atomic and idempotent.** Each file is written to a temporary name, synced and renamed, the summary last, so a data file counts only once its summary exists. Files are named by a hash of their blocks, so blocks the snapshot re-delivers after a crash mid-seal are found already stored.
+- **Reading the files from other tools.** `v` needs its tag's summary to decode, so a direct read joins the two. While late data is rejected, a tag's blocks never overlap in time, so tag and time range find the summary row (the view needs revisiting when overlap files arrive); data files are named with 16 hex digits, which keeps the glob off the summary files. In DuckDB, with its Vortex extension (written from the schema above and not yet tested against DuckDB):
+
+  ```sql
+  INSTALL vortex; LOAD vortex;
+  CREATE VIEW points AS
+  SELECT d.tag, d.t,
+         CASE WHEN s.step > 0 THEN d.v * s.step              -- bounded: grid steps
+              WHEN s.decimals >= 0 THEN d.v / 10 ^ s.decimals -- lossless: exact decimals
+         END AS value,                                       -- NULL for raw-bits blocks
+         d.q AS quality
+  FROM read_vortex('data/archive/????????????????.vortex') d
+  JOIN read_vortex('data/archive/*.summary.vortex') s
+    ON s.tag = d.tag AND d.t BETWEEN s.first_t AND s.last_t;
+  ```
+
+  The arithmetic is the decoder's own, so values come out bit for bit. The one gap is a lossless block with no short decimal form, stored as raw bits, which plain SQL cannot turn back into a double; `vajradb-cli export` writes plain `(tag, t, value, quality)` Parquet or CSV with no such gap. Storing a decoding factor per row instead was rejected: `v × 10^-d` is not bit-exact and raw bits have no factor, and the server, the main way to query, decodes through the summaries anyway.
 - A B+ tree only for the tag-name index.
 
 ## Queries
