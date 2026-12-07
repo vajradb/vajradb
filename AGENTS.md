@@ -17,7 +17,7 @@ Read before changing anything non-trivial:
 - `src/file.rs`: kept points as Arrow record batches (`t` Int64; `v` Int64 grid steps, or with step 0 stored exactly: Int64 at the data's own decimals, or Float64) written to and read from Vortex and Parquet, synchronously (Vortex runs on a `SingleThreadRuntime`). The step is a per-tag setting, not stored in the file.
 - `examples/ratio.rs`: points kept and bytes per point at each error bound, on a synthetic signal or a CSV file.
 - `scripts/public-datasets.sh`: downloads the public datasets (cached in `target/datasets`) and runs the ratio example on each.
-- `docs/`: design and compression docs. `assets/`: logos (generated SVGs, PNGs rendered with `rsvg-convert`).
+- `docs/`: design and compression docs; `docs/design.md` (Deployment) describes the binaries planned around this crate. `assets/`: logos (generated SVGs, PNGs rendered with `rsvg-convert`).
 
 ## Commands
 

@@ -42,6 +42,26 @@ SQL may come through DataFusion, with these as custom functions.
 - **Collectors**, with store-and-forward buffering at the edge. MQTT comes first: plants increasingly publish live data to a Unified Namespace (an MQTT broker with an ISA-95 topic tree) and keep history in a historian behind it. VajraDB subscribes to plain Unified Namespace topics and to Sparkplug B. OPC UA follows.
 - Asset hierarchy and event frames as metadata, in a separate relational store. Later, if at all.
 
+## Deployment
+
+VajraDB ships as separate binaries over one shared core library, each doing one task. A collector on an edge gateway then carries no storage or query engine, each network-facing process holds only the code it needs, and each part is released on its own. Plant engineers know this layout: a historian server, with one interface per data source.
+
+| Crate | Kind | Role |
+|---|---|---|
+| `vajradb` | library | The core: codecs, files, storage engine, query functions |
+| `vajradb-server` | binary | The historian: ingest, write-ahead log, sealing, and the query API |
+| `vajradb-collect` | library | Shared by collectors: the store-and-forward buffer and the client that sends to the server |
+| `vajradb-mqtt` | binary | Collector for Unified Namespace topics and Sparkplug B |
+| `vajradb-opcua` | binary | Collector for OPC UA, keeping its protocol stack out of the other binaries |
+| `vajradb-cli` | binary | Admin and offline tools: CSV import, inspecting files, benchmarks |
+
+- **One binary per protocol**, not one collector with protocols switched on by features: simpler to deploy and to reason about.
+- **Services, not apps.** The server and collectors run unattended as systemd or Windows services, on Linux and Windows, x86 and ARM, as single static executables with nothing else to install.
+- **Query interfaces, in order:** an HTTP/JSON API for the historian queries above (enough for trends and Grafana), then SQL over Arrow Flight SQL through DataFusion for Python, BI tools and JDBC/ODBC clients. Sealed files stay readable by DuckDB, Polars and DataFusion without the server.
+- **Embedded use later.** Because the core is a library, an in-process mode (a Rust crate, then Python bindings) can follow; it does not lead, since a historian's first job is to keep collecting unattended.
+- **Not planned:** Postgres wire compatibility, clustering and replication, a GUI. Any of them can come later on the same core.
+- **When:** the repository becomes a Cargo workspace when the server is built, so no crate exists before it has code. Until then everything lives in the `vajradb` crate.
+
 ## Scope
 
 The core stays tight: storage, compression, historian queries, and the MQTT and OPC UA collectors.
