@@ -132,6 +132,50 @@ pub(crate) fn column<'a, A: 'static>(batch: &'a RecordBatch, name: &str) -> Resu
         .ok_or_else(|| format!("column {name} missing or of the wrong type").into())
 }
 
+/// A file format VajraDB can store batches in. The only place a format is chosen or named;
+/// everything else passes Arrow record batches (see docs/design.md, Storage).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format {
+    /// Vortex with its compact preset: the default.
+    Vortex,
+    /// Parquet with zstd: the fallback.
+    Parquet,
+}
+
+impl Format {
+    pub const ALL: [Format; 2] = [Format::Vortex, Format::Parquet];
+
+    /// The file name extension, without the dot.
+    pub fn extension(self) -> &'static str {
+        match self {
+            Format::Vortex => "vortex",
+            Format::Parquet => "parquet",
+        }
+    }
+
+    /// The format whose extension `name` ends with, and the name without it.
+    pub fn of(name: &str) -> Option<(Format, &str)> {
+        Format::ALL.into_iter().find_map(|f| {
+            let stem = name.strip_suffix(f.extension())?.strip_suffix('.')?;
+            Some((f, stem))
+        })
+    }
+
+    pub fn write(self, batch: &RecordBatch) -> Result<Vec<u8>> {
+        match self {
+            Format::Vortex => write_vortex(batch),
+            Format::Parquet => write_parquet(batch),
+        }
+    }
+
+    pub fn read(self, bytes: Vec<u8>) -> Result<RecordBatch> {
+        match self {
+            Format::Vortex => read_vortex(bytes),
+            Format::Parquet => read_parquet(bytes),
+        }
+    }
+}
+
 /// The batch as a Parquet file, compressed with zstd.
 pub fn write_parquet(batch: &RecordBatch) -> Result<Vec<u8>> {
     let props = WriterProperties::builder()

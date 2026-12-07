@@ -2,7 +2,7 @@
 //! tag per file.
 //!
 //! Each [`Archive::write`] (one seal) makes one data file holding every tag's block, rows
-//! grouped by tag and ordered by time:
+//! grouped by tag and ordered by time, in the archive's [`Format`] (Vortex by default):
 //!
 //! | column | type | |
 //! |---|---|---|
@@ -21,6 +21,9 @@
 //! Files are named by a hash of their contents and written to a temporary name, synced and
 //! renamed, the summary last: a file counts only once its summary exists, and writing the
 //! same blocks again (as the snapshot does after a crash mid-seal) finds them already there.
+//!
+//! Each file's extension names its format, and files are read by it, so one archive can hold
+//! several formats: changing the format for new seals leaves old files readable.
 
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -35,7 +38,7 @@ use arrow_array::{
 use twox_hash::XxHash64;
 
 use crate::codec::Point;
-use crate::file::{Result, column, decimals, read_vortex, write_vortex};
+use crate::file::{Format, Result, column, decimals};
 use crate::snapshot::{Block, Quality, is_bad};
 
 /// One tag's block in one data file: how to decode it, and figures for aggregates.
@@ -66,17 +69,21 @@ pub struct Summary {
 /// Sealed files in a directory and the summaries of their blocks.
 pub struct Archive {
     dir: PathBuf,
+    /// The format new files are written in.
+    format: Format,
     /// Per tag: (data file name, summary), in time order.
     index: HashMap<String, Vec<(String, Summary)>>,
 }
 
 impl Archive {
-    /// Opens the archive in `dir`, creating it if needed. Data files whose summary was never
-    /// written, and temporary files, are left from a crash mid-write and are removed.
-    pub fn open(dir: &Path) -> Result<Self> {
+    /// Opens the archive in `dir`, creating it if needed, writing new files in `format`.
+    /// Files of every format are read. Data files whose summary was never written, and
+    /// temporary files, are left from a crash mid-write and are removed.
+    pub fn open(dir: &Path, format: Format) -> Result<Self> {
         fs::create_dir_all(dir)?;
         let mut archive = Archive {
             dir: dir.to_path_buf(),
+            format,
             index: HashMap::new(),
         };
         let mut names: Vec<String> = fs::read_dir(dir)?
@@ -84,13 +91,17 @@ impl Archive {
             .collect::<Result<_>>()?;
         names.sort();
         for name in &names {
-            if let Some(stem) = name.strip_suffix(".summary.vortex") {
-                let summaries = read_summaries(fs::read(dir.join(name))?)?;
-                archive.add(&format!("{stem}.vortex"), summaries);
-            } else if name.ends_with(".tmp")
-                || (name.ends_with(".vortex")
-                    && !names.contains(&name.replace(".vortex", ".summary.vortex")))
-            {
+            let Some((f, stem)) = Format::of(name) else {
+                if name.ends_with(".tmp") {
+                    fs::remove_file(dir.join(name))?;
+                }
+                continue;
+            };
+            let ext = f.extension();
+            if let Some(stem) = stem.strip_suffix(".summary") {
+                let summaries = read_summaries(f.read(fs::read(dir.join(name))?)?)?;
+                archive.add(&format!("{stem}.{ext}"), summaries);
+            } else if !names.contains(&format!("{stem}.summary.{ext}")) {
                 fs::remove_file(dir.join(name))?;
             }
         }
@@ -104,16 +115,18 @@ impl Archive {
             return Ok(());
         }
         let name = format!("{:016x}", hash(&blocks));
-        let data_name = format!("{name}.vortex");
-        if self.dir.join(format!("{name}.summary.vortex")).exists() {
-            return Ok(());
+        let stored = |f: Format| format!("{name}.summary.{}", f.extension());
+        if Format::ALL
+            .iter()
+            .any(|&f| self.dir.join(stored(f)).exists())
+        {
+            return Ok(()); // already stored, in whatever format was current then
         }
+        let (f, ext) = (self.format, self.format.extension());
+        let data_name = format!("{name}.{ext}");
         let (data, summaries) = encode(&blocks);
-        self.put(&data_name, &write_vortex(&data)?)?;
-        self.put(
-            &format!("{name}.summary.vortex"),
-            &write_vortex(&summary_batch(&summaries))?,
-        )?;
+        self.put(&data_name, &f.write(&data)?)?;
+        self.put(&stored(f), &f.write(&summary_batch(&summaries))?)?;
         // The renames are durable once the directory is synced. Windows can't open a
         // directory as a file; NTFS journals renames itself.
         #[cfg(unix)]
@@ -134,7 +147,8 @@ impl Archive {
     pub fn read(&self, tag: &str) -> Result<(Vec<Point>, Vec<Quality>)> {
         let (mut points, mut quality) = (Vec::new(), Vec::new());
         for (file, s) in self.index.get(tag).into_iter().flatten() {
-            let batch = read_vortex(fs::read(self.dir.join(file))?)?;
+            let (f, _) = Format::of(file).ok_or("archive file of unknown format")?;
+            let batch = f.read(fs::read(self.dir.join(file))?)?;
             let batch = batch.slice(s.offset, s.count);
             let t = column::<Int64Array>(&batch, "t")?.values();
             let k = column::<Int64Array>(&batch, "v")?.values();
@@ -314,12 +328,21 @@ fn summary_batch(summaries: &[Summary]) -> RecordBatch {
     .expect("columns match")
 }
 
-fn read_summaries(bytes: Vec<u8>) -> Result<Vec<Summary>> {
-    let b = read_vortex(bytes)?;
+fn read_summaries(b: RecordBatch) -> Result<Vec<Summary>> {
     let f = |name| column::<Float64Array>(&b, name).map(|c| c.values().to_vec());
     let i = |name| column::<Int64Array>(&b, name).map(|c| c.values().to_vec());
     let u = |name| column::<UInt32Array>(&b, name).map(|c| c.values().to_vec());
-    let tag = column::<StringViewArray>(&b, "tag")?; // Vortex reads strings back as views
+    // Vortex reads strings back as views, Parquet as plain strings.
+    let tag: Vec<String> = match column::<StringViewArray>(&b, "tag") {
+        Ok(views) => views
+            .iter()
+            .map(|s| s.unwrap_or_default().to_string())
+            .collect(),
+        Err(_) => column::<StringArray>(&b, "tag")?
+            .iter()
+            .map(|s| s.unwrap_or_default().to_string())
+            .collect(),
+    };
     let hold = column::<BooleanArray>(&b, "hold")?;
     let (step, decimals, offset, count) = (f("step")?, i("decimals")?, i("offset")?, i("count")?);
     let (first_t, first_v, first_q) = (i("first_t")?, f("first_v")?, u("first_q")?);
@@ -327,7 +350,7 @@ fn read_summaries(bytes: Vec<u8>) -> Result<Vec<Summary>> {
     let (min, max, integral, duration) = (f("min")?, f("max")?, f("integral")?, i("duration")?);
     Ok((0..b.num_rows())
         .map(|r| Summary {
-            tag: tag.value(r).to_string(),
+            tag: tag[r].clone(),
             step: step[r],
             decimals: decimals[r],
             hold: hold.value(r),
@@ -391,9 +414,9 @@ mod tests {
 
     /// Two seals of 1,000 points per tag, from the snapshot into the archive; returns the
     /// blocks the snapshot handed over.
-    fn fill(dir: &Path) -> Vec<Block> {
+    fn fill(dir: &Path, format: Format) -> Vec<Block> {
         let mut snapshot = Snapshot::open(&dir.join("snapshot"), settings).unwrap();
-        let mut archive = Archive::open(&dir.join("archive")).unwrap();
+        let mut archive = Archive::open(&dir.join("archive"), format).unwrap();
         let mut sealed = Vec::new();
         for seal in 0..2 {
             for i in seal * 1000..(seal + 1) * 1000 {
@@ -412,9 +435,15 @@ mod tests {
 
     #[test]
     fn blocks_round_trip_with_quality() {
-        let dir = temp_dir("round-trip");
-        let sealed = fill(&dir);
-        let archive = Archive::open(&dir.join("archive")).unwrap();
+        for format in Format::ALL {
+            blocks_round_trip_with_quality_in(format);
+        }
+    }
+
+    fn blocks_round_trip_with_quality_in(format: Format) {
+        let dir = temp_dir(&format!("round-trip-{format:?}"));
+        let sealed = fill(&dir, format);
+        let archive = Archive::open(&dir.join("archive"), format).unwrap();
         for tag in TAGS {
             let mut points: Vec<Point> = Vec::new();
             let mut quality: Vec<Quality> = Vec::new();
@@ -436,9 +465,15 @@ mod tests {
 
     #[test]
     fn summaries_match_the_decoded_points() {
-        let dir = temp_dir("summaries");
-        fill(&dir);
-        let archive = Archive::open(&dir.join("archive")).unwrap();
+        for format in Format::ALL {
+            summaries_match_the_decoded_points_in(format);
+        }
+    }
+
+    fn summaries_match_the_decoded_points_in(format: Format) {
+        let dir = temp_dir(&format!("summaries-{format:?}"));
+        fill(&dir, format);
+        let archive = Archive::open(&dir.join("archive"), format).unwrap();
         for tag in TAGS {
             let (points, quality) = archive.read(tag).unwrap();
             let mut at = 0;
@@ -492,9 +527,15 @@ mod tests {
 
     #[test]
     fn writing_the_same_blocks_again_changes_nothing() {
-        let dir = temp_dir("again");
-        let sealed = fill(&dir);
-        let mut archive = Archive::open(&dir.join("archive")).unwrap();
+        for format in Format::ALL {
+            writing_the_same_blocks_again_changes_nothing_in(format);
+        }
+    }
+
+    fn writing_the_same_blocks_again_changes_nothing_in(format: Format) {
+        let dir = temp_dir(&format!("again-{format:?}"));
+        let sealed = fill(&dir, format);
+        let mut archive = Archive::open(&dir.join("archive"), format).unwrap();
         let files = || fs::read_dir(dir.join("archive")).unwrap().count();
         let before = files();
         // The second seal's blocks, as the snapshot re-delivers them after a crash mid-seal.
@@ -517,16 +558,90 @@ mod tests {
 
     #[test]
     fn a_crash_mid_write_leaves_no_half_file() {
-        let dir = temp_dir("crash");
-        fill(&dir);
+        for format in Format::ALL {
+            a_crash_mid_write_leaves_no_half_file_in(format);
+        }
+    }
+
+    fn a_crash_mid_write_leaves_no_half_file_in(format: Format) {
+        let dir = temp_dir(&format!("crash-{format:?}"));
+        fill(&dir, format);
         let adir = dir.join("archive");
         // A data file whose summary was never written, and a temporary file.
-        fs::write(adir.join("00000000000000ff.vortex"), b"partial").unwrap();
-        fs::write(adir.join("00000000000000ff.summary.vortex.tmp"), b"partial").unwrap();
-        let archive = Archive::open(&adir).unwrap();
-        assert!(!adir.join("00000000000000ff.vortex").exists());
-        assert!(!adir.join("00000000000000ff.summary.vortex.tmp").exists());
+        let ext = format.extension();
+        let (data, tmp) = (
+            format!("00000000000000ff.{ext}"),
+            format!("00000000000000ff.summary.{ext}.tmp"),
+        );
+        fs::write(adir.join(&data), b"partial").unwrap();
+        fs::write(adir.join(&tmp), b"partial").unwrap();
+        let archive = Archive::open(&adir, format).unwrap();
+        assert!(!adir.join(&data).exists());
+        assert!(!adir.join(&tmp).exists());
         assert_eq!(archive.summaries("door").len(), 2);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn one_archive_holds_several_formats() {
+        let dir = temp_dir("mixed");
+        let adir = dir.join("archive");
+        let mut snapshot = Snapshot::open(&dir.join("snapshot"), settings).unwrap();
+        let mut sealed: Vec<Block> = Vec::new();
+        // Four seals, the format switching between them as after an upgrade.
+        for (seal, format) in [
+            Format::Vortex,
+            Format::Parquet,
+            Format::Vortex,
+            Format::Parquet,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut archive = Archive::open(&adir, format).unwrap();
+            let seal = seal as i64;
+            for i in seal * 500..(seal + 1) * 500 {
+                snapshot
+                    .write(&TAGS.map(|t| (t, (i, value(t, i)), quality(i))))
+                    .unwrap();
+            }
+            snapshot
+                .seal(|blocks| {
+                    sealed.extend(blocks.clone());
+                    archive.write(blocks)
+                })
+                .unwrap();
+        }
+        let exts: Vec<String> = fs::read_dir(&adir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        for f in Format::ALL {
+            assert!(
+                exts.iter().any(|n| n.ends_with(f.extension())),
+                "{f:?} file written"
+            );
+        }
+        let archive = Archive::open(&adir, Format::Vortex).unwrap();
+        for tag in TAGS {
+            let points: Vec<Point> = sealed
+                .iter()
+                .filter(|b| b.tag == tag)
+                .flat_map(|b| b.points.clone())
+                .collect();
+            let bits = |p: &[Point]| p.iter().map(|p| (p.0, p.1.to_bits())).collect::<Vec<_>>();
+            assert_eq!(bits(&archive.read(tag).unwrap().0), bits(&points), "{tag}");
+            assert_eq!(archive.summaries(tag).len(), 4, "{tag}");
+        }
+        // A seal already stored in Parquet is found when the archive now writes Vortex.
+        let last: Vec<Block> = sealed
+            .iter()
+            .filter(|b| b.points[0].0 >= 1500)
+            .cloned()
+            .collect();
+        let mut archive = Archive::open(&adir, Format::Vortex).unwrap();
+        archive.write(last).unwrap();
+        assert_eq!(fs::read_dir(&adir).unwrap().count(), exts.len());
         fs::remove_dir_all(&dir).unwrap();
     }
 }

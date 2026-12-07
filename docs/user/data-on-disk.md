@@ -15,7 +15,7 @@ Every write is appended to `snapshot/wal` and synced to disk before it is acknow
 
 ## Archive files
 
-Sealed data is stored in [Vortex](https://github.com/vortex-data/vortex), an open columnar format. Each data file holds every tag's block from one seal:
+Sealed data is stored in [Vortex](https://github.com/vortex-data/vortex), an open columnar format, or in Parquet if VajraDB is set to use it; the extension (`.vortex` or `.parquet`) says which, and an archive can hold both. Each data file holds every tag's block from one seal:
 
 | Column | Type | Content |
 |---|---|---|
@@ -35,6 +35,6 @@ Files are never modified after they are written, which makes backup a matter of 
 
 ## Reading the files with DuckDB
 
-The [design](../design.md#storage) chapter gives a DuckDB view, `points`, that joins each data file with its summary and returns plain `(tag, t, value, quality)`. It has not been tested against DuckDB yet, and it cannot decode lossless blocks stored as raw bits. The planned `vajradb-cli export` command will write any tag as plain Parquet or CSV with no such gap.
+The [design](../design.md#storage) chapter gives a DuckDB view, `points`, that joins each data file with its summary and returns plain `(tag, t, value, quality)`. It reads Vortex files; for Parquet files use `read_parquet` with the same globs ending in `.parquet`. It has not been tested against DuckDB yet, and it cannot decode lossless blocks stored as raw bits. The planned `vajradb-cli export` command will write any tag as plain Parquet or CSV with no such gap.
 
 The file format is an implementation detail: VajraDB may change formats in the future, keeping old files readable. For anything long-lived, prefer the server's query API or the export command over reading the files directly.
