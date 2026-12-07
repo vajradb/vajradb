@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/logo.svg" width="128" alt="VajraDB logo: a lightning bolt drawn as three straight segments between four points, inside a diamond"></p>
+
 # VajraDB
 
 An open-source time-series historian for industrial data: sensors, PLCs and plant systems.
