@@ -4,7 +4,7 @@ Instructions for coding agents working in this repository. Humans: see [CONTRIBU
 
 ## Project
 
-VajraDB is an open-source time-series historian for industrial data, written in Rust (2024 edition) under Apache 2.0. It stores one series per tag and compresses it to a guaranteed per-tag error. It is early: only the `codec` module exists.
+VajraDB is an open-source time-series historian for industrial data, written in Rust (2024 edition) under Apache 2.0. It stores one series per tag and compresses it to a guaranteed per-tag error. It is early: only the `codec` and `file` modules exist.
 
 Read before changing anything non-trivial:
 - [docs/design.md](docs/design.md): where the design is heading (data model, storage, queries, collectors, prior art).
@@ -14,6 +14,7 @@ Read before changing anything non-trivial:
 
 - `src/lib.rs`: crate root. One crate, `vajradb`; split into more only when a second piece (server, collectors) arrives.
 - `src/codec.rs`: error-bounded compression: `swinging_door` (Swing filter, continuous tags), `deadband` (step tags), `default_step`, readers `interpolate` and `hold`, and the `synthetic` test signal. Unit tests live at the bottom.
+- `src/file.rs`: kept points as Arrow record batches (`t` Int64; `v` Int64 grid steps, or Float64 when step is 0) written to and read from Vortex and Parquet, synchronously (Vortex runs on a `SingleThreadRuntime`). The step is a per-tag setting, not stored in the file.
 - `examples/ratio.rs`: points kept at each error bound.
 - `docs/`: design and compression docs. `assets/`: logos (generated SVGs, PNGs rendered with `rsvg-convert`).
 

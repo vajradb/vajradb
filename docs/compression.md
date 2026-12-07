@@ -42,7 +42,7 @@ These count points, not bytes, on synthetic data. They say little about real pla
 ## Decisions
 
 - **Stored values are whole numbers on a per-tag grid**, not arbitrary floats. Values on this path skip ALP, the decimal-aware float encoder; ALP is only for lossless tags.
-- **Encodings come from the file format.** Kept points are written as Arrow batches to Vortex files (Parquet as fallback), which apply FastLanes bit-packing and ALP. VajraDB does not hand-write integer or float encoders.
+- **Encodings come from the file format.** Kept points are written as Arrow batches to Vortex files (Parquet as fallback), which apply FastLanes bit-packing and ALP. VajraDB does not hand-write integer or float encoders. The `file` module does this: values go in as whole numbers of grid steps (Int64), or as raw Float64 when the step is 0, and come back exactly.
 - **Step tags use deadband**, not swinging door.
 - **Raw values come from lossless mode, not classic swinging door.** Each tag is either `bounded` (the default) or `lossless`. A lossless tag skips the error-bounded stage and goes straight to lossless encoding. Classic swinging door is not offered: it stores real readings but breaks the bound. *(Not built yet.)*
 
@@ -53,7 +53,7 @@ These count points, not bytes, on synthetic data. They say little about real pla
 
 ## Next
 
-1. Write kept points to Vortex and Parquet, and report bytes per point from the file sizes.
+1. Report bytes per point from Vortex and Parquet file sizes. A first look on the synthetic signal: raw values take 6.6 bytes per point in Vortex and 13 in Parquet, but a small file of 1,233 kept points is smaller in Parquet (7.3 KB) than in Vortex (12.3 KB), which suggests a fixed per-file cost of roughly 10 KB in Vortex. Files should hold many points, or many tags.
 2. Measure on public datasets used in the literature (the UCR archive and the datasets in Matt et al.), then on real plant data.
 3. A codec whose segments need not connect (Slide filter or optimal streaming PLA), compared with the Swing filter in bytes per point.
 4. If it pays off, merge similar segments (Sim-Piece, Mix-Piece).

@@ -5,3 +5,11 @@ version = "0.0.0"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/vajradb/vajradb"
+
+[dependencies]
+arrow-array = "60.2"
+arrow-schema = "60.2"
+arrow-select = "60.2"
+bytes = "1.12.2"
+parquet = { version = "60.2", default-features = false, features = ["arrow", "zstd"] }
+vortex = { version = "0.96", default-features = false, features = ["files", "zstd"] }

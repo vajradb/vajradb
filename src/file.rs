@@ -1,0 +1,181 @@
+//! Kept points as Arrow record batches, written to and read from Vortex and Parquet files.
+//!
+//! A batch has two columns: `t` (Int64 timestamps) and `v`. When a tag has a grid step, `v`
+//! holds whole numbers of steps (Int64), so the file format packs it as integers; with step 0
+//! (no snapping, or lossless tags) `v` holds the raw values (Float64). The file formats do the
+//! encoding: Vortex applies FastLanes bit-packing and ALP, Parquet its own encodings and zstd.
+//!
+//! The step is not stored in the file: it is a per-tag setting, passed back in on read.
+
+use std::sync::Arc;
+
+use arrow_array::{Array, Float64Array, Int64Array, RecordBatch, RecordBatchReader, StructArray};
+use arrow_schema::{DataType, Field, Schema};
+use parquet::arrow::ArrowWriter;
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::basic::{Compression, ZstdLevel};
+use parquet::file::properties::WriterProperties;
+use vortex::VortexSessionDefault;
+use vortex::array::VortexSessionExecute;
+use vortex::array::iter::ArrayIteratorExt;
+use vortex::arrow::{ArrowSessionExt, ExecuteArrowExt};
+use vortex::file::{OpenOptionsSessionExt, WriteOptionsSessionExt};
+use vortex::io::runtime::BlockingRuntime;
+use vortex::io::runtime::single::SingleThreadRuntime;
+use vortex::io::session::RuntimeSessionExt;
+use vortex::session::VortexSession;
+
+use crate::codec::Point;
+
+pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+/// The points as a record batch. With `step > 0`, values must already be multiples of `step`
+/// (as the codecs store them); they are stored as `round(v / step)`.
+pub fn to_batch(points: &[Point], step: f64) -> RecordBatch {
+    let t = Int64Array::from_iter_values(points.iter().map(|p| p.0));
+    let (v, vtype): (Arc<dyn Array>, _) = if step > 0.0 {
+        let k = points.iter().map(|p| (p.1 / step).round() as i64);
+        (Arc::new(Int64Array::from_iter_values(k)), DataType::Int64)
+    } else {
+        let v = points.iter().map(|p| p.1);
+        (
+            Arc::new(Float64Array::from_iter_values(v)),
+            DataType::Float64,
+        )
+    };
+    let schema = Schema::new(vec![
+        Field::new("t", DataType::Int64, false),
+        Field::new("v", vtype, false),
+    ]);
+    RecordBatch::try_new(Arc::new(schema), vec![Arc::new(t), v]).expect("columns match schema")
+}
+
+/// The points in a batch made by [`to_batch`] with the same `step`.
+pub fn from_batch(batch: &RecordBatch, step: f64) -> Result<Vec<Point>> {
+    let t = column::<Int64Array>(batch, "t")?;
+    let v: Vec<f64> = if step > 0.0 {
+        let k = column::<Int64Array>(batch, "v")?;
+        k.values().iter().map(|&k| k as f64 * step).collect()
+    } else {
+        column::<Float64Array>(batch, "v")?.values().to_vec()
+    };
+    Ok(t.values().iter().copied().zip(v).collect())
+}
+
+fn column<'a, A: 'static>(batch: &'a RecordBatch, name: &str) -> Result<&'a A> {
+    batch
+        .column_by_name(name)
+        .and_then(|c| c.as_any().downcast_ref::<A>())
+        .ok_or_else(|| format!("column {name} missing or of the wrong type").into())
+}
+
+/// The batch as a Parquet file, compressed with zstd.
+pub fn write_parquet(batch: &RecordBatch) -> Result<Vec<u8>> {
+    let props = WriterProperties::builder()
+        .set_compression(Compression::ZSTD(ZstdLevel::default()))
+        .build();
+    let mut bytes = Vec::new();
+    let mut writer = ArrowWriter::try_new(&mut bytes, batch.schema(), Some(props))?;
+    writer.write(batch)?;
+    writer.close()?;
+    Ok(bytes)
+}
+
+/// The batch in a Parquet file made by [`write_parquet`].
+pub fn read_parquet(bytes: Vec<u8>) -> Result<RecordBatch> {
+    let reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes))?.build()?;
+    let schema = reader.schema();
+    let batches = reader.collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(arrow_select::concat::concat_batches(&schema, &batches)?)
+}
+
+/// The batch as a Vortex file, with Vortex's default compression.
+pub fn write_vortex(batch: &RecordBatch) -> Result<Vec<u8>> {
+    let runtime = SingleThreadRuntime::default();
+    let session = vortex_session(&runtime);
+    let array = session
+        .arrow()
+        .from_arrow_record_batch(batch.clone(), &batch.schema())?;
+    let mut bytes = Vec::new();
+    session
+        .write_options()
+        .blocking(&runtime)
+        .write(&mut bytes, array.to_array_iterator())?;
+    Ok(bytes)
+}
+
+/// The batch in a Vortex file made by [`write_vortex`].
+pub fn read_vortex(bytes: Vec<u8>) -> Result<RecordBatch> {
+    let runtime = SingleThreadRuntime::default();
+    let session = vortex_session(&runtime);
+    let array = session
+        .open_options()
+        .open_buffer(bytes)?
+        .scan()?
+        .into_array_iter(&runtime)?
+        .read_all()?;
+    let arrow = array.execute_arrow(None, &mut session.create_execution_ctx())?;
+    let st = arrow
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .ok_or("Vortex file is not a table")?;
+    Ok(RecordBatch::from(st.clone()))
+}
+
+/// A Vortex session whose work runs on `runtime`, on the calling thread: no async runtime needed.
+// ponytail: a session per call; keep one per process if file I/O becomes hot.
+fn vortex_session(runtime: &SingleThreadRuntime) -> VortexSession {
+    VortexSession::default().with_handle(runtime.handle())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codec::{default_step, swinging_door, synthetic};
+
+    #[test]
+    fn round_trips_exactly() {
+        let data = synthetic(20_000, 0.2);
+        for (points, step) in [
+            (
+                swinging_door(&data, 0.5, default_step(0.5)),
+                default_step(0.5),
+            ),
+            (swinging_door(&data, 0.5, 0.0), 0.0),
+            (data.clone(), 0.0), // lossless: raw values
+        ] {
+            let batch = to_batch(&points, step);
+            for (name, back) in [
+                (
+                    "parquet",
+                    read_parquet(write_parquet(&batch).unwrap()).unwrap(),
+                ),
+                (
+                    "vortex",
+                    read_vortex(write_vortex(&batch).unwrap()).unwrap(),
+                ),
+            ] {
+                assert_eq!(
+                    from_batch(&back, step).unwrap(),
+                    points,
+                    "{name}, step {step}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn empty_round_trips() {
+        let batch = to_batch(&[], 0.1);
+        assert!(
+            from_batch(&read_parquet(write_parquet(&batch).unwrap()).unwrap(), 0.1)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            from_batch(&read_vortex(write_vortex(&batch).unwrap()).unwrap(), 0.1)
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
