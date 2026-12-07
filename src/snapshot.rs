@@ -26,6 +26,7 @@ use std::path::Path;
 
 use twox_hash::XxHash64;
 
+use crate::catalog::{Codec, Settings};
 use crate::codec::{Deadband, Pla, Point, SwingingDoor};
 use crate::file::Result;
 
@@ -39,27 +40,6 @@ pub const GOOD: Quality = 0;
 /// Whether `q` has Bad severity.
 pub fn is_bad(q: Quality) -> bool {
     q >= 0x8000_0000
-}
-
-/// How a tag is stored.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Codec {
-    /// Continuous tag: swinging door ([`SwingingDoor`]).
-    SwingingDoor,
-    /// Continuous tag: segments that need not connect ([`Pla`]).
-    Pla,
-    /// Step tag ([`Deadband`]).
-    Deadband,
-    /// Every point exactly as written.
-    Lossless,
-}
-
-/// A tag's storage settings. `dev` and `step` are ignored for [`Codec::Lossless`].
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Settings {
-    pub codec: Codec,
-    pub dev: f64,
-    pub step: f64,
 }
 
 /// A sealed block: one tag's stored points, on the grid `step` (0 for lossless), and the
@@ -136,31 +116,38 @@ struct Tag {
     current: (Point, Quality),
 }
 
+/// Looks up a tag's settings in the catalog.
+type Lookup = Box<dyn Fn(&str) -> Option<Settings> + Send>;
+
 /// Each tag's current value and unsealed points, backed by a write-ahead log in a directory.
 pub struct Snapshot {
     wal: File,
-    // ponytail: a fixed lookup until the catalog subsystem exists; it will hand settings in.
-    settings: fn(&str) -> Settings,
+    /// Each tag's settings, from the catalog; `None` for a tag it does not have.
+    settings: Lookup,
     tags: HashMap<String, Tag>,
 }
 
 impl Snapshot {
     /// Opens the snapshot in `dir`, creating it if needed, and replays its log. A tag's
-    /// settings come from `settings` the first time the tag is seen.
-    pub fn open(dir: &Path, settings: fn(&str) -> Settings) -> Result<Self> {
+    /// settings come from `settings` (the catalog) when the tag is first seen and again at
+    /// each seal, so a change takes effect at the tag's next block.
+    pub fn open(
+        dir: &Path,
+        settings: impl Fn(&str) -> Option<Settings> + Send + 'static,
+    ) -> Result<Self> {
         fs::create_dir_all(dir)?;
         let path = dir.join("wal");
         let wal = OpenOptions::new().create(true).append(true).open(&path)?;
         let log = fs::read(&path)?;
         let mut snapshot = Snapshot {
             wal,
-            settings,
+            settings: Box::new(settings),
             tags: HashMap::new(),
         };
         let mut at = 0;
         while let Some((points, next)) = record(&log, at) {
             for (tag, p, q) in points {
-                snapshot.apply(&tag, p, q);
+                snapshot.apply(&tag, p, q)?;
             }
             at = next;
         }
@@ -173,8 +160,9 @@ impl Snapshot {
     }
 
     /// Writes a batch of points, each with its quality, and returns once it is on disk.
-    /// Nothing is written if any point is not after its tag's current value (late data is not
-    /// handled yet) or is not finite, unless its tag is lossless or the point is Bad.
+    /// Nothing is written if any point's tag is not in the catalog, or a point is not after
+    /// its tag's current value (late data is not handled yet) or is not finite, unless its
+    /// tag is lossless or the point is Bad.
     pub fn write(&mut self, points: &[(&str, Point, Quality)]) -> Result<()> {
         let mut last: HashMap<&str, i64> = HashMap::new();
         let mut payload = Vec::new();
@@ -186,7 +174,8 @@ impl Snapshot {
             if prev.is_some_and(|prev| t <= prev) {
                 return Err(format!("{tag}: timestamp {t} is not after {}", prev.unwrap()).into());
             }
-            if !v.is_finite() && !is_bad(q) && self.settings_of(tag).codec != Codec::Lossless {
+            let codec = self.settings_of(tag)?.codec;
+            if !v.is_finite() && !is_bad(q) && codec != Codec::Lossless {
                 return Err(format!("{tag}: value {v} at {t} is not finite").into());
             }
             let len = u16::try_from(tag.len()).map_err(|_| format!("tag too long: {tag}"))?;
@@ -205,7 +194,7 @@ impl Snapshot {
         self.wal.write_all(&rec)?;
         self.wal.sync_data()?;
         for &(tag, p, q) in points {
-            self.apply(tag, p, q);
+            self.apply(tag, p, q)?;
         }
         Ok(())
     }
@@ -257,7 +246,8 @@ impl Snapshot {
         archive(blocks)?;
         self.wal.set_len(0)?;
         self.wal.sync_all()?;
-        for g in self.tags.values_mut() {
+        for (tag, g) in self.tags.iter_mut() {
+            g.settings = (self.settings)(tag).unwrap_or(g.settings);
             g.state = State::new(g.settings, g.quality);
             g.kept.clear();
             g.kept_quality.clear();
@@ -265,14 +255,15 @@ impl Snapshot {
         Ok(())
     }
 
-    fn settings_of(&self, tag: &str) -> Settings {
-        self.tags
-            .get(tag)
-            .map_or_else(|| (self.settings)(tag), |g| g.settings)
+    fn settings_of(&self, tag: &str) -> Result<Settings> {
+        match self.tags.get(tag) {
+            Some(g) => Ok(g.settings),
+            None => (self.settings)(tag).ok_or_else(|| format!("{tag}: not in the catalog").into()),
+        }
     }
 
-    fn apply(&mut self, tag: &str, p: Point, q: Quality) {
-        let settings = self.settings_of(tag);
+    fn apply(&mut self, tag: &str, p: Point, q: Quality) -> Result<()> {
+        let settings = self.settings_of(tag)?;
         let g = self.tags.entry(tag.to_string()).or_insert_with(|| Tag {
             settings,
             state: State::new(settings, q),
@@ -290,6 +281,7 @@ impl Snapshot {
         g.state.push(p, &mut g.kept);
         g.kept_quality.resize(g.kept.len(), q);
         g.current = (p, q);
+        Ok(())
     }
 }
 
@@ -329,14 +321,14 @@ mod tests {
 
     /// Tag `exact` is lossless, `pla` and `band` use those codecs, and every other tag is
     /// swinging door; all with dev 0.5, step 0.1.
-    fn settings(tag: &str) -> Settings {
+    fn settings(tag: &str) -> Option<Settings> {
         let codec = match tag {
             "exact" => Codec::Lossless,
             "pla" => Codec::Pla,
             "band" => Codec::Deadband,
             _ => Codec::SwingingDoor,
         };
-        match tag {
+        Some(match tag {
             "exact" => Settings {
                 codec,
                 dev: 0.0,
@@ -347,7 +339,7 @@ mod tests {
                 dev: 0.5,
                 step: 0.1,
             },
-        }
+        })
     }
 
     /// Batch `i`: one point for each tag at time `i`, on a noisy sine.
@@ -518,6 +510,74 @@ mod tests {
                 assert!(err <= 0.5 + 1e-9, "{}: error {err} at {i}", b.tag);
             }
         }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn compresses_each_tag_with_its_catalog_settings() {
+        use crate::catalog::Catalog;
+        use crate::codec::{deadband, pla};
+        use std::sync::{Arc, RwLock};
+        let dir = temp_dir("catalog");
+        let line = Settings {
+            codec: Codec::Pla,
+            dev: 0.5,
+            step: 0.1,
+        };
+        let step = Settings {
+            codec: Codec::Deadband,
+            dev: 1.0,
+            step: 0.1,
+        };
+        let mut c = Catalog::open(&dir).unwrap();
+        c.set("line", line).unwrap();
+        c.set("step", step).unwrap();
+        drop(c);
+
+        // After a restart, the catalog drives the snapshot.
+        let open = || {
+            let c = Arc::new(RwLock::new(Catalog::open(&dir).unwrap()));
+            let lookup = c.clone();
+            let s = Snapshot::open(&dir, move |t| lookup.read().unwrap().get(t)).unwrap();
+            (c, s)
+        };
+        let (catalog, mut s) = open();
+        let raw: Vec<Point> = (0..500).map(|i| batch(i)[0].1).collect();
+        for &p in &raw[..250] {
+            s.write(&[("line", p, GOOD), ("step", p, GOOD)]).unwrap();
+        }
+        let unknown = s
+            .write(&[("nope", (1, 1.0), GOOD)])
+            .unwrap_err()
+            .to_string();
+        assert_eq!(unknown, "nope: not in the catalog");
+        // A change of settings waits for the tag's next block.
+        catalog
+            .write()
+            .unwrap()
+            .set("line", Settings { dev: 2.0, ..line })
+            .unwrap();
+        let mut blocks = Vec::new();
+        s.seal(|b| {
+            blocks.extend(b);
+            Ok(())
+        })
+        .unwrap();
+        for &p in &raw[250..] {
+            s.write(&[("line", p, GOOD), ("step", p, GOOD)]).unwrap();
+        }
+        drop(s); // and the unsealed half survives a restart
+        let (_, mut s) = open();
+        s.seal(|b| {
+            blocks.extend(b);
+            Ok(())
+        })
+        .unwrap();
+        let get = |tag: &str, n: usize| blocks.iter().filter(|b| b.tag == tag).nth(n).unwrap();
+        assert_eq!(get("line", 0).points, pla(&raw[..250], 0.5, 0.1));
+        assert_eq!(get("line", 1).points, pla(&raw[250..], 2.0, 0.1));
+        assert_eq!(get("step", 0).points, deadband(&raw[..250], 1.0, 0.1));
+        assert!(get("step", 0).hold && !get("line", 0).hold);
         fs::remove_dir_all(&dir).unwrap();
     }
 

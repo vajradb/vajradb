@@ -4,6 +4,7 @@ VajraDB keeps recent readings in a write-ahead log and seals them periodically i
 
 ```text
 data/
+  catalog.tsv                       tags and their settings
   snapshot/wal                      recent readings, not yet sealed
   archive/<hash>.vortex             one file per seal, all tags
   archive/<hash>.summary.vortex     per-tag summaries of that file

@@ -95,7 +95,7 @@ Inside the server, VajraDB is split into subsystems along the lines established 
 
 | Subsystem | Owns |
 |---|---|
-| `catalog` | Tags and their settings (mode, deviations, step, codec), later security |
+| `catalog` | Tags and their settings (codec, deviation, step), in a text file rewritten atomically on each change; later security |
 | `snapshot` | Each tag's current value, the write-ahead log and in-memory buffers, and running the codec as points arrive |
 | `archive` | Sealed files and their summaries, history queries, merging late data |
 | `updates` | Live subscriptions: telling clients when a value changes (later) |

@@ -4,7 +4,7 @@ Instructions for coding agents working in this repository. Humans: see [CONTRIBU
 
 ## Project
 
-VajraDB is an open-source time-series historian for industrial data, written in Rust (2024 edition) under Apache 2.0. It stores one series per tag and compresses it to a guaranteed per-tag error. It is early: only the `codec`, `file`, `snapshot` and `archive` modules exist.
+VajraDB is an open-source time-series historian for industrial data, written in Rust (2024 edition) under Apache 2.0. It stores one series per tag and compresses it to a guaranteed per-tag error. It is early: only the `codec`, `file`, `catalog`, `snapshot` and `archive` modules exist.
 
 Read before changing anything non-trivial:
 - [docs/design.md](docs/design.md): where the design is heading (data model, storage, queries, collectors, prior art).
@@ -15,6 +15,7 @@ Read before changing anything non-trivial:
 - `src/lib.rs`: crate root. One crate, `vajradb`; split into more only when a second piece (server, collectors) arrives.
 - `src/codec.rs`: error-bounded compression: `swinging_door` (Swing filter) and `pla` (optimal disjoint segments) for continuous tags, `deadband` (step tags), each a streaming struct (`SwingingDoor`, `Pla`, `Deadband`: `push`, `finish`) with a slice function over it, `default_step`, readers `interpolate` and `hold`, and the `synthetic` test signal. Unit tests live at the bottom.
 - `src/file.rs`: kept points as Arrow record batches (`t` Int64; `v` Int64 grid steps, or with step 0 stored exactly: Int64 at the data's own decimals, or Float64) written to and read from Vortex and Parquet, synchronously (Vortex runs on a `SingleThreadRuntime`). The step is a per-tag setting, not stored in the file.
+- `src/catalog.rs`: the catalog subsystem: `Codec`, `Settings` (validated) and the tags, stored in `catalog.tsv` (tag, codec, dev, step per line), rewritten atomically on each change.
 - `src/snapshot.rs`: the snapshot subsystem: each tag's current value and unsealed points with their quality (OPC UA status codes; the codec runs per stretch of equal quality), a write-ahead log synced before each write is acknowledged and replayed on open, and `seal`, which hands blocks to the archive. Its kill test re-runs the test binary as a writer and SIGKILLs it.
 - `src/archive.rs`: the archive subsystem: one data file per seal, in the archive's `file::Format` (Vortex or Parquet; files are read by extension, so formats can mix) (`tag`, `t`, `v` as whole numbers, `q`) plus a summary file per data file (decoding, row range, count, first, last, min, max, time-weighted integral per tag), written atomically and named by content hash so re-delivered blocks are no-ops.
 - `examples/ratio.rs`: points kept and bytes per point at each error bound, on a synthetic signal or a CSV file.

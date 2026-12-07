@@ -369,20 +369,21 @@ fn read_summaries(b: RecordBatch) -> Result<Vec<Summary>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::catalog::{Codec, Settings};
     use crate::codec::{hold, interpolate};
-    use crate::snapshot::{Codec, GOOD, Settings, Snapshot};
+    use crate::snapshot::{GOOD, Snapshot};
 
     const UNCERTAIN: Quality = 0x4000_0000;
     const BAD: Quality = 0x8000_0000;
 
-    fn settings(tag: &str) -> Settings {
+    fn settings(tag: &str) -> Option<Settings> {
         let (codec, dev, step) = match tag {
             "door" => (Codec::SwingingDoor, 0.5, 0.1),
             "pla" => (Codec::Pla, 0.5, 0.1),
             "band" => (Codec::Deadband, 0.5, 0.1),
             _ => (Codec::Lossless, 0.0, 0.0), // "exact" (2 decimals) and "raw" (any float)
         };
-        Settings { codec, dev, step }
+        Some(Settings { codec, dev, step })
     }
 
     fn quality(i: i64) -> Quality {

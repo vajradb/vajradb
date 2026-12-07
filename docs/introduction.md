@@ -13,7 +13,7 @@ VajraDB is early. What exists today is a Rust library:
 | Compression codecs (swinging door, optimal line segments, deadband, lossless) | Built |
 | Write-ahead log, crash recovery, quality codes | Built |
 | Archive files with per-tag summaries | Built |
-| Catalog of tags and their settings | Planned |
+| Catalog of tags and their settings | Built |
 | Historian server with an HTTP query API | Planned |
 | MQTT and OPC UA collectors | Planned |
 | SQL over Arrow Flight SQL, command-line tool | Planned |
