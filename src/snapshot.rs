@@ -11,8 +11,13 @@
 //! the log only once the archive has stored them. A crash between the two replays the log, so
 //! the archive must accept a block it already has.
 //!
+//! Every point carries a [`Quality`]. A tag's codec runs separately on each stretch of equal
+//! quality, so no segment crosses a change and the bound holds within every stretch. Of a Bad
+//! stretch, a tag that is not lossless stores only the first point and a point at each change
+//! of code, with value 0: a Bad reading's value is not a measurement.
+//!
 //! Log record: `len: u32`, `xxh64(payload): u64`, then `payload`: for each point, `tag_len:
-//! u16`, the tag in UTF-8, `t: i64`, `v: f64`, all little-endian.
+//! u16`, the tag in UTF-8, `t: i64`, `v: f64`, `quality: u32`, all little-endian.
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -23,6 +28,18 @@ use twox_hash::XxHash64;
 
 use crate::codec::{Deadband, Pla, Point, SwingingDoor};
 use crate::file::Result;
+
+/// A reading's quality: an OPC UA status code. The top two bits are the severity: Good (0),
+/// Uncertain (`0x4000_0000`) or Bad (`0x8000_0000`; the reserved `0xC000_0000` counts as Bad).
+pub type Quality = u32;
+
+/// The quality of a reading that came without one.
+pub const GOOD: Quality = 0;
+
+/// Whether `q` has Bad severity.
+pub fn is_bad(q: Quality) -> bool {
+    q >= 0x8000_0000
+}
 
 /// How a tag is stored.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -45,12 +62,14 @@ pub struct Settings {
     pub step: f64,
 }
 
-/// A sealed block: one tag's stored points, on the grid `step` (0 for lossless).
+/// A sealed block: one tag's stored points, on the grid `step` (0 for lossless), and the
+/// quality of each.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Block {
     pub tag: String,
     pub step: f64,
     pub points: Vec<Point>,
+    pub quality: Vec<Quality>,
 }
 
 #[derive(Clone, Debug)]
@@ -59,10 +78,17 @@ enum State {
     Pla(Pla),
     Band(Deadband),
     Lossless,
+    /// A Bad stretch of a tag that is not lossless: stores its first point, with value 0.
+    Bad {
+        started: bool,
+    },
 }
 
 impl State {
-    fn new(s: Settings) -> Self {
+    fn new(s: Settings, q: Quality) -> Self {
+        if is_bad(q) && s.codec != Codec::Lossless {
+            return State::Bad { started: false };
+        }
         match s.codec {
             Codec::SwingingDoor => State::Door(SwingingDoor::new(s.dev, s.step)),
             Codec::Pla => State::Pla(Pla::new(s.dev, s.step)),
@@ -77,6 +103,12 @@ impl State {
             State::Pla(c) => c.push(p, out),
             State::Band(c) => c.push(p, out),
             State::Lossless => out.push(p),
+            State::Bad { started } => {
+                if !*started {
+                    out.push((p.0, 0.0));
+                    *started = true;
+                }
+            }
         }
     }
 
@@ -85,18 +117,21 @@ impl State {
             State::Door(c) => c.finish(out),
             State::Pla(c) => c.finish(out),
             State::Band(c) => c.finish(out),
-            State::Lossless => {}
+            State::Lossless | State::Bad { .. } => {}
         }
     }
 }
 
 struct Tag {
     settings: Settings,
+    /// The codec for the current stretch, and the stretch's quality.
     state: State,
-    /// Points the codec has made final since the last seal.
+    quality: Quality,
+    /// Points made final since the last seal, and the quality of each.
     kept: Vec<Point>,
+    kept_quality: Vec<Quality>,
     /// The last point written, sealed or not.
-    current: Point,
+    current: (Point, Quality),
 }
 
 /// Each tag's current value and unsealed points, backed by a write-ahead log in a directory.
@@ -122,8 +157,8 @@ impl Snapshot {
         };
         let mut at = 0;
         while let Some((points, next)) = record(&log, at) {
-            for (tag, p) in points {
-                snapshot.apply(&tag, p);
+            for (tag, p, q) in points {
+                snapshot.apply(&tag, p, q);
             }
             at = next;
         }
@@ -135,21 +170,21 @@ impl Snapshot {
         Ok(snapshot)
     }
 
-    /// Writes a batch of points and returns once it is on disk. Nothing is written if any
-    /// point is not after its tag's current value (late data is not handled yet) or, for a
-    /// tag that is not lossless, is not finite.
-    pub fn write(&mut self, points: &[(&str, Point)]) -> Result<()> {
+    /// Writes a batch of points, each with its quality, and returns once it is on disk.
+    /// Nothing is written if any point is not after its tag's current value (late data is not
+    /// handled yet) or is not finite, unless its tag is lossless or the point is Bad.
+    pub fn write(&mut self, points: &[(&str, Point, Quality)]) -> Result<()> {
         let mut last: HashMap<&str, i64> = HashMap::new();
         let mut payload = Vec::new();
-        for &(tag, (t, v)) in points {
+        for &(tag, (t, v), q) in points {
             let prev = last
                 .get(tag)
                 .copied()
-                .or_else(|| self.tags.get(tag).map(|g| g.current.0));
+                .or_else(|| self.tags.get(tag).map(|g| g.current.0.0));
             if prev.is_some_and(|prev| t <= prev) {
                 return Err(format!("{tag}: timestamp {t} is not after {}", prev.unwrap()).into());
             }
-            if !v.is_finite() && self.settings_of(tag).codec != Codec::Lossless {
+            if !v.is_finite() && !is_bad(q) && self.settings_of(tag).codec != Codec::Lossless {
                 return Err(format!("{tag}: value {v} at {t} is not finite").into());
             }
             let len = u16::try_from(tag.len()).map_err(|_| format!("tag too long: {tag}"))?;
@@ -157,6 +192,7 @@ impl Snapshot {
             payload.extend(tag.as_bytes());
             payload.extend(t.to_le_bytes());
             payload.extend(v.to_le_bytes());
+            payload.extend(q.to_le_bytes());
             last.insert(tag, t);
         }
         let len = u32::try_from(payload.len()).map_err(|_| "batch too large")?;
@@ -166,29 +202,30 @@ impl Snapshot {
         rec.extend(&payload);
         self.wal.write_all(&rec)?;
         self.wal.sync_data()?;
-        for &(tag, p) in points {
-            self.apply(tag, p);
+        for &(tag, p, q) in points {
+            self.apply(tag, p, q);
         }
         Ok(())
     }
 
-    /// The last point written for `tag`, sealed or not.
-    pub fn current(&self, tag: &str) -> Option<Point> {
+    /// The last point written for `tag`, sealed or not, and its quality.
+    pub fn current(&self, tag: &str) -> Option<(Point, Quality)> {
         self.tags.get(tag).map(|g| g.current)
     }
 
-    /// `tag`'s points since the last seal: those its codec has made final, then the current
-    /// value if it comes later. The last segment is open, so between the last final point
-    /// and the current value the bound does not hold yet.
-    pub fn unsealed(&self, tag: &str) -> Vec<Point> {
+    /// `tag`'s points since the last seal, and the quality of each: those made final, then
+    /// the current value if it comes later. The last segment is open, so between the last
+    /// final point and the current value the bound does not hold yet.
+    pub fn unsealed(&self, tag: &str) -> (Vec<Point>, Vec<Quality>) {
         let Some(g) = self.tags.get(tag) else {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         };
-        let mut points = g.kept.clone();
-        if points.last().is_none_or(|p| p.0 < g.current.0) {
-            points.push(g.current);
+        let (mut points, mut quality) = (g.kept.clone(), g.kept_quality.clone());
+        if points.last().is_none_or(|p| p.0 < g.current.0.0) {
+            points.push(g.current.0);
+            quality.push(g.current.1);
         }
-        points
+        (points, quality)
     }
 
     /// Ends every tag's block and passes the blocks to `archive`. Only if it returns `Ok` is
@@ -198,6 +235,8 @@ impl Snapshot {
         for (tag, g) in &self.tags {
             let mut points = g.kept.clone();
             g.state.clone().finish(&mut points);
+            let mut quality = g.kept_quality.clone();
+            quality.resize(points.len(), g.quality);
             if !points.is_empty() {
                 let step = match g.settings.codec {
                     Codec::Lossless => 0.0,
@@ -207,6 +246,7 @@ impl Snapshot {
                     tag: tag.clone(),
                     step,
                     points,
+                    quality,
                 });
             }
         }
@@ -215,8 +255,9 @@ impl Snapshot {
         self.wal.set_len(0)?;
         self.wal.sync_all()?;
         for g in self.tags.values_mut() {
-            g.state = State::new(g.settings);
+            g.state = State::new(g.settings, g.quality);
             g.kept.clear();
+            g.kept_quality.clear();
         }
         Ok(())
     }
@@ -227,22 +268,34 @@ impl Snapshot {
             .map_or_else(|| (self.settings)(tag), |g| g.settings)
     }
 
-    fn apply(&mut self, tag: &str, p: Point) {
+    fn apply(&mut self, tag: &str, p: Point, q: Quality) {
         let settings = self.settings_of(tag);
         let g = self.tags.entry(tag.to_string()).or_insert_with(|| Tag {
             settings,
-            state: State::new(settings),
+            state: State::new(settings, q),
+            quality: q,
             kept: Vec::new(),
-            current: p,
+            kept_quality: Vec::new(),
+            current: (p, q),
         });
+        if q != g.quality {
+            // A quality change ends the stretch: finish its codec and start afresh.
+            std::mem::replace(&mut g.state, State::new(settings, q)).finish(&mut g.kept);
+            g.kept_quality.resize(g.kept.len(), g.quality);
+            g.quality = q;
+        }
         g.state.push(p, &mut g.kept);
-        g.current = p;
+        g.kept_quality.resize(g.kept.len(), q);
+        g.current = (p, q);
     }
 }
 
+/// A point as the log holds it: tag, point, quality.
+type Logged = (String, Point, Quality);
+
 /// The points of the log record at `at`, and where the next one starts; `None` at the end of
 /// the log or at a record that is short or fails its checksum.
-fn record(log: &[u8], at: usize) -> Option<(Vec<(String, Point)>, usize)> {
+fn record(log: &[u8], at: usize) -> Option<(Vec<Logged>, usize)> {
     let len = u32::from_le_bytes(log.get(at..at + 4)?.try_into().ok()?) as usize;
     let sum = u64::from_le_bytes(log.get(at + 4..at + 12)?.try_into().ok()?);
     let payload = log.get(at + 12..at + 12 + len)?;
@@ -256,8 +309,9 @@ fn record(log: &[u8], at: usize) -> Option<(Vec<(String, Point)>, usize)> {
         let tag = std::str::from_utf8(payload.get(i + 2..i + 2 + n)?).ok()?;
         let t = i64::from_le_bytes(payload.get(i + 2 + n..i + 10 + n)?.try_into().ok()?);
         let v = f64::from_le_bytes(payload.get(i + 10 + n..i + 18 + n)?.try_into().ok()?);
-        points.push((tag.to_string(), (t, v)));
-        i += 18 + n;
+        let q = u32::from_le_bytes(payload.get(i + 18 + n..i + 22 + n)?.try_into().ok()?);
+        points.push((tag.to_string(), (t, v), q));
+        i += 22 + n;
     }
     Some((points, at + 12 + len))
 }
@@ -270,16 +324,23 @@ mod tests {
     use std::path::PathBuf;
     use std::process::{Command, Stdio};
 
-    /// Tag `exact` is lossless; every other tag is swinging door with dev 0.5, step 0.1.
+    /// Tag `exact` is lossless, `pla` and `band` use those codecs, and every other tag is
+    /// swinging door; all with dev 0.5, step 0.1.
     fn settings(tag: &str) -> Settings {
+        let codec = match tag {
+            "exact" => Codec::Lossless,
+            "pla" => Codec::Pla,
+            "band" => Codec::Deadband,
+            _ => Codec::SwingingDoor,
+        };
         match tag {
             "exact" => Settings {
-                codec: Codec::Lossless,
+                codec,
                 dev: 0.0,
                 step: 0.0,
             },
             _ => Settings {
-                codec: Codec::SwingingDoor,
+                codec,
                 dev: 0.5,
                 step: 0.1,
             },
@@ -287,9 +348,9 @@ mod tests {
     }
 
     /// Batch `i`: one point for each tag at time `i`, on a noisy sine.
-    fn batch(i: i64) -> [(&'static str, Point); 2] {
+    fn batch(i: i64) -> [(&'static str, Point, Quality); 2] {
         let v = 50.0 + 10.0 * (i as f64 / 30.0).sin() + ((i * 7919) % 13) as f64 / 13.0;
-        [("exact", (i, v)), ("door", (i, v))]
+        [("exact", (i, v), GOOD), ("door", (i, v), GOOD)]
     }
 
     fn temp_dir(name: &str) -> PathBuf {
@@ -344,7 +405,7 @@ mod tests {
         let mut s = Snapshot::open(&dir, settings).unwrap();
         // Every acknowledged batch is back, in order, and nothing else: a later batch may also
         // have reached the disk before the kill, but only whole.
-        let exact = s.unsealed("exact");
+        let exact = s.unsealed("exact").0;
         let n = exact.len() as i64;
         assert!(n > acked, "recovered {n} batches, {acked} acknowledged");
         let raw: Vec<Point> = (0..n).map(|i| batch(i)[0].1).collect();
@@ -363,8 +424,97 @@ mod tests {
         s.write(&batch(n)).unwrap();
         drop(s);
         let s = Snapshot::open(&dir, settings).unwrap();
-        assert_eq!(s.unsealed("exact"), vec![batch(n)[0].1]);
-        assert_eq!(s.current("door"), Some(batch(n)[1].1));
+        assert_eq!(s.unsealed("exact").0, vec![batch(n)[0].1]);
+        assert_eq!(s.current("door"), Some((batch(n)[1].1, GOOD)));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn quality_changes_split_segments_and_bad_keeps_only_status() {
+        const UNCERTAIN: Quality = 0x4000_0000;
+        const BAD: Quality = 0x8000_0000;
+        const BAD_COMM: Quality = 0x808A_0000;
+        let quality = |i: i64| match i {
+            300..500 => UNCERTAIN,
+            700..760 => BAD,
+            760..800 => BAD_COMM,
+            _ => GOOD,
+        };
+        let value = |i: i64| match quality(i) {
+            q if is_bad(q) => f64::NAN,
+            _ => batch(i)[0].1.1,
+        };
+        let dir = temp_dir("quality");
+        let mut s = Snapshot::open(&dir, settings).unwrap();
+        for chunk in (0..1000).collect::<Vec<i64>>().chunks(10) {
+            let points: Vec<_> = chunk
+                .iter()
+                .flat_map(|&i| {
+                    ["door", "pla", "band", "exact"].map(|t| (t, (i, value(i)), quality(i)))
+                })
+                .collect();
+            s.write(&points).unwrap();
+        }
+        // Quality survives a restart: replay rebuilds the same stretches.
+        let before: Vec<_> = ["door", "pla", "band"].map(|t| s.unsealed(t)).into();
+        drop(s);
+        let mut s = Snapshot::open(&dir, settings).unwrap();
+        let after: Vec<_> = ["door", "pla", "band"].map(|t| s.unsealed(t)).into();
+        assert_eq!(before, after);
+        let mut blocks = Vec::new();
+        s.seal(|b| {
+            blocks = b;
+            Ok(())
+        })
+        .unwrap();
+        for b in &blocks {
+            // Every stored point is an input timestamp and carries that input's quality.
+            for (p, &q) in b.points.iter().zip(&b.quality) {
+                assert_eq!(q, quality(p.0), "{}: quality at {}", b.tag, p.0);
+            }
+            if b.tag == "exact" {
+                assert_eq!(b.points.len(), 1000); // lossless keeps every point, Bad ones too
+                continue;
+            }
+            // A Bad stretch is stored as its status changes only, with value 0.
+            let bad: Vec<Point> = b
+                .points
+                .iter()
+                .copied()
+                .filter(|p| is_bad(quality(p.0)))
+                .collect();
+            assert_eq!(bad, vec![(700, 0.0), (760, 0.0)], "{}", b.tag);
+            // Every Good or Uncertain input lies between stored points of its own quality (no
+            // segment crosses a change) and within the bound.
+            let read = if b.tag == "band" {
+                crate::codec::hold
+            } else {
+                crate::codec::interpolate
+            };
+            for i in (0..1000).filter(|&i| !is_bad(quality(i))) {
+                let at = b.points.partition_point(|p| p.0 < i);
+                let next = b.points[at];
+                if next.0 != i {
+                    let prev = b.points[at - 1];
+                    assert_eq!(
+                        quality(prev.0),
+                        quality(i),
+                        "{}: segment crosses into {i}",
+                        b.tag
+                    );
+                    if b.tag != "band" {
+                        assert_eq!(
+                            quality(next.0),
+                            quality(i),
+                            "{}: segment crosses at {i}",
+                            b.tag
+                        );
+                    }
+                }
+                let err = (read(&b.points, i) - value(i)).abs();
+                assert!(err <= 0.5 + 1e-9, "{}: error {err} at {i}", b.tag);
+            }
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -386,12 +536,12 @@ mod tests {
             .set_len(len - 5)
             .unwrap();
         let mut s = Snapshot::open(&dir, settings).unwrap();
-        assert_eq!(s.current("exact"), Some(batch(1)[0].1));
+        assert_eq!(s.current("exact"), Some((batch(1)[0].1, GOOD)));
         s.write(&batch(2)).unwrap();
         drop(s);
         let s = Snapshot::open(&dir, settings).unwrap();
         assert_eq!(
-            s.unsealed("exact"),
+            s.unsealed("exact").0,
             (0..3).map(|i| batch(i)[0].1).collect::<Vec<_>>()
         );
         fs::remove_dir_all(&dir).unwrap();
@@ -401,22 +551,22 @@ mod tests {
     fn rejects_a_bad_batch_whole() {
         let dir = temp_dir("reject");
         let mut s = Snapshot::open(&dir, settings).unwrap();
-        s.write(&[("door", (5, 1.0))]).unwrap();
-        let late = s.write(&[("exact", (1, 1.0)), ("door", (5, 2.0))]);
+        s.write(&[("door", (5, 1.0), GOOD)]).unwrap();
+        let late = s.write(&[("exact", (1, 1.0), GOOD), ("door", (5, 2.0), GOOD)]);
         assert!(
             late.unwrap_err()
                 .to_string()
                 .starts_with("door: timestamp 5")
         );
-        let nan = s.write(&[("door", (6, f64::NAN))]);
+        let nan = s.write(&[("door", (6, f64::NAN), GOOD)]);
         assert!(nan.is_err());
-        s.write(&[("exact", (6, f64::NAN))]).unwrap(); // lossless keeps anything
-        assert_eq!(s.current("exact").map(|p| p.0), Some(6));
+        s.write(&[("exact", (6, f64::NAN), GOOD)]).unwrap(); // lossless keeps anything
+        assert_eq!(s.current("exact").map(|c| c.0.0), Some(6));
         // The rejected batches left no trace, in memory or in the log.
         drop(s);
         let s = Snapshot::open(&dir, settings).unwrap();
-        assert_eq!(s.unsealed("door"), vec![(5, 1.0)]);
-        assert_eq!(s.unsealed("exact").len(), 1);
+        assert_eq!(s.unsealed("door").0, vec![(5, 1.0)]);
+        assert_eq!(s.unsealed("exact").0.len(), 1);
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -430,7 +580,7 @@ mod tests {
         assert!(s.seal(|_| Err("archive down".into())).is_err());
         drop(s);
         let s = Snapshot::open(&dir, settings).unwrap();
-        assert_eq!(s.unsealed("exact").len(), 10);
+        assert_eq!(s.unsealed("exact").0.len(), 10);
         fs::remove_dir_all(&dir).unwrap();
     }
 }
