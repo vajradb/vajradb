@@ -46,6 +46,29 @@ What they show:
 
 These are on synthetic data and say little about real plants. A sine is a continuous signal, so the deadband column only shows what it would cost to treat it as a step tag.
 
+## Public datasets
+
+`scripts/public-datasets.sh` runs the same example on the series Sim-Piece and Mix-Piece are evaluated on: five from the UCR archive (Cricket, FaceFour, Lightning, MoteStrain, Wafer) and three sensor series (WindSpeed, WindDirection, Pressure). Deviations are fractions of each series' value range, as in those papers. Swinging door at the default step, Vortex bytes per input point:
+
+| dataset | points | lossless | 0.1% | 0.5% | 1% | 2% | 5% |
+|---|---|---|---|---|---|---|---|
+| Cricket | 702,000 | 3.928 | 1.035 | 0.455 | 0.300 | 0.150 | 0.074 |
+| FaceFour | 39,200 | 2.622 | 0.959 | 0.720 | 0.623 | 0.458 | 0.216 |
+| Lightning | 122,694 | 3.470 | 0.859 | 0.380 | 0.258 | 0.135 | 0.066 |
+| MoteStrain | 106,848 | 3.632 | 0.885 | 0.424 | 0.316 | 0.245 | 0.138 |
+| Wafer | 1,088,928 | 1.854 | 0.333 | 0.166 | 0.135 | 0.114 | 0.073 |
+| WindSpeed | 4,119,081 | 0.955 | **0.965** | 0.790 | 0.639 | 0.336 | 0.144 |
+| WindDirection | 1,169,510 | 1.604 | 1.555 | 1.053 | 0.938 | 0.534 | 0.336 |
+| Pressure | 12,098,677 | 0.359 | 0.075 | 0.015 | 0.008 | 0.005 | 0.001 |
+
+What they show:
+- **Bounded storage wins on the UCR series**, by 2.7x to 5.6x at 0.1% of the range and 12x to 53x at 5%. Their values are 32-bit floats with many significant digits, so lossless storage has little to work with.
+- **On the wind series it barely wins, or loses, at tight bounds.** WindSpeed has two decimals: at 0.1% the default step (0.001) is finer than its resolution (0.01), and the bounded file is larger than the lossless one. WindDirection is rough enough that the door keeps 93% of its points. Both are cases for picking the smaller of bounded and lossless storage per block.
+- **Deadband sometimes keeps fewer points than the door**: on Pressure, which moves in steps, at every bound, on FaceFour up to 1% and on Wafer from 0.5% up. Both readers meet the bound, so a block could also use whichever codec is smaller.
+- **Timestamps here are regular** (0, 1, 2, ...), which flatters the lossless rows: real plant timestamps are irregular, so these lossless figures are a best case.
+
+Sim-Piece and Mix-Piece on the same files and bounds are not measured yet. Their benchmark reports ratios against 8 bytes per point, so bytes per point is 8 divided by their ratio.
+
 ## Decisions
 
 - **Stored values are whole numbers on a per-tag grid**, not arbitrary floats. Values on this path skip ALP, the decimal-aware float encoder; ALP is only for lossless tags.
@@ -61,7 +84,7 @@ These are on synthetic data and say little about real plants. A sine is a contin
 
 ## Next
 
-1. Measure on public datasets used in the literature (the UCR archive and the datasets in Matt et al.), then on real plant data.
+1. Measure on real plant data; then on the datasets in Matt et al.
 2. A codec whose segments need not connect (Slide filter or optimal streaming PLA), compared with the Swing filter in bytes per point.
-3. If it pays off, merge similar segments (Sim-Piece, Mix-Piece).
+3. If it pays off, merge similar segments (Sim-Piece, Mix-Piece). Run their code on the public datasets above for a direct comparison.
 4. Compare with TimescaleDB (configured as in [design.md](design.md)), IoTDB, ModelarDB and published PI figures on the same data, at the same error bound.

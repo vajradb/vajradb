@@ -34,6 +34,7 @@ One crate, `vajradb`, split into more when a second piece (the server, the colle
 cargo test
 cargo run --release --example ratio              # synthetic signal
 cargo run --release --example ratio -- data.csv  # your own series: `timestamp,value` or `value` per line
+scripts/public-datasets.sh                       # the public datasets in docs/compression.md
 ```
 
 ## License
