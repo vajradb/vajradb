@@ -1,0 +1,72 @@
+# Contributing to VajraDB
+
+Thanks for your interest. VajraDB is early: the compression code exists, and storage, queries and collectors don't yet. That makes now a good time to shape the design, and a bad time to expect stable APIs.
+
+By taking part you agree to follow the [Code of Conduct](CODE_OF_CONDUCT.md). To report a security issue, follow [SECURITY.md](SECURITY.md) instead of opening a public issue.
+
+## Where to start
+
+- Read [docs/design.md](docs/design.md) for where the project is heading and [docs/compression.md](docs/compression.md) for what exists, including its open questions.
+- Browse the [epics](https://github.com/vajradb/vajradb/issues?q=is%3Aissue+is%3Aopen+label%3Aepic) for planned work, and issues labelled `good first issue` or `help wanted`.
+- **Real plant data** is the most useful contribution right now. If you can share a dataset (or know a public one), open an issue.
+
+## Before you write code
+
+- **Small fixes** (typos, docs, obvious bugs): open a pull request directly.
+- **Anything larger** (a new codec, a format change, a new dependency, a public API change): open an issue first so the approach can be agreed before you spend time on it.
+- **Compression changes** must keep the error bound. Add or extend a test that checks it, and report the ratio before and after (`cargo run --release --example ratio`).
+
+## Development
+
+You need a recent stable Rust toolchain ([rustup](https://rustup.rs)). The crate uses the 2024 edition.
+
+```sh
+cargo build
+cargo test
+cargo run --release --example ratio
+```
+
+Before opening a pull request, run what CI runs:
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+### Code style
+
+- `rustfmt` formatting and no clippy warnings.
+- Keep it simple: no abstraction until a second use needs it, and no new dependency for what a few lines can do.
+- Document public items. Say what a function guarantees (such as an error bound) and when it panics.
+- Every behaviour change comes with a test.
+
+## Pull requests
+
+- One logical change per pull request; keep it small enough to review in one sitting.
+- Write commit messages in the imperative mood ("Add deadband codec", not "Added…"), with a body explaining *why* when it isn't obvious.
+- Update the docs in `docs/` and the README when behaviour or design changes.
+- Fill in the pull request template. CI must pass before review.
+- A maintainer will review it. Expect questions; they're about the code, not you.
+
+## Tracker
+
+Work is tracked in this repository's GitHub issues. Each feature is an issue labelled `epic`, and its sub-issues are the deliverables and decisions, each small enough to land in one change. Open design questions are labelled `question`. This section is the only place that names the tracker; elsewhere, say "file an issue".
+
+- **Referencing an issue:** keep the issue number out of the commit subject. Put it in a trailer at the end of the message: `Fixes: #12` closes the issue when the commit lands on `main`, and `Refs: #12` only mentions it. Use `Fixes` for the commit that completes the work, so the epic's progress stays current. Pull request bodies do the same.
+- **No issue numbers in code comments.** A comment says why; the issue goes in the commit.
+- **Deferred work** becomes a new sub-issue under the right epic, not a TODO in the code.
+
+## Sign your commits (DCO)
+
+VajraDB uses the [Developer Certificate of Origin](https://developercertificate.org/) instead of a contributor licence agreement. Sign off each commit to certify that you wrote the change or otherwise have the right to submit it under the project's license:
+
+```sh
+git commit -s
+```
+
+This adds a line like `Signed-off-by: Your Name <you@example.com>`, using your git name and email. To sign off commits you already made: `git rebase --signoff main`.
+
+## License
+
+VajraDB is licensed under the [Apache License 2.0](LICENSE). Contributions are accepted under the same license (Apache 2.0, section 5), with no CLA. Copyright stays with each contributor, so the project can't be relicensed without their consent.
