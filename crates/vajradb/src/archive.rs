@@ -36,8 +36,12 @@
 //!
 //! Each file's extension names its format, and files are read by it, so one archive can hold
 //! several formats: changing the format for new seals leaves old files readable.
+//!
+//! [`Archive::compact`] folds the late files into the data files, rewriting those whose
+//! blocks change under new names, behind a journal that [`Archive::open`] uses to finish or
+//! undo a compaction a crash stopped (see docs/design.md, Storage).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -49,9 +53,20 @@ use arrow_array::{
 };
 use twox_hash::XxHash64;
 
+use crate::catalog::Codec;
 use crate::codec::Point;
 use crate::file::{Format, Result, column, decimals};
+use crate::query::Series;
 use crate::snapshot::{Block, Quality, is_bad};
+
+/// The compaction journal's file name in the archive directory.
+const JOURNAL: &str = "compaction";
+
+/// A tag's run of points on its grid shorter than this, inside a compacted block that also
+/// holds points off the grid, is stored exactly with them rather than as a run of its own.
+// ponytail: a fixed guess at where a summary row costs more than storing the points
+// exactly; measure if compacted archives grow.
+const MIN_RUN: usize = 64;
 
 /// One tag's block in one data file: how to decode it, and figures for aggregates.
 #[derive(Clone, Debug, PartialEq)]
@@ -106,6 +121,7 @@ impl Archive {
             late: HashMap::new(),
             next_late: 0,
         };
+        archive.finish_compaction()?;
         let mut names: Vec<String> = fs::read_dir(dir)?
             .map(|e| Ok(e?.file_name().to_string_lossy().into_owned()))
             .collect::<Result<_>>()?;
@@ -194,11 +210,16 @@ impl Archive {
             &format!("{name}.summary.{ext}"),
             &f.write(&summary_batch(&summaries))?,
         )?;
-        // The renames are durable once the directory is synced. Windows can't open a
-        // directory as a file; NTFS journals renames itself.
+        self.sync_dir()?;
+        self.add(&data_name, summaries);
+        Ok(())
+    }
+
+    /// Makes the renames and removals in the directory durable. Windows can't open a
+    /// directory as a file; NTFS journals renames itself.
+    fn sync_dir(&self) -> Result<()> {
         #[cfg(unix)]
         File::open(&self.dir)?.sync_all()?;
-        self.add(&data_name, summaries);
         Ok(())
     }
 
@@ -267,6 +288,232 @@ impl Archive {
         None
     }
 
+    /// How many late files the archive holds.
+    pub fn late_files(&self) -> usize {
+        let files: HashSet<&str> = self.late.values().flatten().map(|(f, _)| &f[..]).collect();
+        files.len()
+    }
+
+    /// Folds every late file into the data files and removes the late files. Each tag with
+    /// late points has them merged into its stored points as a query merges them
+    /// ([`Series::merge`], brackets included for tags whose `codec` is not lossless), and the
+    /// data files holding the blocks that changed are rewritten under new names, with every
+    /// other tag's block in them as it was. Every query then answers as before, bit for bit.
+    ///
+    /// Late points still in the snapshot are merged on the compacted points as they are read,
+    /// one merge on top of another, which reads the same up to floating-point rounding: run it
+    /// right after a seal, which empties the snapshot's late points, for answers bit for bit.
+    ///
+    /// A crash or error part way leaves a journal that [`Archive::open`] uses to finish or
+    /// undo the compaction, so the archive answers as before either way; on an error the
+    /// archive is reopened that way at once. Errors if `codec` does not know a tag with late
+    /// points.
+    pub fn compact(&mut self, codec: impl Fn(&str) -> Option<Codec>) -> Result<()> {
+        let result = self.compact_with(&codec, &mut || Ok(()));
+        if result.is_err()
+            && let Ok(archive) = Archive::open(&self.dir, self.format)
+        {
+            *self = archive;
+        }
+        result
+    }
+
+    /// [`Archive::compact`], calling `step` after each file written or removed; an error from
+    /// it stops the compaction there, as a crash would.
+    pub(crate) fn compact_with(
+        &mut self,
+        codec: &dyn Fn(&str) -> Option<Codec>,
+        step: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()> {
+        if self.late.is_empty() {
+            return Ok(());
+        }
+        // Per data file, per tag: its points there once the late points are merged in.
+        let mut changed: HashMap<Option<String>, HashMap<String, Points>> = HashMap::new();
+        let mut tags: Vec<&String> = self.late.keys().collect();
+        tags.sort();
+        for tag in tags {
+            let codec = codec(tag).ok_or_else(|| format!("{tag}: not in the catalog"))?;
+            let (p, q) = self.read_files(&self.late[tag])?;
+            let late: Vec<(Point, Quality)> = p.into_iter().zip(q).collect();
+            let times = late.iter().map(|(p, _)| p.0);
+            let (start, end) = (times.clone().min().unwrap_or(0), times.max().unwrap_or(0));
+            // As `read_around` picks them: the blocks overlapping the late points and the
+            // nearest either side, which hold every point the merge can change or reads,
+            // widened to whole files (a compacted file can hold several runs of a tag).
+            let files = self.index.get(tag).map_or(&[][..], |f| &f[..]);
+            let mut a = files
+                .partition_point(|(_, s)| s.last.0.0 < start)
+                .saturating_sub(1);
+            let mut b = (files.partition_point(|(_, s)| s.first.0.0 <= end) + 1).min(files.len());
+            while a > 0 && files[a - 1].0 == files[a].0 {
+                a -= 1;
+            }
+            while b > 0 && b < files.len() && files[b].0 == files[b - 1].0 {
+                b += 1;
+            }
+            let span = files.get(a..b).unwrap_or_default();
+            let (points, quality) = self.read_files(span)?;
+            let mut series = Series {
+                points,
+                quality,
+                hold: codec == Codec::Deadband,
+            };
+            series.merge(late, codec != Codec::Lossless);
+            // Each point goes to the file of the last block that begins at or before it (the
+            // first, before them all), so the tag's blocks still follow one another in time.
+            let mut starts: Vec<(i64, &str)> = Vec::new();
+            for (f, s) in span {
+                if starts.last().is_none_or(|(_, g)| g != f) {
+                    starts.push((s.first.0.0, f));
+                }
+            }
+            for (p, q) in series.points.into_iter().zip(series.quality) {
+                let i = starts.partition_point(|(t, _)| *t <= p.0).saturating_sub(1);
+                // A tag with no stored block (late points written before a crash stopped
+                // the seal's data file) gets a file of its own.
+                let file = starts.get(i).map(|(_, f)| f.to_string());
+                let rows = changed.entry(file).or_default();
+                let (points, quality) = rows.entry(tag.clone()).or_default();
+                points.push(p);
+                quality.push(q);
+            }
+        }
+
+        // The new data files: every tag of a changed file, its new points or its old ones.
+        let mut by_file: HashMap<&str, Vec<&Summary>> = HashMap::new();
+        for (f, s) in self.index.values().flatten() {
+            by_file.entry(f).or_default().push(s);
+        }
+        let mut old: Vec<String> = changed.keys().flatten().cloned().collect();
+        old.sort();
+        let mut new: Vec<(String, Vec<Block>)> = Vec::new();
+        let mut files: Vec<_> = changed.into_iter().collect();
+        files.sort_by(|x, y| x.0.cmp(&y.0));
+        for (file, mut rows) in files {
+            let mut blocks = Vec::new();
+            let mut summaries = file
+                .as_deref()
+                .map_or_else(Vec::new, |f| by_file[f].clone());
+            summaries.sort_by_key(|s| s.offset);
+            let mut done: HashSet<&str> = HashSet::new();
+            for s in &summaries {
+                if !done.insert(&s.tag) {
+                    continue; // a later run of a tag already taken whole
+                }
+                let runs: Vec<&Summary> = summaries
+                    .iter()
+                    .filter(|r| r.tag == s.tag)
+                    .copied()
+                    .collect();
+                let step = runs.iter().map(|r| r.step).fold(0.0, f64::max);
+                let (points, quality) = match rows.remove(&s.tag) {
+                    Some(p) => p,
+                    None => {
+                        let f = file.as_deref().expect("a file with summaries");
+                        let span: Vec<_> =
+                            runs.iter().map(|&r| (f.to_string(), r.clone())).collect();
+                        self.read_files(&span)?
+                    }
+                };
+                blocks.extend(runs_of(&s.tag, s.hold, step, points, quality));
+            }
+            let mut rest: Vec<_> = rows.into_iter().collect(); // tags with no stored block
+            rest.sort_by(|x, y| x.0.cmp(&y.0));
+            for (tag, (points, quality)) in rest {
+                let hold = codec(&tag) == Some(Codec::Deadband);
+                blocks.extend(runs_of(&tag, hold, 0.0, points, quality));
+            }
+            let name = format!("{:016x}.{}", hash(&blocks), self.format.extension());
+            new.push((name, blocks));
+        }
+        let mut late: Vec<String> = self
+            .late
+            .values()
+            .flatten()
+            .map(|(f, _)| f.clone())
+            .collect();
+        late.sort();
+        late.dedup();
+        old.extend(late);
+        old.retain(|f| !new.iter().any(|(n, _)| n == f));
+
+        // The journal, then the new files, then the old ones removed: see `finish_compaction`.
+        let mut journal = String::new();
+        for f in &old {
+            journal.push_str(&format!("old\t{f}\n"));
+        }
+        for (f, _) in &new {
+            journal.push_str(&format!("new\t{f}\n"));
+        }
+        self.put(JOURNAL, journal.as_bytes())?;
+        self.sync_dir()?;
+        step()?;
+        let mut added = Vec::new();
+        for (name, blocks) in &new {
+            let (data, summaries) = encode(blocks);
+            self.put(name, &self.format.write(&data)?)?;
+            step()?;
+            self.put(
+                &summary_name(name)?,
+                &self.format.write(&summary_batch(&summaries))?,
+            )?;
+            step()?;
+            added.push((name.clone(), summaries));
+        }
+        self.sync_dir()?;
+        for f in &old {
+            remove(&self.dir.join(summary_name(f)?))?;
+            step()?;
+            remove(&self.dir.join(f))?;
+            step()?;
+        }
+        fs::remove_file(self.dir.join(JOURNAL))?;
+        self.sync_dir()?;
+        step()?;
+
+        self.late.clear();
+        for files in self.index.values_mut() {
+            files.retain(|(f, _)| !old.contains(f));
+        }
+        for (name, summaries) in added {
+            self.add(&name, summaries);
+        }
+        Ok(())
+    }
+
+    /// Finishes or undoes a compaction a crash stopped, as its journal says. The journal is
+    /// written first and removed last; in between come the new data files, each with its
+    /// summary, then the old files' removal. If every new summary is on disk, the new files
+    /// are complete and the rest of the old files are removed; otherwise the new files are
+    /// removed and the old ones, all still there, stay.
+    fn finish_compaction(&self) -> Result<()> {
+        let path = self.dir.join(JOURNAL);
+        let journal = match fs::read_to_string(&path) {
+            Ok(j) => j,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        let (mut old, mut new) = (Vec::new(), Vec::new());
+        for line in journal.lines() {
+            match line.split_once('\t') {
+                Some(("old", f)) => old.push(f),
+                Some(("new", f)) => new.push(f),
+                _ => return Err("bad compaction journal".into()),
+            }
+        }
+        let mut done = true;
+        for f in &new {
+            done &= self.dir.join(summary_name(f)?).exists();
+        }
+        for f in if done { old } else { new } {
+            remove(&self.dir.join(summary_name(f)?))?;
+            remove(&self.dir.join(f))?;
+        }
+        fs::remove_file(path)?;
+        self.sync_dir()
+    }
+
     // ponytail: reads each whole data file; read only the tag's rows once files get large.
     fn read_files(&self, files: &[(String, Summary)]) -> Result<(Vec<Point>, Vec<Quality>)> {
         let (mut points, mut quality) = (Vec::new(), Vec::new());
@@ -306,6 +553,64 @@ impl Archive {
         f.sync_all()?;
         fs::rename(tmp, self.dir.join(name))?;
         Ok(())
+    }
+}
+
+/// Points in time order and the quality of each.
+type Points = (Vec<Point>, Vec<Quality>);
+
+/// A tag's points as blocks to store, in time order. With `step` 0, one block stored exactly.
+/// Otherwise each point that decodes back bit for bit from the grid is stored on it, and the
+/// rest (late points and brackets, after a compaction) exactly, in runs of each; a run on the
+/// grid shorter than [`MIN_RUN`] between them is stored exactly too.
+fn runs_of(
+    tag: &str,
+    hold: bool,
+    step: f64,
+    points: Vec<Point>,
+    quality: Vec<Quality>,
+) -> Vec<Block> {
+    let on_grid = |v: f64| step > 0.0 && ((v / step).round() * step).to_bits() == v.to_bits();
+    let mut grid: Vec<bool> = points.iter().map(|p| on_grid(p.1)).collect();
+    if grid.contains(&false) {
+        let mut i = 0;
+        while i < grid.len() {
+            let j = i + grid[i..].iter().take_while(|&&g| g == grid[i]).count();
+            if grid[i] && j - i < MIN_RUN {
+                grid[i..j].fill(false);
+            }
+            i = j;
+        }
+    }
+    let mut blocks = Vec::new();
+    let mut i = 0;
+    while i < points.len() {
+        let j = i + grid[i..].iter().take_while(|&&g| g == grid[i]).count();
+        blocks.push(Block {
+            tag: tag.to_string(),
+            step: if grid[i] { step } else { 0.0 },
+            hold,
+            late: false,
+            points: points[i..j].to_vec(),
+            quality: quality[i..j].to_vec(),
+            raw: None,
+        });
+        i = j;
+    }
+    blocks
+}
+
+/// The name of data file `name`'s summary file.
+fn summary_name(name: &str) -> Result<String> {
+    let (f, stem) = Format::of(name).ok_or("archive file of unknown format")?;
+    Ok(format!("{stem}.summary.{}", f.extension()))
+}
+
+/// Removes the file at `path` if it is there.
+fn remove(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
     }
 }
 
@@ -871,6 +1176,39 @@ mod tests {
             .unwrap();
         assert_eq!(files(), before);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn compacted_blocks_keep_grid_points_on_the_grid() {
+        let block = |i: i64| {
+            (
+                i,
+                if i % 300 == 150 {
+                    1.234_567
+                } else {
+                    i as f64 * 0.1
+                },
+            )
+        };
+        let runs = |points: Vec<Point>| {
+            let q = vec![GOOD; points.len()];
+            runs_of("door", false, 0.1, points, q)
+                .iter()
+                .map(|b| (b.step, b.points.len()))
+                .collect::<Vec<_>>()
+        };
+        // All on the grid: one run, however short.
+        assert_eq!(runs((0..10).map(block).collect()), [(0.1, 10)]);
+        // Points off the grid at 150 and 450: exact runs between grid runs; the short grid
+        // run at the end (451..=459) is stored exactly with them.
+        assert_eq!(
+            runs((0..460).map(block).collect()),
+            [(0.1, 150), (0.0, 1), (0.1, 299), (0.0, 10)]
+        );
+        // Step 0: one exact run.
+        let q = vec![GOOD; 3];
+        let exact = runs_of("x", true, 0.0, vec![(0, 0.1), (1, 0.2), (2, 0.3)], q);
+        assert_eq!((exact.len(), exact[0].step, exact[0].hold), (1, 0.0, true));
     }
 
     #[test]

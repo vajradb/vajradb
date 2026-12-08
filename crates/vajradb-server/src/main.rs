@@ -6,6 +6,7 @@
 //! endpoints and how to set up tokens and TLS are described in the user guide
 //! (docs/user/server.md).
 
+use std::collections::HashMap;
 use std::error::Error;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -14,7 +15,7 @@ use std::time::Duration;
 
 use axum_server::tls_rustls::RustlsConfig;
 use vajradb::archive::Archive;
-use vajradb::catalog::{Catalog, Unit};
+use vajradb::catalog::{Catalog, Codec, Unit};
 use vajradb::file::Format;
 use vajradb::snapshot::Snapshot;
 
@@ -35,6 +36,9 @@ const USAGE: &str = "usage: vajradb-server [--dir DIR] [--listen ADDR] [--seal-e
   --tls-cert    certificate chain (PEM) to serve HTTPS with, together with --tls-key
   --tls-key     the certificate's private key (PEM)
   --flight      address to serve SQL over Arrow Flight SQL on (default: none, off)";
+
+/// Late files that make the server compact after a seal (see docs/design.md, Storage).
+const COMPACT_AT: usize = 16;
 
 /// Longest a stop waits for requests in flight.
 const DRAIN: Duration = Duration::from_secs(30);
@@ -121,6 +125,20 @@ impl Db {
         let Store { snapshot, archive } = &mut *self.store.lock().unwrap();
         snapshot.seal(|blocks| archive.write(blocks))
     }
+
+    /// Folds the late files into the data files once there are [`COMPACT_AT`] of them. Run
+    /// right after a seal, when the snapshot holds no late points, so answers stay bit for bit.
+    fn compact(&self) -> vajradb::file::Result<()> {
+        // Codecs first: the store's lock is never held while waiting for the catalog's.
+        let codecs: HashMap<String, Codec> = (self.catalog.read().unwrap().tags())
+            .map(|(tag, s)| (tag.to_string(), s.codec))
+            .collect();
+        let Store { archive, .. } = &mut *self.store.lock().unwrap();
+        if archive.late_files() < COMPACT_AT {
+            return Ok(());
+        }
+        archive.compact(|tag| codecs.get(tag).copied())
+    }
 }
 
 #[tokio::main]
@@ -190,8 +208,10 @@ async fn serve(c: Config) -> Result<(), Box<dyn Error + Send + Sync>> {
         loop {
             tick.tick().await;
             let db = sealer.clone();
-            match tokio::task::spawn_blocking(move || db.seal()).await {
-                Ok(Ok(())) => {}
+            match tokio::task::spawn_blocking(move || db.seal().map(|()| db.compact())).await {
+                Ok(Ok(Ok(()))) => {}
+                // The late files stay, and are merged as they are read.
+                Ok(Ok(Err(e))) => eprintln!("vajradb-server: compaction failed: {e}"),
                 // The points stay in the log, and the next seal tries again.
                 Ok(Err(e)) => eprintln!("vajradb-server: seal failed: {e}"),
                 Err(e) => eprintln!("vajradb-server: seal failed: {e}"),

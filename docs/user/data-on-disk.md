@@ -12,6 +12,7 @@ data/
   archive/<hash>.summary.vortex     per-tag summaries of that file
   archive/<seq>.late.vortex         late readings of one seal, all tags, with
   archive/<seq>.late.summary.vortex   their summaries
+  archive/compaction                only while a compaction runs: its journal
 ```
 
 One process at a time opens a data directory: the server while it runs, or `vajradb-cli import --dir` / `export --dir` while the server is stopped. It holds a lock on the `lock` file, which the operating system releases when the process ends, however it ends; a second process exits with an error naming the directory. Deleting the `lock` file does not unlock it, and it never needs deleting.
@@ -46,7 +47,9 @@ The summary file also gives, per tag, the first and last reading, the minimum an
 
 Readings that arrived late are in the `.late` files, with the same columns, stored exactly (step 0), and numbered in the order written. VajraDB merges them in when it reads a tag.
 
-Files are never modified after they are written, which makes backup a matter of copying them.
+Once 16 late files have piled up, the server compacts the archive right after a seal: it merges the late readings into the data files they belong to, writes those data files again under new names, and removes the old ones and the late files. Queries answer exactly as before. A compacted tag can have several rows in one summary file, one per run of its block (readings on its grid, decoded with `step`, and readings stored exactly, with step 0), following one another in time. While a compaction runs, `archive/compaction` lists the files it replaces and the ones it writes; if the server stops part way, it finishes or undoes the compaction the next time it opens the directory.
+
+Files are never modified after they are written, which makes backup a matter of copying them. A compaction replaces some files with new ones, though, so a copy taken while one runs can miss readings: copy the directory with the server stopped.
 
 ## Reading the files with DuckDB
 

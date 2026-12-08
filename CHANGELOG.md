@@ -4,6 +4,10 @@ Every notable change to VajraDB is listed here. The format follows [Keep a Chang
 
 ## [Unreleased]
 
+### Added
+
+- **Compaction**: the server folds late readings into the archive's data files once 16 late files have piled up, right after a seal, and removes the late files, so reads no longer merge them each time. Every query answers as before; a crash part way is finished or undone when the archive is next opened. After a restart, a tag whose last sealed reading was replaced by a late one now shows the late value as its snapshot, as it did before the restart.
+
 ### Changed
 
 - **Smaller release binaries**: the server is about 119 MB instead of 170 MB, built with link-time optimisation across all crates.

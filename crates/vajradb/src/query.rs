@@ -434,54 +434,66 @@ mod tests {
         )
     }
 
-    #[test]
-    fn range_reads_answer_as_the_whole_history() {
-        use crate::file::Format;
-        let dir = std::env::temp_dir().join(format!("vajradb-query-range-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let tags = ["door", "band", "exact"];
-        let (adir, sdir) = (dir.join("archive"), dir.join("snapshot"));
-        let open = || {
-            let a = Archive::open(&adir, Format::Vortex).unwrap();
-            let sealed = tags
-                .into_iter()
-                .filter_map(|t| Some((t.to_string(), a.summaries(t).last()?.last)));
-            (Snapshot::open(&sdir, settings, sealed).unwrap(), a)
-        };
-        let (mut snapshot, mut archive) = open();
-        let write = |s: &mut Snapshot, t: i64, q: Quality| {
-            s.write(&tags.map(|tag| (tag, (t, reading(t)), q))).unwrap();
-        };
-        // Twelve seals, each of times k * 1000 to k * 1000 + 699, a gap after each; a Bad
-        // stretch in block 3. After each seal, late points two blocks back: inside the block,
-        // one Bad, and in the gap after it; and one before all data.
-        for k in 0..12 {
+    const RANGE_TAGS: [&str; 3] = ["door", "band", "exact"];
+
+    /// The archive and snapshot in `dir`, opened as the server opens them.
+    fn open_in(dir: &std::path::Path, format: crate::file::Format) -> (Snapshot, Archive) {
+        let a = Archive::open(&dir.join("archive"), format).unwrap();
+        let sealed = RANGE_TAGS
+            .into_iter()
+            .filter_map(|t| Some((t.to_string(), a.summaries(t).last()?.last)));
+        (
+            Snapshot::open(&dir.join("snapshot"), settings, sealed).unwrap(),
+            a,
+        )
+    }
+
+    fn write_all(s: &mut Snapshot, t: i64, q: Quality) {
+        s.write(&RANGE_TAGS.map(|tag| (tag, (t, reading(t)), q)))
+            .unwrap();
+    }
+
+    /// `n` seals (twelve for the ranges below), each of times k * 1000 to k * 1000 + 699, a
+    /// gap after each; a Bad
+    /// stretch in block 3. After each seal, late points two blocks back: inside the block,
+    /// one Bad, and in the gap after it; and one before all data. Then, unsealed, on-time
+    /// points and late points in the snapshot.
+    fn fill_with_late(
+        dir: &std::path::Path,
+        format: crate::file::Format,
+        n: i64,
+    ) -> (Snapshot, Archive) {
+        let _ = std::fs::remove_dir_all(dir);
+        let (mut snapshot, mut archive) = open_in(dir, format);
+        for k in 0..n {
             for t in k * 1000..k * 1000 + 700 {
                 let q = if (3300..3400).contains(&t) { BAD } else { GOOD };
-                write(&mut snapshot, t, q);
+                write_all(&mut snapshot, t, q);
             }
             snapshot.seal(|b| archive.write(b)).unwrap();
             if k >= 2 {
                 let base = (k - 2) * 1000;
                 for t in [base + 123, base + 124, base + 126, base + 850] {
-                    write(&mut snapshot, t, GOOD);
+                    write_all(&mut snapshot, t, GOOD);
                 }
-                write(&mut snapshot, base + 400, BAD);
+                write_all(&mut snapshot, base + 400, BAD);
             }
             if k == 1 {
-                write(&mut snapshot, -50, GOOD);
+                write_all(&mut snapshot, -50, GOOD);
             }
         }
-        // Unsealed: on-time points, and late points in the snapshot.
-        for t in 12_000..12_300 {
-            write(&mut snapshot, t, GOOD);
+        for t in n * 1000..n * 1000 + 300 {
+            write_all(&mut snapshot, t, GOOD);
         }
-        for t in [10_123, 11_850, 12_100] {
-            write(&mut snapshot, t, UNCERTAIN);
+        for t in [(n - 2) * 1000 + 123, (n - 1) * 1000 + 850, n * 1000 + 100] {
+            write_all(&mut snapshot, t, UNCERTAIN);
         }
+        (snapshot, archive)
+    }
 
-        // Ranges: before all data, around the point before it, after all data, between two
-        // files, around late points and the Bad stretch, empty, then random ones.
+    /// Ranges: before all data, around the point before it, after all data, between two
+    /// files, around late points and the Bad stretch, empty, then random ones.
+    fn ranges() -> Vec<(i64, i64)> {
         let mut ranges = vec![
             (-1000, -100),
             (-100, -10),
@@ -507,6 +519,33 @@ mod tests {
             let len = (x >> 13) as i64 % 3000;
             ranges.push((start, start + len % (1 + len % 50 * 60)));
         }
+        ranges
+    }
+
+    /// The first `n` ranges' answers for every tag.
+    fn all_answers(archive: &Archive, snapshot: &Snapshot, n: usize) -> Vec<String> {
+        let mut all = Vec::new();
+        for tag in RANGE_TAGS {
+            let codec = settings(tag).unwrap().codec;
+            for (start, end) in ranges().into_iter().take(n) {
+                let s = Series::of(archive, snapshot, tag, codec, start, end).unwrap();
+                all.push(format!(
+                    "{tag} {start}..={end}: {}",
+                    answers(&s, start, end)
+                ));
+            }
+        }
+        all
+    }
+
+    #[test]
+    fn range_reads_answer_as_the_whole_history() {
+        use crate::file::Format;
+        let dir = std::env::temp_dir().join(format!("vajradb-query-range-{}", std::process::id()));
+        let tags = RANGE_TAGS;
+        let adir = dir.join("archive");
+        let (snapshot, archive) = fill_with_late(&dir, Format::Vortex, 12);
+        let ranges = ranges();
         for (codec, tag) in [Codec::SwingingDoor, Codec::Deadband, Codec::Lossless]
             .into_iter()
             .zip(tags)
@@ -554,6 +593,206 @@ mod tests {
             assert_eq!(answers(&s, 5100, 5200), expected, "{tag}");
         }
         assert!(Series::of(&archive, &snapshot, "door", Codec::SwingingDoor, 0, 99).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn codec_of(tag: &str) -> Option<Codec> {
+        settings(tag).map(|s| s.codec)
+    }
+
+    fn file_names(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// The late-point history of [`fill_with_late`], sealed (the snapshot's late points into
+    /// a late file of their own), then more on-time points unsealed.
+    fn fill_for_compaction(dir: &std::path::Path, format: crate::file::Format, n: i64) {
+        let (mut snapshot, mut archive) = fill_with_late(dir, format, n);
+        snapshot.seal(|b| archive.write(b)).unwrap();
+        for t in n * 1000 + 300..n * 1000 + 400 {
+            write_all(&mut snapshot, t, GOOD);
+        }
+    }
+
+    #[test]
+    fn compaction_answers_as_before() {
+        for format in crate::file::Format::ALL {
+            let dir = std::env::temp_dir().join(format!(
+                "vajradb-query-compact-{format:?}-{}",
+                std::process::id()
+            ));
+            fill_for_compaction(&dir, format, 12);
+            let (snapshot, mut archive) = open_in(&dir, format);
+            let before = all_answers(&archive, &snapshot, usize::MAX);
+            assert_eq!(archive.late_files(), 11);
+            let adir = dir.join("archive");
+            let data = file_names(&adir).len();
+            archive.compact(codec_of).unwrap();
+            assert_eq!(archive.late_files(), 0);
+            let names = file_names(&adir);
+            assert!(
+                names
+                    .iter()
+                    .all(|n| !n.contains(".late.") && n != "compaction"),
+                "{names:?}"
+            );
+            assert!(names.len() < data, "{} files from {data}", names.len());
+            assert_eq!(
+                all_answers(&archive, &snapshot, usize::MAX),
+                before,
+                "{format:?}"
+            );
+            // The same after a restart, and compacting again changes nothing.
+            let (snapshot, mut archive) = open_in(&dir, format);
+            assert_eq!(
+                all_answers(&archive, &snapshot, usize::MAX),
+                before,
+                "{format:?}"
+            );
+            archive.compact(codec_of).unwrap();
+            assert_eq!(file_names(&adir), names);
+            // The bound still holds at every on-time reading, and late points are exact.
+            for tag in ["door", "band"] {
+                let codec = codec_of(tag).unwrap();
+                let s = Series::of(&archive, &snapshot, tag, codec, 0, 11_699).unwrap();
+                for t in (0..11_700).filter(|t| t % 1000 < 700 && !(3300..3400).contains(t)) {
+                    let late = t % 1000 == 400 || [123, 124, 126].contains(&(t % 1000));
+                    let (v, _) = s.at(t).unwrap();
+                    if t % 1000 == 400 && t < 10_000 {
+                        assert_eq!(v, None, "{tag} at {t}: a Bad late point");
+                    } else if late && t < 10_000 || t == 10_123 {
+                        assert_eq!(v, Some(reading(t)), "{tag} at {t}");
+                    } else {
+                        let err = (v.unwrap() - reading(t)).abs();
+                        assert!(err <= DEV + 1e-9, "{tag} at {t}: off by {err}");
+                    }
+                }
+            }
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_crash_mid_compaction_answers_as_before() {
+        for format in crate::file::Format::ALL {
+            let base = std::env::temp_dir().join(format!(
+                "vajradb-query-compact-crash-{format:?}-{}",
+                std::process::id()
+            ));
+            let fixture = base.join("fixture");
+            fill_for_compaction(&fixture, format, 5); // fewer seals: it compacts once per step
+            let (snapshot, archive) = open_in(&fixture, format);
+            let before = all_answers(&archive, &snapshot, 40);
+            drop(archive);
+            // A copy of the fixture, compacted up to `stop` file operations (all if `None`);
+            // returns the number made.
+            let dir = base.join("copy");
+            let run = |stop: Option<usize>| {
+                let _ = std::fs::remove_dir_all(&dir);
+                for sub in ["archive", "snapshot"] {
+                    std::fs::create_dir_all(dir.join(sub)).unwrap();
+                    for name in file_names(&fixture.join(sub)) {
+                        std::fs::copy(fixture.join(sub).join(&name), dir.join(sub).join(&name))
+                            .unwrap();
+                    }
+                }
+                let mut archive = Archive::open(&dir.join("archive"), format).unwrap();
+                let mut n = 0;
+                let result = archive.compact_with(&codec_of, &mut || {
+                    n += 1;
+                    if Some(n) == stop {
+                        return Err("crash".into());
+                    }
+                    Ok(())
+                });
+                assert_eq!(result.is_ok(), stop.is_none());
+                n
+            };
+            let steps = run(None);
+            assert!(steps > 10, "{steps} steps");
+            for stop in 1..=steps {
+                run(Some(stop));
+                // Reopened, the archive finishes or undoes the compaction, and answers as before.
+                let mut archive = Archive::open(&dir.join("archive"), format).unwrap();
+                let names = file_names(&dir.join("archive"));
+                assert!(!names.contains(&"compaction".to_string()));
+                assert!(
+                    archive.late_files() == 4 || archive.late_files() == 0,
+                    "stopped after {stop}: {} late files",
+                    archive.late_files()
+                );
+                assert_eq!(
+                    all_answers(&archive, &snapshot, 40),
+                    before,
+                    "{format:?} stopped after {stop}"
+                );
+                archive.compact(codec_of).unwrap();
+                assert_eq!(archive.late_files(), 0);
+                assert_eq!(
+                    all_answers(&archive, &snapshot, 40),
+                    before,
+                    "{format:?} {stop}"
+                );
+            }
+            std::fs::remove_dir_all(&base).unwrap();
+        }
+    }
+
+    /// Reads with many late files, before and after compaction (`cargo test --release
+    /// compaction_speeds_up_reads -- --ignored --nocapture`).
+    #[test]
+    #[ignore]
+    fn compaction_speeds_up_reads() {
+        use crate::file::Format;
+        let dir = std::env::temp_dir().join(format!("vajradb-query-speed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (mut snapshot, mut archive) = open_in(&dir, Format::Vortex);
+        // 200 seals of 3,600 points; after each, three late points somewhere in the history
+        // before it, so most late files span most of it.
+        let mut x: u64 = 7;
+        for k in 0..200i64 {
+            for t in k * 3600..(k + 1) * 3600 {
+                write_all(&mut snapshot, t, GOOD);
+            }
+            snapshot.seal(|b| archive.write(b)).unwrap();
+            for _ in 0..3 {
+                x = x
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                write_all(&mut snapshot, (x >> 33) as i64 % ((k + 1) * 3600), GOOD);
+            }
+            snapshot.seal(|b| archive.write(b)).unwrap();
+        }
+        let time = |archive: &Archive| {
+            let started = std::time::Instant::now();
+            for i in 0..100 {
+                let start = i * 7_000;
+                let s = Series::of(
+                    archive,
+                    &snapshot,
+                    "door",
+                    Codec::SwingingDoor,
+                    start,
+                    start + 3600,
+                );
+                s.unwrap();
+            }
+            started.elapsed() / 100
+        };
+        let late = archive.late_files();
+        let before = time(&archive);
+        let started = std::time::Instant::now();
+        archive.compact(codec_of).unwrap();
+        let took = started.elapsed();
+        let after = time(&archive);
+        eprintln!(
+            "one-hour read with {late} late files: {before:?}; after compaction ({took:?}): {after:?}"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
