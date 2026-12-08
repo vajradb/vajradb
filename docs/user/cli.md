@@ -73,7 +73,7 @@ The file's extension picks the format: `.parquet` (zstd-compressed) or `.csv` (w
 
 Any tool that reads Parquet or CSV can then use the data without knowing the archive's encoding (see [Data on disk](data-on-disk.md)). With `--dir` it reads the directory as the server would, so the file is the same either way; it refuses a directory a running server holds, so export through that server instead.
 
-The export is built in memory, so it suits histories that fit in memory.
+Export reads each tag in pages of about 100,000 points (`--page N` to change it) and writes each page to the file as it goes, so a long history needs memory for a page, not for the whole export. From a server, a page is a time range, read with `GET /recorded`; the range adapts to the tag's density, growing over sparse stretches and shrinking (reading the range again) where the data gets denser. From a stopped directory (`--dir`), each tag is read whole and written a page at a time, so the memory needed is one tag's history. Readings written to a running server during an export are in the file if their page is read after they arrive. If the export fails, the partial file is removed.
 
 ## inspect
 

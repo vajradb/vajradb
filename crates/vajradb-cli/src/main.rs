@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::fs::{self, File};
+use std::io::Write;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -17,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use vajradb::archive::Archive;
 use vajradb::catalog::{Catalog, Codec, Settings, check_tag};
 use vajradb::codec::{Point, default_step};
-use vajradb::file::{Format, Result, points_from_csv, write_parquet};
+use vajradb::file::{Format, ParquetWriter, Result, points_from_csv};
 use vajradb::query::Series;
 use vajradb::snapshot::{Quality, Snapshot};
 
@@ -27,7 +28,7 @@ mod http;
 const USAGE: &str = "usage:
   vajradb-cli import [--server URL | --dir DIR] [--tag TAG] [--codec C] [--dev D] [--step S]
                      [--max-gap G] [--batch N] [--format vortex|parquet] FILE...
-  vajradb-cli export [--server URL | --dir DIR] [--tag TAG] OUT
+  vajradb-cli export [--server URL | --dir DIR] [--tag TAG] [--page N] OUT
   vajradb-cli inspect FILE
   vajradb-cli bench [FILE]
   vajradb-cli token --role read|write|admin [--name NAME] OUT
@@ -46,6 +47,7 @@ const USAGE: &str = "usage:
   --max-gap the maximum time between stored points, in the file's time unit (default 0:
             none)
   --batch   points per write (default 10000)
+  --page    export: about how many points to read and write at a time (default 100000)
   --format  file format of the archive files import --dir writes (default: vortex)
   OUT       export: ends in .csv or .parquet; token: the new file the token goes in
   --role    what the token may do: read, write (readings) or admin (tags too)
@@ -80,7 +82,14 @@ fn main() -> ExitCode {
             import,
         ),
         "export" => run(
-            &["--server", "--dir", "--tag", "--ca", "--token-file"],
+            &[
+                "--server",
+                "--dir",
+                "--tag",
+                "--page",
+                "--ca",
+                "--token-file",
+            ],
             export,
         ),
         "token" => run(&["--role", "--name"], token),
@@ -188,6 +197,9 @@ struct In<'a> {
 
 /// A tag's readings to import: its name, points and their qualities.
 type Readings = (String, Vec<Point>, Vec<Quality>);
+
+/// About how many points `export` reads at a time, unless `--page` says otherwise.
+const PAGE: usize = 100_000;
 
 /// The header line of an exported CSV file, which is also what marks one for import.
 const EXPORT_HEADER: &str = "tag,t,value,quality";
@@ -420,6 +432,7 @@ fn export(a: Args) -> Result<()> {
     let [out] = &a.files[..] else {
         return Err(format!("export takes one output file\n{USAGE}").into());
     };
+    let page = a.num("--page", PAGE)?.max(1);
     let source = match a.offline()? {
         Some(dir) => {
             if !dir.is_dir() {
@@ -433,44 +446,98 @@ fn export(a: Args) -> Result<()> {
         Some(tag) => vec![tag.to_string()],
         None => source.tags()?,
     };
-    let (mut tag, mut t, mut value, mut quality) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    // ponytail: the whole export in memory, each tag in one answer; page by time range once
-    // histories outgrow memory.
-    for name in &tags {
-        for ((pt, v), q) in source.recorded(name)? {
-            tag.push(name.as_str());
-            t.push(pt);
-            value.push(v);
-            quality.push(q);
+    let mut writer = Writer::create(out)?;
+    let written = (|| {
+        let (mut points, mut pages) = (0, 0);
+        for tag in &tags {
+            source.pages(tag, page, |rows| {
+                points += rows.len();
+                pages += 1;
+                writer.write(tag, rows)
+            })?;
+        }
+        writer.finish()?;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>((points, pages))
+    })();
+    let (points, pages) = written.inspect_err(|_| {
+        let _ = fs::remove_file(out); // never leave a partial export looking whole
+    })?;
+    println!(
+        "{out}: {} tags, {points} points in {pages} pages",
+        tags.len()
+    );
+    Ok(())
+}
+
+/// The export file, written as it goes.
+enum Writer {
+    Csv(std::io::BufWriter<File>),
+    Parquet(Box<ParquetWriter<File>>),
+}
+
+impl Writer {
+    /// A new file at `path`, in the format its extension names.
+    fn create(path: &str) -> Result<Writer> {
+        let file = || File::create(path).map_err(|e| format!("{path}: {e}"));
+        if path.ends_with(".csv") {
+            let mut w = std::io::BufWriter::new(file()?);
+            writeln!(w, "{EXPORT_HEADER}")?;
+            Ok(Writer::Csv(w))
+        } else if path.ends_with(".parquet") {
+            let schema = rows("", &[])?.schema();
+            Ok(Writer::Parquet(Box::new(ParquetWriter::new(
+                file()?,
+                schema,
+            )?)))
+        } else {
+            Err(format!("{path}: the name must end in .csv or .parquet").into())
         }
     }
-    let bytes = if out.ends_with(".csv") {
-        let mut s = format!("{EXPORT_HEADER}\n");
-        for i in 0..t.len() {
-            // `{:?}` gives the shortest text that parses back to the same f64.
-            s += &format!(
-                "{},{},{:?},{}\n",
-                csv_field(tag[i]),
-                t[i],
-                value[i],
-                quality[i]
-            );
+
+    fn write(&mut self, tag: &str, points: &[(Point, Quality)]) -> Result<()> {
+        match self {
+            Writer::Csv(w) => {
+                let tag = csv_field(tag);
+                for ((t, v), q) in points {
+                    // `{:?}` gives the shortest text that parses back to the same f64.
+                    writeln!(w, "{tag},{t},{v:?},{q}")?;
+                }
+                Ok(())
+            }
+            Writer::Parquet(w) => w.write(&rows(tag, points)?),
         }
-        s.into_bytes()
-    } else if out.ends_with(".parquet") {
-        let batch = RecordBatch::try_from_iter([
-            ("tag", Arc::new(StringArray::from(tag)) as Arc<dyn Array>),
-            ("t", Arc::new(Int64Array::from(t.clone()))),
-            ("value", Arc::new(Float64Array::from(value))),
-            ("quality", Arc::new(UInt32Array::from(quality))),
-        ])?;
-        write_parquet(&batch)?
-    } else {
-        return Err(format!("{out}: the name must end in .csv or .parquet").into());
-    };
-    fs::write(out, bytes).map_err(|e| format!("{out}: {e}"))?;
-    println!("{out}: {} tags, {} points", tags.len(), t.len());
-    Ok(())
+    }
+
+    fn finish(self) -> Result<()> {
+        match self {
+            Writer::Csv(mut w) => w.flush()?,
+            Writer::Parquet(w) => drop(w.finish()?),
+        }
+        Ok(())
+    }
+}
+
+/// `tag`'s points as rows of the export's Parquet schema.
+fn rows(tag: &str, points: &[(Point, Quality)]) -> Result<RecordBatch> {
+    let n = points.len();
+    Ok(RecordBatch::try_from_iter([
+        (
+            "tag",
+            Arc::new(StringArray::from(vec![tag; n])) as Arc<dyn Array>,
+        ),
+        (
+            "t",
+            Arc::new(Int64Array::from_iter_values(points.iter().map(|p| p.0.0))),
+        ),
+        (
+            "value",
+            Arc::new(Float64Array::from_iter_values(points.iter().map(|p| p.0.1))),
+        ),
+        (
+            "quality",
+            Arc::new(UInt32Array::from_iter_values(points.iter().map(|p| p.1))),
+        ),
+    ])?)
 }
 
 /// The readings in CSV text as `export` writes it: the line [`EXPORT_HEADER`], then a
@@ -552,34 +619,79 @@ impl Source {
         })
     }
 
-    /// `tag`'s stored points over all time, with their qualities, as `GET /recorded` gives
-    /// them: sealed and unsealed, late points merged in.
-    fn recorded(&self, tag: &str) -> Result<Vec<(Point, Quality)>> {
-        match self {
-            Source::Server(server) => {
-                let path = format!(
-                    "/recorded?tag={}&start={}&end={}",
-                    http::encode(tag),
-                    i64::MIN,
-                    i64::MAX
-                );
-                let points: Vec<Out> = serde_json::from_slice(&server.send("GET", &path, b"")?)?;
-                points
-                    .into_iter()
-                    .map(|p| match (p.v, p.q) {
-                        (Some(v), Some(q)) => Ok(((p.t, v), q)),
-                        _ => Err(format!("{tag}: no value at {}", p.t).into()),
-                    })
-                    .collect()
-            }
+    /// Calls `f` with `tag`'s stored points over all time and their qualities, as
+    /// `GET /recorded` gives them (sealed and unsealed, late points merged in), a page of about
+    /// `page` points at a time, in time order.
+    ///
+    /// From a server, each page is a time range: from the tag's first point (found with
+    /// `/plot`) on, `span` time units at a time, the span halved when a page holds more than
+    /// twice `page` (that answer is dropped and the range read again) and multiplied, up to 16
+    /// times, when it holds less than half. It starts at 1 for each tag: a span carried over
+    /// from a sparse tag would read a dense one whole. Points written meanwhile are in the
+    /// export if their page is read after.
+    // ponytail: memory is bounded by an accepted page (at most 2 × `page`, or one timestamp's
+    // point), plus a dropped answer when the density jumps up by more than the span grew; a
+    // `/recorded` limit on the server would bound that too.
+    fn pages(
+        &self,
+        tag: &str,
+        page: usize,
+        mut f: impl FnMut(&[(Point, Quality)]) -> Result<()>,
+    ) -> Result<()> {
+        let server = match self {
+            Source::Server(server) => server,
             Source::Dir(d) => {
+                // ponytail: the library reads a tag's whole history (`Series::of`), so offline
+                // memory is bounded by one tag, not a page; the output is still written a page
+                // at a time.
                 let codec = d
                     .catalog
                     .get(tag)
                     .ok_or_else(|| format!("no tag {tag:?}"))?
                     .codec;
-                let series = Series::of(&d.archive, &d.snapshot, tag, codec)?;
-                Ok(series.recorded(i64::MIN, i64::MAX))
+                let s = Series::of(&d.archive, &d.snapshot, tag, codec)?;
+                for (p, q) in s.points.chunks(page).zip(s.quality.chunks(page)) {
+                    let rows: Vec<_> = p.iter().copied().zip(q.iter().copied()).collect();
+                    f(&rows)?;
+                }
+                return Ok(());
+            }
+        };
+        let get = |query: &str, start: i64, end: i64| -> Result<Vec<(Point, Quality)>> {
+            let path = format!("/{query}tag={}&start={start}&end={end}", http::encode(tag));
+            let points: Vec<Out> = serde_json::from_slice(&server.send("GET", &path, b"")?)?;
+            points
+                .into_iter()
+                .map(|p| match (p.v, p.q) {
+                    (Some(v), Some(q)) => Ok(((p.t, v), q)),
+                    _ => Err(format!("{tag}: no value at {}", p.t).into()),
+                })
+                .collect()
+        };
+        // The first and last stored points are in a plot of one interval.
+        let ends = get("plot?intervals=1&", i64::MIN, i64::MAX)?;
+        let (Some(first), Some(last)) = (ends.first(), ends.last()) else {
+            return Ok(());
+        };
+        let (mut start, last) = (first.0.0, last.0.0);
+        let mut span: i64 = 1;
+        loop {
+            let end = (start as i128 + span as i128 - 1).min(last as i128) as i64;
+            let points = get("recorded?", start, end)?;
+            if points.len() > 2 * page && span > 1 {
+                span /= 2;
+                continue;
+            }
+            if !points.is_empty() {
+                f(&points)?;
+            }
+            if end == last {
+                return Ok(());
+            }
+            start = end + 1;
+            if points.len() < page / 2 {
+                let grow = (page / points.len().max(1)).min(16) as i64;
+                span = span.saturating_mul(grow.max(2));
             }
         }
     }

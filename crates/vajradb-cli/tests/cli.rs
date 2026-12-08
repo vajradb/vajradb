@@ -302,6 +302,36 @@ fn imports_read_back_through_the_server_and_export_bit_for_bit() {
         }
         assert_eq!(rows.len(), kept.len() + exact.len());
     }
+    // In small pages, many of them: the same rows, the CSV file byte for byte.
+    for name in ["all.csv", "all.parquet"] {
+        let paged = dir.join(format!("paged-{name}"));
+        let text = ok(&[
+            "export",
+            "--server",
+            &url,
+            "--page",
+            "7",
+            paged.to_str().unwrap(),
+        ]);
+        let pages: usize = text
+            .split(" points in ")
+            .nth(1)
+            .unwrap()
+            .split(' ')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(pages > 100, "{text}");
+        if name.ends_with(".csv") {
+            assert_eq!(
+                std::fs::read(&paged).unwrap(),
+                std::fs::read(dir.join(name)).unwrap()
+            );
+        } else {
+            assert_eq!(read_parquet(&paged), read_parquet(&dir.join(name)));
+        }
+    }
     // One tag only.
     let out = dir.join("one.csv");
     ok(&[
@@ -386,7 +416,14 @@ fn offline_import_makes_a_data_directory_the_server_reads() {
     ok(&["import", "--dir", d, "--tag", "FQ-7", &more_file]);
     let (success, text) = cli(&["import", "--dir", d, "--tag", "new", &more_file]);
     assert!(!success && text.contains("--codec"), "{text}");
-    ok(&["export", "--dir", d, offline_out.to_str().unwrap()]);
+    ok(&[
+        "export",
+        "--dir",
+        d,
+        "--page",
+        "30",
+        offline_out.to_str().unwrap(),
+    ]);
     want.extend(
         more.iter()
             .map(|&(t, v)| ("FQ-7".to_string(), t, v.to_bits(), 0)),
@@ -541,10 +578,14 @@ fn tokens_it_makes_open_an_https_server() {
 #[test]
 fn an_export_imports_back_with_its_qualities_bit_for_bit() {
     let dir = temp_dir("quality");
-    // Good, Uncertain, Bad and a Good subcode, by turns; values with no short decimal form.
+    // Good, Uncertain, Bad and a Good subcode, by turns; values with no short decimal form;
+    // sparse, then dense, so that small pages must shrink their time range.
     let codes = [0, 0x4000_0000u32, 0x8000_0000, 0x0094_0000];
     let rows: Vec<(i64, f64, u32)> = (0..400)
-        .map(|t| (t * 3, (t as f64 * 0.1).sin() * 1e3, codes[t as usize % 4]))
+        .map(|i| {
+            let t = if i < 200 { i * 1000 } else { 200_000 + i };
+            (t, (i as f64 * 0.1).sin() * 1e3, codes[i as usize % 4])
+        })
         .collect();
     let mut text = String::from("time,value,quality\n");
     for (i, (t, v, q)) in rows.iter().enumerate() {
@@ -604,7 +645,14 @@ fn an_export_imports_back_with_its_qualities_bit_for_bit() {
     let url = server.url();
     ok(&["import", "--server", &url, "--codec", "lossless", a_csv]);
     let c_csv = dir.join("c.csv");
-    ok(&["export", "--server", &url, c_csv.to_str().unwrap()]);
+    ok(&[
+        "export",
+        "--server",
+        &url,
+        "--page",
+        "5",
+        c_csv.to_str().unwrap(),
+    ]);
     assert_eq!(std::fs::read(&c_csv).unwrap(), std::fs::read(&a).unwrap());
     // A file that names its tags takes no --tag.
     let (success, text) = cli(&["import", "--server", &url, "--tag", "x", a_csv]);

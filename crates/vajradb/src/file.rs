@@ -10,10 +10,11 @@
 //!
 //! The step is not stored in the file: it is a per-tag setting, passed back in on read.
 
+use std::io::Write;
 use std::sync::Arc;
 
 use arrow_array::{Array, Float64Array, Int64Array, RecordBatch, RecordBatchReader, StructArray};
-use arrow_schema::{DataType, Field, Schema};
+use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::basic::{Compression, ZstdLevel};
@@ -188,14 +189,37 @@ impl Format {
 
 /// The batch as a Parquet file, compressed with zstd.
 pub fn write_parquet(batch: &RecordBatch) -> Result<Vec<u8>> {
-    let props = WriterProperties::builder()
-        .set_compression(Compression::ZSTD(ZstdLevel::default()))
-        .build();
-    let mut bytes = Vec::new();
-    let mut writer = ArrowWriter::try_new(&mut bytes, batch.schema(), Some(props))?;
+    let mut writer = ParquetWriter::new(Vec::new(), batch.schema())?;
     writer.write(batch)?;
-    writer.close()?;
-    Ok(bytes)
+    writer.finish()
+}
+
+/// A Parquet file written as it goes, a batch at a time, compressed with zstd as by
+/// [`write_parquet`]. It holds at most one row group (about a million rows, encoded) in memory.
+pub struct ParquetWriter<W: Write + Send>(ArrowWriter<W>);
+
+impl<W: Write + Send> ParquetWriter<W> {
+    /// Starts a file of batches with `schema` in `out`.
+    pub fn new(out: W, schema: SchemaRef) -> Result<Self> {
+        let props = WriterProperties::builder()
+            .set_compression(Compression::ZSTD(ZstdLevel::default()))
+            .build();
+        Ok(ParquetWriter(ArrowWriter::try_new(
+            out,
+            schema,
+            Some(props),
+        )?))
+    }
+
+    /// Adds the batch's rows; an error if its schema is not the file's.
+    pub fn write(&mut self, batch: &RecordBatch) -> Result<()> {
+        Ok(self.0.write(batch)?)
+    }
+
+    /// Writes what is left and the footer, and gives the output back.
+    pub fn finish(self) -> Result<W> {
+        Ok(self.0.into_inner()?)
+    }
 }
 
 /// The batch in a Parquet file made by [`write_parquet`].
@@ -348,6 +372,17 @@ mod tests {
             let err = points_from_csv(bad).unwrap_err().to_string();
             assert!(err.starts_with(line), "{bad:?}: {err}");
         }
+    }
+
+    #[test]
+    fn a_parquet_file_written_in_batches_reads_back_whole() {
+        let points: Vec<Point> = (0..100).map(|t| (t, t as f64 * 0.1)).collect();
+        let first = to_batch(&points[..60], 0.0);
+        let mut w = ParquetWriter::new(Vec::new(), first.schema()).unwrap();
+        w.write(&first).unwrap();
+        w.write(&to_batch(&points[60..], 0.0)).unwrap();
+        let back = read_parquet(w.finish().unwrap()).unwrap();
+        assert_eq!(from_batch(&back, 0.0).unwrap(), points);
     }
 
     #[test]

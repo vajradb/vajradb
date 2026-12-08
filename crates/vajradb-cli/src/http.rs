@@ -69,8 +69,8 @@ impl Server {
         };
         let mut answer = answer.map_err(|e| format!("cannot reach {}: {e}", self.base))?;
         let status = answer.status().as_u16();
-        // No size cap: an export reads a tag's whole history in one answer (ureq's default is
-        // 10 MB).
+        // No size cap (ureq's default is 10 MB): an export page holds about `--page` points,
+        // but more where the data gets denser: an answer read before the page size adapts.
         let body = answer
             .body_mut()
             .with_config()
