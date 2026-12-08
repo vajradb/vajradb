@@ -935,7 +935,8 @@ fn exports_name_their_unit_and_import_converts_from_it() {
     let points: Vec<_> = (0..20).map(|i| (t0 + i, reading(i))).collect();
     let file = csv(&dir, "TI-1.csv", &points);
 
-    // A directory in seconds exports `t_s` and a timestamp in seconds.
+    // A directory in seconds exports `t_s`, and in Parquet, which has no timestamp type for
+    // seconds, a millisecond timestamp, with the directory's unit in its metadata.
     let (s, ms, us) = (path("s"), path("ms"), path("us"));
     ok(&[
         "import", "--dir", &s, "--unit", "s", "--codec", "lossless", &file,
@@ -944,7 +945,12 @@ fn exports_name_their_unit_and_import_converts_from_it() {
     ok(&["export", "--dir", &s, &path("s.parquet")]);
     assert_eq!(header("s.csv"), "tag,t_s,value,quality");
     let want: Vec<i64> = points.iter().map(|p| p.0).collect();
-    assert_eq!(unit_of("s.parquet"), ("s", want.clone()));
+    let in_ms: Vec<i64> = want.iter().map(|t| t * 1000).collect();
+    assert_eq!(unit_of("s.parquet"), ("ms", in_ms.clone()));
+    let batch = vajradb::file::read_parquet(std::fs::read(path("s.parquet")).unwrap()).unwrap();
+    let schema = batch.schema();
+    let t = schema.field_with_name("t").unwrap();
+    assert_eq!(t.metadata()["vajradb:time_unit"], "s");
 
     // Into a directory in milliseconds without --unit, both convert; out again, both name
     // milliseconds; into a new directory, it takes the files' unit.
@@ -967,7 +973,6 @@ fn exports_name_their_unit_and_import_converts_from_it() {
     ok(&["export", "--dir", &ms, "--tag", "TI-1", &path("ms.csv")]);
     ok(&["export", "--dir", &ms, "--tag", "TI-1", &path("ms.parquet")]);
     assert_eq!(header("ms.csv"), "tag,t_ms,value,quality");
-    let in_ms: Vec<i64> = want.iter().map(|t| t * 1000).collect();
     assert_eq!(unit_of("ms.parquet"), ("ms", in_ms.clone()));
     let rows = read_csv(&dir.join("ms.csv"));
     assert_eq!(rows.iter().map(|r| r.1).collect::<Vec<_>>(), in_ms);
@@ -1171,5 +1176,125 @@ fn import_reads_files_in_batches_and_writes_nothing_if_a_late_line_is_bad() {
     ]);
     assert_eq!(recorded("TI-1"), 200);
     server.stop();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn import_reads_parquet_written_by_other_tools() {
+    use arrow_array::types::{Int32Type, UInt16Type};
+    use arrow_array::{DictionaryArray, LargeStringArray, StringViewArray};
+    use std::sync::Arc;
+    let dir = temp_dir("other-parquet");
+    let path = |name: &str| dir.join(name).to_str().unwrap().to_string();
+    let d = path("data");
+    let t0 = 1_700_000_000; // seconds
+    let s = [t0, t0 + 1];
+    let scaled = |k: i64| s.iter().map(|t| t * k).collect::<Vec<_>>();
+    fn two(tag: &str) -> [&str; 2] {
+        [tag, tag]
+    }
+    // `tag` as each text type, `t` as a timestamp in each unit, with or without a time zone.
+    type Columns = (&'static str, Arc<dyn Array>, Arc<dyn Array>);
+    let files: Vec<Columns> = vec![
+        (
+            "utf8",
+            Arc::new(StringArray::from_iter_values(two("utf8"))),
+            Arc::new(TimestampSecondArray::from(s.to_vec())),
+        ),
+        (
+            "large",
+            Arc::new(LargeStringArray::from_iter_values(two("large"))),
+            Arc::new(TimestampMillisecondArray::from(scaled(1000)).with_timezone("UTC")),
+        ),
+        (
+            "view",
+            Arc::new(StringViewArray::from_iter_values(two("view"))),
+            Arc::new(TimestampMicrosecondArray::from(scaled(1_000_000))),
+        ),
+        (
+            "dict",
+            Arc::new(
+                two("dict")
+                    .into_iter()
+                    .collect::<DictionaryArray<Int32Type>>(),
+            ),
+            Arc::new(TimestampNanosecondArray::from(scaled(1_000_000_000)).with_timezone("+01:00")),
+        ),
+        (
+            "dict-large",
+            Arc::new(DictionaryArray::<UInt16Type>::new(
+                vec![0u16, 0].into(),
+                Arc::new(LargeStringArray::from_iter_values(["dict-large"])),
+            )),
+            Arc::new(TimestampMillisecondArray::from(scaled(1000))),
+        ),
+    ];
+    let write = |name: &str, tag: Arc<dyn Array>, t: Arc<dyn Array>| {
+        let batch = RecordBatch::try_from_iter([
+            ("tag", tag),
+            ("t", t),
+            ("value", Arc::new(Float64Array::from(vec![1.5, 2.5])) as _),
+            (
+                "quality",
+                Arc::new(UInt32Array::from(vec![0u32, 1 << 31])) as _,
+            ),
+        ])
+        .unwrap();
+        let file = path(&format!("{name}.parquet"));
+        std::fs::write(&file, vajradb::file::write_parquet(&batch).unwrap()).unwrap();
+        file
+    };
+    // `t` as a plain integer: in --unit, else as it is.
+    let int = |name: &str, t: Vec<i64>| {
+        let tag = Arc::new(StringArray::from_iter_values(two(name)));
+        write(name, tag, Arc::new(Int64Array::from(t)))
+    };
+    // (First, so that the new directory is in milliseconds: it takes the first file's unit.)
+    ok(&[
+        "import",
+        "--dir",
+        &d,
+        "--codec",
+        "lossless",
+        &int("int-ms", scaled(1000)),
+    ]);
+    ok(&[
+        "import",
+        "--dir",
+        &d,
+        "--unit",
+        "s",
+        "--codec",
+        "lossless",
+        &int("int-s", s.to_vec()),
+    ]);
+    let mut tags = vec!["int-ms", "int-s"];
+    for (name, tag, t) in files {
+        let file = write(name, tag, t);
+        ok(&["import", "--dir", &d, "--codec", "lossless", &file]);
+        tags.push(name);
+    }
+    tags.sort();
+    // All in the directory's milliseconds, converted exactly.
+    ok(&["export", "--dir", &d, &path("out.csv")]);
+    let mut want = Vec::new();
+    for tag in tags {
+        want.push((tag.to_string(), t0 * 1000, 1.5f64.to_bits(), 0));
+        want.push((tag.to_string(), (t0 + 1) * 1000, 2.5f64.to_bits(), 1 << 31));
+    }
+    let mut got = read_csv(&dir.join("out.csv"));
+    got.sort();
+    assert_eq!(got, want);
+    // A `tag` of another type is refused.
+    let file = write(
+        "numbers",
+        Arc::new(Int64Array::from(vec![1, 1])),
+        Arc::new(TimestampSecondArray::from(s.to_vec())),
+    );
+    let (success, text) = cli(&["import", "--dir", &d, "--codec", "lossless", &file]);
+    assert!(
+        !success && text.contains("numbers.parquet: expected the columns"),
+        "{text}"
+    );
     std::fs::remove_dir_all(&dir).unwrap();
 }

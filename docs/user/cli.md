@@ -32,6 +32,8 @@ vajradb-cli export --server http://old:8650 all.csv
 vajradb-cli import --server http://new:8650 --codec lossless all.csv
 ```
 
+Parquet written by other tools (pyarrow, pandas, Polars, DuckDB, Spark) imports the same way if it has the export's columns: `tag` as text (any Arrow string type, dictionary-encoded or not), `t` a timestamp in any unit (with or without a time zone; converted exactly, as `--unit` would) or a 64-bit integer (no unit: give `--unit`, or the times go in as they are), `value` a 64-bit float and `quality` a 32-bit unsigned integer, none of them null; compressed with zstd or Snappy, or not at all. A new directory (`--dir`) takes the unit of the first file's `t`, its metadata's for an export of a directory in seconds (see [export](#export)).
+
 | Option | Default | |
 |---|---|---|
 | `--tag` | the file's name without its extension | The tag; only with a single file |
@@ -72,7 +74,7 @@ vajradb-cli export --dir /var/lib/vajradb everything.parquet   # the server stop
 | `value` | 64-bit float | The stored value, decoded exactly |
 | `quality` | 32-bit unsigned integer | [Quality code](quality.md) |
 
-The file's extension picks the format: `.parquet` (zstd-compressed) or `.csv` (with a header line; tag names holding a comma or quote are quoted). Both say the unit of their times, the server's or directory's (see [Time unit](server.md#time-unit)): in Parquet, `t` is a UTC timestamp in that unit, which Arrow-based tools (pyarrow, Polars, DataFusion) read as one; in milliseconds, microseconds and nanoseconds it is Parquet's own `TIMESTAMP` type, which other Parquet readers such as DuckDB read too, while Parquet has no type for seconds, so there those see whole seconds as plain integers. In CSV, the time column's name says it: `t_ms` holds milliseconds since the Unix epoch. The rows are the tag's stored points as `GET /recorded` returns them over all time: sealed and unsealed, with late readings merged in. A lossless tag's values come back bit for bit, in both formats; a bounded tag's are the stored points, within its `dev` of the readings.
+The file's extension picks the format: `.parquet` (zstd-compressed) or `.csv` (with a header line; tag names holding a comma or quote are quoted). Both say the unit of their times, the server's or directory's (see [Time unit](server.md#time-unit)): in Parquet, `t` is a UTC timestamp in that unit, Parquet's own `TIMESTAMP` type, which any Parquet reader (DuckDB, pyarrow, Polars, Spark) reads as a timestamp. Parquet has no timestamp type for seconds, so a directory in seconds exports `t` as a millisecond timestamp, the same instants exactly, and names its unit in `t`'s field metadata (`vajradb:time_unit` = `s`), so that importing the file into a new directory creates it in seconds. In CSV, the time column's name says it: `t_ms` holds milliseconds since the Unix epoch. The rows are the tag's stored points as `GET /recorded` returns them over all time: sealed and unsealed, with late readings merged in. A lossless tag's values come back bit for bit, in both formats; a bounded tag's are the stored points, within its `dev` of the readings.
 
 Any tool that reads Parquet or CSV can then use the data without knowing the archive's encoding (see [Data on disk](data-on-disk.md)). With `--dir` it reads the directory as the server would, so the file is the same either way; it refuses a directory a running server holds, so export through that server instead.
 

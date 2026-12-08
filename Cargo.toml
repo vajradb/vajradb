@@ -28,7 +28,7 @@ bytes = "1.12.2"
 # The SQL engine behind Flight SQL; only what queries need (no file formats or compression).
 datafusion = { version = "56", default-features = false, features = ["sql", "datetime_expressions", "string_expressions", "unicode_expressions", "regex_expressions"] }
 futures = "0.3"
-parquet = { version = "60.2", default-features = false, features = ["arrow", "zstd"] }
+parquet = { version = "60.2", default-features = false, features = ["arrow", "snap", "zstd"] }
 prost = "0.14"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "crypto", "pem"] }
 rumqttc = { version = "0.25", default-features = false }

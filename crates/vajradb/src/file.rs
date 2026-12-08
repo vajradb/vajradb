@@ -502,6 +502,19 @@ mod tests {
     }
 
     #[test]
+    fn a_snappy_parquet_file_reads() {
+        // Snappy is what pyarrow, pandas, DuckDB and Spark write by default.
+        let batch = to_batch(&[(1, 0.5), (2, 1.5)], 0.0);
+        let props = WriterProperties::builder()
+            .set_compression(Compression::SNAPPY)
+            .build();
+        let mut w = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props)).unwrap();
+        w.write(&batch).unwrap();
+        let back = read_parquet(w.into_inner().unwrap()).unwrap();
+        assert_eq!(from_batch(&back, 0.0).unwrap(), [(1, 0.5), (2, 1.5)]);
+    }
+
+    #[test]
     fn empty_round_trips() {
         let batch = to_batch(&[], 0.1);
         assert!(

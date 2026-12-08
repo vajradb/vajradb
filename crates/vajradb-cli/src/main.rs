@@ -10,12 +10,13 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use arrow_array::cast::AsArray;
 use arrow_array::{
     Array, BooleanArray, Float64Array, Int64Array, RecordBatch, RecordBatchReader, StringArray,
     StringViewArray, TimestampMicrosecondArray, TimestampMillisecondArray,
     TimestampNanosecondArray, TimestampSecondArray, UInt32Array,
 };
-use arrow_schema::{DataType, TimeUnit};
+use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use serde::{Deserialize, Serialize};
 use vajradb::archive::Archive;
 use vajradb::catalog::{Catalog, Codec, Settings, Unit, check_tag};
@@ -30,7 +31,8 @@ mod http;
 const USAGE: &str = "usage:
   vajradb-cli import [--server URL | --dir DIR] [--tag TAG] [--codec C] [--dev D] [--step S]
                      [--max-gap G] [--batch N] [--format vortex|parquet] [--unit U] FILE...
-                     (FILE: a CSV series, or a file export wrote, CSV or .parquet)
+                     (FILE: a CSV series, or a file export wrote, CSV or .parquet;
+                     Parquet with the same columns from other tools too)
   vajradb-cli export [--server URL | --dir DIR] [--tag TAG] [--page N] OUT
   vajradb-cli inspect FILE
   vajradb-cli bench [FILE]
@@ -60,6 +62,10 @@ const USAGE: &str = "usage:
   --role    what the token may do: read, write (readings) or admin (tags too)
   --name    who or what the token is for, kept in the tokens file";
 
+/// The key of the metadata on an exported Parquet file's `t` column naming the unit of the
+/// data directory it was exported from (`s`, `ms`, `us` or `ns`); a new directory an import of
+/// it creates is in that unit.
+const UNIT_KEY: &str = "vajradb:time_unit";
 /// The time zone of an export's timestamps: times are since the Unix epoch, in UTC.
 const UTC: &str = "UTC";
 const DEFAULT_SERVER: &str = "http://127.0.0.1:8650";
@@ -217,6 +223,10 @@ struct Input {
     tag: Option<String>,
     /// The unit of its times, if known.
     unit: Option<Unit>,
+    /// The unit of the data directory it was exported from, if known: `unit`, except for a
+    /// Parquet export of a directory in seconds, whose times are milliseconds (see [`rows`]).
+    /// A new directory is created in it.
+    dir_unit: Option<Unit>,
     parquet: bool,
 }
 
@@ -229,10 +239,13 @@ impl Input {
         let parquet = file.ends_with(".parquet");
         let open = || File::open(file).map_err(|e| format!("{file}: {e}"));
         // An exported file: Parquet, or CSV with an export's header.
+        let mut dir_unit = None;
         let named = if parquet {
             let schema = vajradb::file::read_parquet_batches(open()?, 1)?.schema();
             let t = schema.field_with_name("t").ok();
             let unit = t.and_then(|t| time_unit(t.data_type()));
+            let dir = t.and_then(|t| t.metadata().get(UNIT_KEY));
+            dir_unit = dir.and_then(|u| Unit::from_name(u));
             Some(unit.ok_or_else(|| format!("{file}: {}", export_expected()))?)
         } else {
             let mut first = String::new();
@@ -253,6 +266,7 @@ impl Input {
                 file,
                 tag,
                 unit,
+                dir_unit: unit,
                 parquet,
             });
         };
@@ -271,6 +285,7 @@ impl Input {
             file,
             tag: None,
             unit,
+            dir_unit: dir_unit.or(unit),
             parquet,
         })
     }
@@ -322,10 +337,10 @@ impl Input {
         for b in vajradb::file::read_parquet_batches(file, rows.batch)? {
             let b = b?;
             let col = |name| b.column_by_name(name).ok_or_else(export_expected);
-            if b.columns().iter().any(|c| c.null_count() > 0) {
+            if b.columns().iter().any(|c| c.logical_null_count() > 0) {
                 return Err(format!("{}: a value is missing", export_expected()).into());
             }
-            let tag = col("tag")?.as_any().downcast_ref::<StringArray>();
+            let tag = strings(col("tag")?.as_ref());
             let t = times(col("t")?.as_ref());
             let v = col("value")?.as_any().downcast_ref::<Float64Array>();
             let q = col("quality")?.as_any().downcast_ref::<UInt32Array>();
@@ -338,7 +353,7 @@ impl Input {
                     return Err(format!("row {n}: the value is not finite").into());
                 }
                 let p = (t, v.value(i));
-                rows.push((tag.value(i).to_string(), p, q.value(i), n), f)?;
+                rows.push((tag[i].to_string(), p, q.value(i), n), f)?;
             }
         }
         Ok(())
@@ -482,6 +497,23 @@ fn time_unit(t: &DataType) -> Option<Option<Unit>> {
     }
 }
 
+/// The values of a column of text: Utf8, LargeUtf8, Utf8View or a dictionary of these (with
+/// keys of any integer type); `None` for any other type. Nulls come back empty.
+fn strings(c: &dyn Array) -> Option<Vec<&str>> {
+    let empty = Option::unwrap_or_default;
+    Some(match c.data_type() {
+        DataType::Utf8 => c.as_string::<i32>().iter().map(empty).collect(),
+        DataType::LargeUtf8 => c.as_string::<i64>().iter().map(empty).collect(),
+        DataType::Utf8View => c.as_string_view().iter().map(empty).collect(),
+        DataType::Dictionary(_, _) => {
+            let d = c.as_any_dictionary();
+            let values = strings(d.values().as_ref())?;
+            d.normalized_keys().into_iter().map(|k| values[k]).collect()
+        }
+        _ => return None,
+    })
+}
+
 /// The values of a `t` column of a type [`time_unit`] takes.
 fn times(t: &dyn Array) -> Option<&[i64]> {
     let t = t.as_any();
@@ -602,7 +634,7 @@ fn import(a: Args) -> Result<()> {
                 .ok_or(format!("--format: no format {f:?}"))?,
         };
         // A new directory is in --unit, else in the unit the first file to name one names.
-        let unit = unit.or_else(|| inputs.iter().find_map(|i| i.unit));
+        let unit = unit.or_else(|| inputs.iter().find_map(|i| i.dir_unit));
         return import_offline(dir, settings, format, unit, &inputs, batch);
     }
     if a.get("--format").is_some() {
@@ -890,12 +922,21 @@ impl Writer {
     }
 }
 
-/// `tag`'s points as rows of the export's Parquet schema, `t` a UTC timestamp in `unit`.
+/// `tag`'s points as rows of the export's Parquet schema, times in `unit`: `t` a UTC
+/// timestamp in `unit`, but for seconds, which Parquet has no timestamp type for, in
+/// milliseconds (exact; an error for a time beyond the year 292 million), and `unit` named in
+/// `t`'s metadata (see [`UNIT_KEY`]).
 fn rows(tag: &str, points: &[(Point, Quality)], unit: Unit) -> Result<RecordBatch> {
     let n = points.len();
     let t = points.iter().map(|p| p.0.0);
     let t: Arc<dyn Array> = match unit {
-        Unit::Seconds => Arc::new(TimestampSecondArray::from_iter_values(t).with_timezone(UTC)),
+        Unit::Seconds => {
+            let ms = (points.iter())
+                .map(|p| (p.0.0.checked_mul(1000)).ok_or(p.0.0))
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|t| format!("{tag}: time {t} s does not fit a millisecond timestamp"))?;
+            Arc::new(TimestampMillisecondArray::from(ms).with_timezone(UTC))
+        }
         Unit::Milliseconds => {
             Arc::new(TimestampMillisecondArray::from_iter_values(t).with_timezone(UTC))
         }
@@ -906,21 +947,22 @@ fn rows(tag: &str, points: &[(Point, Quality)], unit: Unit) -> Result<RecordBatc
             Arc::new(TimestampNanosecondArray::from_iter_values(t).with_timezone(UTC))
         }
     };
-    Ok(RecordBatch::try_from_iter([
-        (
-            "tag",
+    let unit = HashMap::from([(UNIT_KEY.to_string(), unit.name().to_string())]);
+    let schema = Schema::new(vec![
+        Field::new("tag", DataType::Utf8, false),
+        Field::new("t", t.data_type().clone(), false).with_metadata(unit),
+        Field::new("value", DataType::Float64, false),
+        Field::new("quality", DataType::UInt32, false),
+    ]);
+    Ok(RecordBatch::try_new(
+        Arc::new(schema),
+        vec![
             Arc::new(StringArray::from(vec![tag; n])) as Arc<dyn Array>,
-        ),
-        ("t", t),
-        (
-            "value",
+            t,
             Arc::new(Float64Array::from_iter_values(points.iter().map(|p| p.0.1))),
-        ),
-        (
-            "quality",
             Arc::new(UInt32Array::from_iter_values(points.iter().map(|p| p.1))),
-        ),
-    ])?)
+        ],
+    )?)
 }
 
 /// A CSV line's first field, unquoted (see [`csv_field`]), and the rest of the line after its

@@ -13,6 +13,11 @@ Every notable change to VajraDB is listed here. The format follows [Keep a Chang
 - **Smaller release binaries**: the server is about 119 MB instead of 170 MB, built with link-time optimisation across all crates.
 - **Faster reads of one tag**: a query reads only the tag's rows from each archive file, not the whole file with every tag in it; with 1,000 tags per seal, a tag's block reads about 50 times faster from Vortex and 600 times from Parquet.
 - `vajradb-cli import` reads each file, CSV or Parquet, in batches of `--batch` readings, twice: once to check every line and time, then to write, so memory holds a batch rather than the file, and a bad line anywhere is still refused before anything is written. Offline (`--dir`), it seals every million readings.
+- `vajradb-cli export` writes a directory in seconds to Parquet with `t` as a millisecond timestamp (the same instants exactly), since Parquet has no seconds timestamp and DuckDB and pyarrow read the old integer column as plain numbers; `t` names the directory's unit in its field metadata, and importing the file into a new directory still creates it in seconds.
+
+### Added
+
+- `vajradb-cli import` reads Parquet written by other tools: `tag` as any Arrow text type (Utf8, LargeUtf8, Utf8View or dictionary-encoded), `t` as a timestamp in any unit or Int64, and Snappy-compressed files (the default of pyarrow, pandas, DuckDB and Spark).
 
 ## [0.1.0] - 2026-12-08
 
