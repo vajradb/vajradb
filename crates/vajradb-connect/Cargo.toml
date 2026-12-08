@@ -1,6 +1,6 @@
 [package]
 name = "vajradb-connect"
-description = "Shared by the VajraDB connectors: the client that sends readings to the server"
+description = "Shared by the VajraDB connectors: the on-disk store-and-forward buffer and the client that sends readings to the server"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,4 +9,5 @@ repository.workspace = true
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
+twox-hash.workspace = true
 ureq.workspace = true

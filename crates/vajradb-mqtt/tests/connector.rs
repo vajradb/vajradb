@@ -1,6 +1,7 @@
 //! Runs an embedded MQTT broker, a `vajradb-server` and the connector, publishes readings in
 //! both styles (plain Unified Namespace JSON and Sparkplug B) and checks the server stored them
-//! under the right tags, skipping a tag not in its catalog.
+//! under the right tags, skipping a tag not in its catalog. Then checks nothing is lost when the
+//! server is stopped mid-stream, when the connector is killed, and when it is stopped.
 //!
 //! The server binary must be built: `cargo test` at the workspace root builds it; alone, run
 //! `cargo build -p vajradb-server` first.
@@ -29,17 +30,18 @@ impl Drop for Process {
     }
 }
 
-/// Starts `program` and returns it with the first line it prints.
+/// Starts `program` and returns it with the first line it prints. The rest of its output is
+/// read and dropped, so it can keep printing.
 fn start(program: PathBuf, args: &[&str]) -> (Process, String) {
     let mut child = Command::new(&program)
         .args(args)
         .stdout(Stdio::piped())
         .spawn()
         .unwrap_or_else(|e| panic!("{}: {e}", program.display()));
+    let mut out = BufReader::new(child.stdout.take().unwrap());
     let mut line = String::new();
-    BufReader::new(child.stdout.take().unwrap())
-        .read_line(&mut line)
-        .unwrap();
+    out.read_line(&mut line).unwrap();
+    std::thread::spawn(move || std::io::copy(&mut out, &mut std::io::sink()));
     (Process(child), line.trim().to_string())
 }
 
@@ -153,12 +155,7 @@ fn readings_in_both_styles_are_stored_under_their_tags() {
     let port = broker();
     let dir = std::env::temp_dir().join(format!("vajradb-mqtt-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_vajradb-mqtt"));
-    let server_bin = bin.with_file_name("vajradb-server");
-    assert!(
-        server_bin.exists(),
-        "build the server first: cargo build -p vajradb-server"
-    );
+    let (bin, server_bin) = binaries();
     let dir_arg = dir.to_str().unwrap();
     let (_server, line) = start(server_bin, &["--dir", dir_arg, "--listen", "127.0.0.1:0"]);
     let addr = line.strip_prefix("listening on ").unwrap().to_string();
@@ -169,6 +166,7 @@ fn readings_in_both_styles_are_stored_under_their_tags() {
 
     let broker_arg = format!("127.0.0.1:{port}");
     let server_arg = format!("http://{addr}");
+    let buffer_arg = format!("{dir_arg}-buffer");
     let (_connector, line) = start(
         bin,
         &[
@@ -176,6 +174,8 @@ fn readings_in_both_styles_are_stored_under_their_tags() {
             &broker_arg,
             "--server",
             &server_arg,
+            "--buffer",
+            &buffer_arg,
             "--topic",
             "plant/#",
             "--topic",
@@ -275,4 +275,198 @@ fn readings_in_both_styles_are_stored_under_their_tags() {
 
     drop(_server);
     std::fs::remove_dir_all(&dir).unwrap();
+    drop(_connector);
+    std::fs::remove_dir_all(&buffer_arg).unwrap();
+}
+
+/// The connector's and the server's binaries.
+fn binaries() -> (PathBuf, PathBuf) {
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_vajradb-mqtt"));
+    let server = bin.with_file_name("vajradb-server");
+    assert!(
+        server.exists(),
+        "build the server first: cargo build -p vajradb-server"
+    );
+    (bin, server)
+}
+
+fn free_port() -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    l.local_addr().unwrap().port()
+}
+
+/// A broker, a server on a fixed address (so it can be restarted there) with one lossless
+/// tag, and the paths for a connector, in fresh directories named after `name`.
+struct Setup {
+    broker: String,
+    addr: String,
+    dir: PathBuf,
+    buffer: PathBuf,
+    name: String,
+    tag: String,
+}
+
+impl Setup {
+    fn new(name: &str) -> (Setup, Process) {
+        let dir = std::env::temp_dir().join(format!("vajradb-mqtt-{name}-{}", std::process::id()));
+        let buffer = dir.with_extension("buffer");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&buffer);
+        let s = Setup {
+            broker: format!("127.0.0.1:{}", broker()),
+            addr: format!("127.0.0.1:{}", free_port()),
+            dir,
+            buffer,
+            name: name.to_string(),
+            tag: format!("plant/{name}/FI-1"),
+        };
+        let server = s.server();
+        let settings = json!({"tag": s.tag, "codec": "lossless"}).to_string();
+        assert_eq!(http(&s.addr, "PUT", "/tags", &settings).0, 204);
+        (s, server)
+    }
+
+    fn server(&self) -> Process {
+        let dir = self.dir.to_str().unwrap();
+        let (p, line) = start(binaries().1, &["--dir", dir, "--listen", &self.addr]);
+        assert_eq!(line, format!("listening on {}", self.addr));
+        p
+    }
+
+    /// Starts the connector and waits until it has subscribed.
+    fn connector(&self, batch_ms: &str) -> Process {
+        let server = format!("http://{}", self.addr);
+        let args = [
+            "--broker",
+            &self.broker,
+            "--server",
+            &server,
+            "--buffer",
+            self.buffer.to_str().unwrap(),
+            "--topic",
+            "plant/#",
+            "--client-id",
+            &self.name,
+            "--batch-ms",
+            batch_ms,
+        ];
+        let (p, line) = start(binaries().0, &args);
+        assert!(line.starts_with("subscribed"), "{line}");
+        p
+    }
+
+    /// A client publishing `FI-1` readings: reading `i` is `i` at `T0 + i`.
+    fn publisher(&self) -> impl Fn(u64) + use<> {
+        let (host, port) = self.broker.split_once(':').unwrap();
+        let options = MqttOptions::new(format!("{}-pub", self.name), host, port.parse().unwrap());
+        let (client, mut connection) = rumqttc::Client::new(options, 1000);
+        std::thread::spawn(move || for _ in connection.iter() {});
+        let tag = self.tag.clone();
+        move |i| {
+            let payload = json!({"value": i, "timestamp": T0 + i}).to_string();
+            client
+                .publish(tag.as_str(), QoS::AtLeastOnce, false, payload)
+                .unwrap()
+        }
+    }
+
+    /// Waits until the server has readings `0..n`, at most 60 seconds, and checks it has them
+    /// all. A reading may arrive twice (delivery is at least once), so they are counted once.
+    fn expect(&self, n: u64) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let got = loop {
+            let mut got = recorded(&self.addr, &self.tag);
+            got.dedup();
+            if got.len() as u64 >= n || Instant::now() > deadline {
+                break got;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        };
+        let want: Vec<_> = (0..n).map(|i| ((T0 + i) as i64, i as f64, 0)).collect();
+        assert_eq!(got, want);
+    }
+
+    fn clean(self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+        let _ = std::fs::remove_dir_all(&self.buffer);
+    }
+}
+
+#[test]
+fn every_reading_arrives_after_the_server_comes_back() {
+    let (s, server) = Setup::new("cut");
+    let _connector = s.connector("50");
+    let publish = s.publisher();
+    let mut server = Some(server);
+    for i in 0..300 {
+        if i == 100 {
+            server = None; // Killed mid-stream.
+        }
+        if i == 250 {
+            server = Some(s.server());
+        }
+        publish(i);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    s.expect(300);
+    drop(server);
+    s.clean();
+}
+
+#[test]
+fn every_reading_arrives_after_the_connector_is_killed() {
+    let (s, _server) = Setup::new("kill");
+    let mut connector = Some(s.connector("50"));
+    let publish = s.publisher();
+    for i in 0..300 {
+        if i == 100 {
+            connector = None; // SIGKILL, mid-stream: the broker keeps what follows.
+        }
+        if i == 200 {
+            connector = Some(s.connector("50"));
+        }
+        publish(i);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    s.expect(300);
+    drop(connector);
+    s.clean();
+}
+
+#[test]
+fn a_stopped_connector_exits_0_and_loses_nothing() {
+    let (s, _server) = Setup::new("stop");
+    // Batches wait a minute: what the connector holds when stopped is in its buffer.
+    let mut connector = s.connector("60000");
+    let publish = s.publisher();
+    for i in 0..100 {
+        publish(i);
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    let pid = connector.0.id().to_string();
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = connector.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "still running");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(status.success(), "{status}");
+    assert_eq!(
+        recorded(&s.addr, &s.tag),
+        vec![],
+        "nothing was sent before the stop"
+    );
+    // Restarted, it sends what its buffer and the broker kept.
+    let _connector = s.connector("50");
+    s.expect(100);
+    s.clean();
 }

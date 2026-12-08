@@ -6,7 +6,7 @@
 
 ```sh
 cargo run --release -p vajradb-mqtt -- --broker 127.0.0.1:1883 --server http://127.0.0.1:8650 \
-  --topic 'plant/#' --topic 'spBv1.0/#'
+  --topic 'plant/#' --topic 'spBv1.0/#' --buffer /var/lib/vajradb-mqtt
 ```
 
 | Option | Default | |
@@ -14,11 +14,32 @@ cargo run --release -p vajradb-mqtt -- --broker 127.0.0.1:1883 --server http://1
 | `--broker` | `127.0.0.1:1883` | MQTT broker, as `HOST:PORT` |
 | `--server` | `http://127.0.0.1:8650` | VajraDB server to send readings to |
 | `--topic` | `#` | Topic filter to subscribe to; repeat it for several |
-| `--client-id` | `vajradb-mqtt` | MQTT client id; give each connector on a broker its own |
-| `--batch-size` | `1000` | Most readings in one request to the server |
+| `--client-id` | `vajradb-mqtt` | MQTT client id, which names the connector's session on the broker; give each connector on a broker its own, and keep it across restarts |
+| `--buffer` | `vajradb-mqtt-buffer` | Directory of the on-disk buffer (see [Delivery](#delivery)); give each connector its own |
+| `--buffer-mb` | `1024` | Largest the buffer grows while the server is unreachable, in megabytes |
+| `--batch-size` | `1000` | Readings in one request to the server (a message with more goes in one request) |
 | `--batch-ms` | `1000` | Longest a reading waits before it is sent, in milliseconds |
 
-It prints `subscribed on HOST:PORT` each time it has connected and subscribed, and logs to standard error. If the broker goes away it reconnects every second.
+It prints `subscribed on HOST:PORT` each time it has connected and subscribed, and logs to standard error. If the broker goes away it reconnects every second. On SIGTERM or Ctrl-C it stops cleanly and exits 0 (see [Delivery](#delivery)).
+
+### As a systemd service
+
+```ini
+[Unit]
+Description=VajraDB MQTT connector
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/vajradb-mqtt --broker 127.0.0.1:1883 --server http://127.0.0.1:8650 \
+  --topic plant/# --topic spBv1.0/# --buffer /var/lib/vajradb-mqtt
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+```
+
+`systemctl stop` sends SIGTERM; the connector stops within a second or so, with nothing lost, and systemd reports a clean stop. It does not wait for the server: what the server has not taken stays in the buffer for the next start. Running as a Windows service is planned.
 
 TLS and broker credentials are not supported yet: use a broker on the same machine or a trusted network.
 
@@ -66,4 +87,14 @@ Topics under `spBv1.0/` are read as Sparkplug B (protobuf payloads, Sparkplug 3.
 
 ## Delivery
 
-The connector subscribes with QoS 1 and sends readings to the server in batches. When the server cannot be reached, it holds the current batch and retries, waiting up to 30 seconds between tries, while new readings queue in memory (up to 100,000); when that queue is full it stops reading from the broker until the server is back. A batch the server rejects is logged and dropped. Readings held in memory are lost if the connector stops or is killed: buffering them on disk (store-and-forward) is planned.
+Nothing the connector has acknowledged to the broker is lost, whether the server is unreachable, the connector is stopped or it is killed:
+
+- **On disk first.** The connector subscribes with QoS 1 and acknowledges a message to the broker only once its readings are in the buffer on disk (`--buffer`) and synced. If it dies before that, the broker sends the message again.
+- **A persistent session.** It connects with a clean session off, so the broker keeps its subscriptions, and the messages that arrive while it is down, under its client id, and delivers them when it is back. Keep `--client-id` the same across restarts; how many messages the broker keeps for an absent client is the broker's setting.
+- **Sent in order.** A sender drains the buffer to the server in batches, oldest first, and removes each batch once the server has stored it. When the server cannot be reached it retries, waiting up to 30 seconds between tries, while the buffer grows. After an outage the buffered readings arrive late at the server, which stores them exactly (see [Tags and compression](tags.md)).
+- **When the buffer is full** (`--buffer-mb`), new readings are dropped, not old ones: the connector logs `BUFFER FULL` once, counts what it drops in its minute log line, and logs again when there is room. The messages are still acknowledged, so the broker does not hold them either. Size the buffer for the longest server outage you want to ride out: a reading takes 24 bytes plus its tag's name, and each message 12 more.
+- **A clean stop** (SIGTERM, Ctrl-C) stops reading from the broker, syncs and acknowledges what was accepted, disconnects, and exits 0. Messages the broker sends after that are not acknowledged, so it keeps them for the next session.
+- **At least once.** A batch sent when the connector is killed, or the server fails before answering, is sent again after the restart. A reading at a time that already has one replaces it, so the server keeps one copy.
+- A batch the server rejects is logged, counted and dropped; so are readings of tags not in the catalog (see [Tags](#tags)).
+
+The buffer is a directory of segment files and one small `read` file; the connector cuts off a record torn by a crash when it opens the buffer. One connector owns a buffer directory: two connectors on one directory corrupt it.

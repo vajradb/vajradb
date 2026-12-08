@@ -17,7 +17,7 @@ An open-source time-series historian for industrial data: sensors, PLCs and plan
 
 ## Layout
 
-A Cargo workspace with every crate under `crates/`: the `vajradb` core library; `vajradb-server`, the historian server (HTTP ingest and queries, sealing periodically and on shutdown); `vajradb-connect`, the client connectors use to send to the server; `vajradb-mqtt`, the MQTT connector (Unified Namespace topics and Sparkplug B); and `vajradb-cli`, the command-line tool (CSV import, export to plain Parquet or CSV, inspecting files, the compression benchmark). The OPC UA connector follows as its own crate (see Deployment in the design).
+A Cargo workspace with every crate under `crates/`: the `vajradb` core library; `vajradb-server`, the historian server (HTTP ingest and queries, sealing periodically and on shutdown); `vajradb-connect`, the store-and-forward buffer and the client connectors use to send to the server; `vajradb-mqtt`, the MQTT connector (Unified Namespace topics and Sparkplug B); and `vajradb-cli`, the command-line tool (CSV import, export to plain Parquet or CSV, inspecting files, the compression benchmark). The OPC UA connector follows as its own crate (see Deployment in the design).
 
 The library's modules (`crates/vajradb/src`):
 

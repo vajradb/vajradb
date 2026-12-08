@@ -1,8 +1,15 @@
-//! Shared by the VajraDB connectors: the [`Client`] that sends batches of readings to a
+//! Shared by the VajraDB connectors: the [`Buffer`] that keeps readings on disk until the
+//! server has them (store-and-forward), and the [`Client`] that sends batches of readings to a
 //! `vajradb-server` over its HTTP API (`POST /points`) and reads its catalog (`GET /tags`).
 //!
-//! Store-and-forward buffering, which keeps readings on disk while the server is unreachable,
-//! will sit between a connector and this client; for now a connector holds a batch and retries.
+//! A connector appends what it receives to the buffer, syncs it, and only then acknowledges it
+//! to its source; a sender drains the buffer to the server in order, acking each batch the
+//! server has taken (or rejected). Delivery is at least once: a batch sent when the connector
+//! is killed, or the server before it answers, is sent again.
+
+mod buffer;
+
+pub use buffer::{Buffer, Mark};
 
 use std::collections::HashSet;
 use std::fmt;
