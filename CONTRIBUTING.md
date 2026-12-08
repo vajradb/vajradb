@@ -1,6 +1,6 @@
 # Contributing to VajraDB
 
-Thanks for your interest. VajraDB is early: compression, storage, queries and the server exist, and the connectors don't yet. That makes now a good time to shape the design, and a bad time to expect stable APIs.
+Thanks for your interest. VajraDB is early: compression, storage, queries, the server, the MQTT and OPC UA connectors and the command-line tool exist, but nothing is released yet. That makes now a good time to shape the design, and a bad time to expect stable APIs.
 
 By taking part you agree to follow the [Code of Conduct](CODE_OF_CONDUCT.md). To report a security issue, follow [SECURITY.md](SECURITY.md) instead of opening a public issue.
 
@@ -18,7 +18,7 @@ By taking part you agree to follow the [Code of Conduct](CODE_OF_CONDUCT.md). To
 
 ## Development
 
-You need a recent stable Rust toolchain ([rustup](https://rustup.rs)). The code is a Cargo workspace (2024 edition) with every crate under `crates/`: `vajradb`, the core library, and `vajradb-server`, the historian (see Layout in the [README](README.md)). Dependency versions are set once, in the root `Cargo.toml`; a crate lists what it uses with `workspace = true`. Commands below run from the root and cover every crate.
+You need a recent stable Rust toolchain ([rustup](https://rustup.rs)). The code is a Cargo workspace (2024 edition) with every crate under `crates/` (see Layout in the [README](README.md)). Dependency versions are set once, in the root `Cargo.toml`; a crate lists what it uses with `workspace = true`. Commands below run from the root and cover every crate.
 
 ```sh
 cargo build
@@ -33,6 +33,8 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 ```
+
+or `make check`, which runs the same three. The [Makefile](Makefile) has shortcuts for the other commands too (`make` lists them).
 
 ### Code style
 
