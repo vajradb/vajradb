@@ -108,17 +108,19 @@ async fn main() -> ExitCode {
 
 async fn serve(c: Config) -> Result<(), Box<dyn Error + Send + Sync>> {
     let catalog = Arc::new(RwLock::new(Catalog::open(&c.dir)?));
-    let lookup = catalog.clone();
-    let snapshot = Snapshot::open(&c.dir.join("snapshot"), move |tag| {
-        lookup.read().unwrap().get(tag)
-    })?;
     let archive = Archive::open(&c.dir.join("archive"), c.format)?;
-    let mut snapshot = snapshot;
-    for (tag, _) in catalog.read().unwrap().tags() {
-        if let Some(last) = archive.summaries(tag).last() {
-            snapshot.resume(tag, last.last)?;
-        }
-    }
+    let sealed: Vec<_> = catalog
+        .read()
+        .unwrap()
+        .tags()
+        .filter_map(|(tag, _)| Some((tag.to_string(), archive.summaries(tag).last()?.last)))
+        .collect();
+    let lookup = catalog.clone();
+    let snapshot = Snapshot::open(
+        &c.dir.join("snapshot"),
+        move |tag| lookup.read().unwrap().get(tag),
+        sealed,
+    )?;
     let db = Arc::new(Db {
         catalog,
         store: Mutex::new(Store { snapshot, archive }),

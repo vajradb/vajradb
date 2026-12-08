@@ -312,8 +312,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("vajradb-query-late-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let open = || {
-            let s = Snapshot::open(&dir.join("snapshot"), settings).unwrap();
             let a = Archive::open(&dir.join("archive"), Format::Vortex).unwrap();
+            let sealed = ["door", "pla", "band", "exact"]
+                .into_iter()
+                .filter_map(|t| Some((t.to_string(), a.summaries(t).last()?.last)));
+            let s = Snapshot::open(&dir.join("snapshot"), settings, sealed).unwrap();
             (s, a)
         };
         let (mut snapshot, mut archive) = open();

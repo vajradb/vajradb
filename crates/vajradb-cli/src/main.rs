@@ -253,7 +253,7 @@ fn import_offline(
         catalog.set(tag, settings)?;
     }
     let tags: HashMap<String, Settings> = catalog.tags().map(|(t, s)| (t.to_string(), s)).collect();
-    let mut snapshot = Snapshot::open(&dir.join("snapshot"), move |t| tags.get(t).copied())?;
+    let mut snapshot = Snapshot::open(&dir.join("snapshot"), move |t| tags.get(t).copied(), [])?;
     let mut archive = Archive::open(&dir.join("archive"), format)?;
     for (tag, points) in series {
         for chunk in points.chunks(batch) {

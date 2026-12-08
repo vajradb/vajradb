@@ -503,7 +503,7 @@ mod tests {
     /// Two seals of 1,000 points per tag, from the snapshot into the archive; returns the
     /// blocks the snapshot handed over.
     fn fill(dir: &Path, format: Format) -> Vec<Block> {
-        let mut snapshot = Snapshot::open(&dir.join("snapshot"), settings).unwrap();
+        let mut snapshot = Snapshot::open(&dir.join("snapshot"), settings, []).unwrap();
         let mut archive = Archive::open(&dir.join("archive"), format).unwrap();
         let mut sealed = Vec::new();
         for seal in 0..2 {
@@ -705,7 +705,7 @@ mod tests {
         let dir = temp_dir(&format!("smaller-{format:?}"));
         let open = || {
             (
-                Snapshot::open(&dir.join("snapshot"), settings).unwrap(),
+                Snapshot::open(&dir.join("snapshot"), settings, []).unwrap(),
                 Archive::open(&dir.join("archive"), format).unwrap(),
             )
         };
@@ -821,7 +821,7 @@ mod tests {
     fn one_archive_holds_several_formats() {
         let dir = temp_dir("mixed");
         let adir = dir.join("archive");
-        let mut snapshot = Snapshot::open(&dir.join("snapshot"), settings).unwrap();
+        let mut snapshot = Snapshot::open(&dir.join("snapshot"), settings, []).unwrap();
         let mut sealed: Vec<Block> = Vec::new();
         // Four seals, the format switching between them as after an upgrade.
         for (seal, format) in [

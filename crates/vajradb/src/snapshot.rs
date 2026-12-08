@@ -155,9 +155,16 @@ impl Snapshot {
     /// Opens the snapshot in `dir`, creating it if needed, and replays its log. A tag's
     /// settings come from `settings` (the catalog) when the tag is first seen and again at
     /// each seal, so a change takes effect at the tag's next block.
+    ///
+    /// `sealed` gives each tag in the archive its last sealed point. The log is emptied at
+    /// each seal, so without them a restart would forget each tag's current value, take a
+    /// point older than sealed ones as on time, and replay a late point logged since as on
+    /// time too. They are applied before the log is replayed. Errors if a tag in `sealed` or
+    /// in the log is not in the catalog.
     pub fn open(
         dir: &Path,
         settings: impl Fn(&str) -> Option<Settings> + Send + 'static,
+        sealed: impl IntoIterator<Item = (String, (Point, Quality))>,
     ) -> Result<Self> {
         fs::create_dir_all(dir)?;
         let path = dir.join("wal");
@@ -169,6 +176,9 @@ impl Snapshot {
             settings: Box::new(settings),
             tags: HashMap::new(),
         };
+        for (tag, last) in sealed {
+            snapshot.resume(&tag, last)?;
+        }
         let mut at = 0;
         while let Some((points, next)) = record(&log, at) {
             for (tag, p, q) in points {
@@ -215,14 +225,9 @@ impl Snapshot {
         Ok(())
     }
 
-    /// Gives `tag` its last sealed point, `last`, as current value unless the log has a later
-    /// one. Call it after [`Snapshot::open`] for every tag in the archive: the log is emptied
-    /// at each seal, and without this a restart would forget the current value and accept a
-    /// point older than ones already sealed. Errors if the tag is not in the catalog.
-    pub fn resume(&mut self, tag: &str, last: (Point, Quality)) -> Result<()> {
-        if self.tags.contains_key(tag) {
-            return Ok(()); // the log has points after the last seal
-        }
+    /// Gives `tag` its last sealed point, `last`, as current value, before the log is
+    /// replayed ([`Snapshot::open`]).
+    fn resume(&mut self, tag: &str, last: (Point, Quality)) -> Result<()> {
         let settings = self.settings_of(tag)?;
         self.tags.insert(
             tag.to_string(),
@@ -476,7 +481,7 @@ mod tests {
         let Ok(dir) = std::env::var("VAJRADB_TEST_DIR") else {
             return;
         };
-        let mut s = Snapshot::open(Path::new(&dir), settings).unwrap();
+        let mut s = Snapshot::open(Path::new(&dir), settings, []).unwrap();
         let mut out = std::io::stdout();
         for i in 0..=i64::MAX {
             s.write(&batch(i)).unwrap();
@@ -511,7 +516,7 @@ mod tests {
             "the writer stopped after {acked} acknowledged batches"
         );
 
-        let mut s = Snapshot::open(&dir, settings).unwrap();
+        let mut s = Snapshot::open(&dir, settings, []).unwrap();
         // Every acknowledged batch is back, in order, and nothing else: a later batch may also
         // have reached the disk before the kill, but only whole.
         let exact = s.unsealed("exact").0;
@@ -535,7 +540,7 @@ mod tests {
         // Writing goes on after recovery and sealing.
         s.write(&batch(n)).unwrap();
         drop(s);
-        let s = Snapshot::open(&dir, settings).unwrap();
+        let s = Snapshot::open(&dir, settings, []).unwrap();
         assert_eq!(s.unsealed("exact").0, vec![batch(n)[0].1]);
         assert_eq!(s.current("door"), Some((batch(n)[1].1, GOOD)));
         fs::remove_dir_all(&dir).unwrap();
@@ -557,7 +562,7 @@ mod tests {
             _ => batch(i)[0].1.1,
         };
         let dir = temp_dir("quality");
-        let mut s = Snapshot::open(&dir, settings).unwrap();
+        let mut s = Snapshot::open(&dir, settings, []).unwrap();
         for chunk in (0..1000).collect::<Vec<i64>>().chunks(10) {
             let points: Vec<_> = chunk
                 .iter()
@@ -570,7 +575,7 @@ mod tests {
         // Quality survives a restart: replay rebuilds the same stretches.
         let before: Vec<_> = ["door", "pla", "band"].map(|t| s.unsealed(t)).into();
         drop(s);
-        let mut s = Snapshot::open(&dir, settings).unwrap();
+        let mut s = Snapshot::open(&dir, settings, []).unwrap();
         let after: Vec<_> = ["door", "pla", "band"].map(|t| s.unsealed(t)).into();
         assert_eq!(before, after);
         let mut blocks = Vec::new();
@@ -670,7 +675,7 @@ mod tests {
         let open = || {
             let c = Arc::new(RwLock::new(Catalog::open(&dir).unwrap()));
             let lookup = c.clone();
-            let s = Snapshot::open(&dir, move |t| lookup.read().unwrap().get(t)).unwrap();
+            let s = Snapshot::open(&dir, move |t| lookup.read().unwrap().get(t), []).unwrap();
             (c, s)
         };
         let (catalog, mut s) = open();
@@ -716,16 +721,25 @@ mod tests {
     #[test]
     fn resumes_from_the_last_sealed_point() {
         let dir = temp_dir("resume");
-        let mut s = Snapshot::open(&dir, settings).unwrap();
-        s.resume("a", ((10, 1.0), GOOD)).unwrap();
+        let sealed = || {
+            [
+                ("a".to_string(), ((10, 1.0), GOOD)),
+                ("b".to_string(), ((5, 1.0), GOOD)),
+            ]
+        };
+        let mut s = Snapshot::open(&dir, settings, sealed()).unwrap();
         assert_eq!(s.current("a"), Some(((10, 1.0), GOOD)));
         s.write(&[("a", (10, 2.0), GOOD)]).unwrap(); // late: not after the sealed point
         assert_eq!(s.late("a"), [((10, 2.0), GOOD)]);
         s.write(&[("a", (11, 2.0), GOOD)]).unwrap();
-        s.resume("a", ((10, 1.0), GOOD)).unwrap(); // a later point wins
+        // After a crash the log replays after the sealed points: the late point stays late.
+        drop(s);
+        let mut s = Snapshot::open(&dir, settings, sealed()).unwrap();
+        assert_eq!(s.late("a"), [((10, 2.0), GOOD)]);
+        assert_eq!(s.unsealed("a").0, [(11, 2.0)]);
         assert_eq!(s.current("a"), Some(((11, 2.0), GOOD)));
+        assert_eq!(s.current("b"), Some(((5, 1.0), GOOD)));
         // Nothing new to seal for a tag that was only resumed.
-        s.resume("b", ((5, 1.0), GOOD)).unwrap();
         s.seal(|blocks| {
             let tags: Vec<_> = blocks.iter().map(|b| (&b.tag[..], b.late)).collect();
             assert_eq!(tags, [("a", false), ("a", true)]);
@@ -740,7 +754,7 @@ mod tests {
     #[test]
     fn keeps_late_points_apart_and_seals_the_last_per_time() {
         let dir = temp_dir("late");
-        let mut s = Snapshot::open(&dir, settings).unwrap();
+        let mut s = Snapshot::open(&dir, settings, []).unwrap();
         for t in 10..20 {
             s.write(&[("door", (t, 1.0), GOOD)]).unwrap();
         }
@@ -759,7 +773,7 @@ mod tests {
         );
         assert_eq!(s.current("door"), Some(((19, 9.0), GOOD)));
         drop(s);
-        let mut s = Snapshot::open(&dir, settings).unwrap(); // replayed from the log
+        let mut s = Snapshot::open(&dir, settings, []).unwrap(); // replayed from the log
         assert_eq!(s.late("door").len(), 5);
         s.seal(|blocks| {
             let late = blocks.iter().find(|b| b.late).unwrap();
@@ -782,7 +796,7 @@ mod tests {
     #[test]
     fn drops_a_torn_record_and_keeps_writing() {
         let dir = temp_dir("torn");
-        let mut s = Snapshot::open(&dir, settings).unwrap();
+        let mut s = Snapshot::open(&dir, settings, []).unwrap();
         for i in 0..3 {
             s.write(&batch(i)).unwrap();
         }
@@ -796,11 +810,11 @@ mod tests {
             .unwrap()
             .set_len(len - 5)
             .unwrap();
-        let mut s = Snapshot::open(&dir, settings).unwrap();
+        let mut s = Snapshot::open(&dir, settings, []).unwrap();
         assert_eq!(s.current("exact"), Some((batch(1)[0].1, GOOD)));
         s.write(&batch(2)).unwrap();
         drop(s);
-        let s = Snapshot::open(&dir, settings).unwrap();
+        let s = Snapshot::open(&dir, settings, []).unwrap();
         assert_eq!(
             s.unsealed("exact").0,
             (0..3).map(|i| batch(i)[0].1).collect::<Vec<_>>()
@@ -811,7 +825,7 @@ mod tests {
     #[test]
     fn rejects_a_bad_batch_whole() {
         let dir = temp_dir("reject");
-        let mut s = Snapshot::open(&dir, settings).unwrap();
+        let mut s = Snapshot::open(&dir, settings, []).unwrap();
         s.write(&[("door", (5, 1.0), GOOD)]).unwrap();
         let nan = s.write(&[("exact", (1, 1.0), GOOD), ("door", (6, f64::NAN), GOOD)]);
         assert!(nan.unwrap_err().to_string().starts_with("door: value NaN"));
@@ -820,7 +834,7 @@ mod tests {
         assert_eq!(s.unsealed("exact").0.len(), 1);
         // The rejected batches left no trace, in memory or in the log.
         drop(s);
-        let s = Snapshot::open(&dir, settings).unwrap();
+        let s = Snapshot::open(&dir, settings, []).unwrap();
         assert_eq!(s.unsealed("door").0, vec![(5, 1.0)]);
         assert_eq!(s.unsealed("exact").0.len(), 1);
         assert_eq!(s.late("exact"), []);
@@ -830,13 +844,13 @@ mod tests {
     #[test]
     fn a_failed_archive_keeps_everything() {
         let dir = temp_dir("seal");
-        let mut s = Snapshot::open(&dir, settings).unwrap();
+        let mut s = Snapshot::open(&dir, settings, []).unwrap();
         for i in 0..10 {
             s.write(&batch(i)).unwrap();
         }
         assert!(s.seal(|_| Err("archive down".into())).is_err());
         drop(s);
-        let s = Snapshot::open(&dir, settings).unwrap();
+        let s = Snapshot::open(&dir, settings, []).unwrap();
         assert_eq!(s.unsealed("exact").0.len(), 10);
         fs::remove_dir_all(&dir).unwrap();
     }
