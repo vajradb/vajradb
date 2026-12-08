@@ -1,0 +1,69 @@
+# MQTT connector
+
+`vajradb-mqtt` subscribes to topics on an MQTT broker and sends the readings published there to a [VajraDB server](server.md). It reads two styles of topic: plain **Unified Namespace** topics with JSON payloads, and **Sparkplug B**. Run it next to the broker or the server, as a service like the server itself.
+
+## Start it
+
+```sh
+cargo run --release -p vajradb-mqtt -- --broker 127.0.0.1:1883 --server http://127.0.0.1:8650 \
+  --topic 'plant/#' --topic 'spBv1.0/#'
+```
+
+| Option | Default | |
+|---|---|---|
+| `--broker` | `127.0.0.1:1883` | MQTT broker, as `HOST:PORT` |
+| `--server` | `http://127.0.0.1:8650` | VajraDB server to send readings to |
+| `--topic` | `#` | Topic filter to subscribe to; repeat it for several |
+| `--client-id` | `vajradb-mqtt` | MQTT client id; give each connector on a broker its own |
+| `--batch-size` | `1000` | Most readings in one request to the server |
+| `--batch-ms` | `1000` | Longest a reading waits before it is sent, in milliseconds |
+
+It prints `subscribed on HOST:PORT` each time it has connected and subscribed, and logs to standard error. If the broker goes away it reconnects every second.
+
+TLS and broker credentials are not supported yet: use a broker on the same machine or a trusted network.
+
+## Tags
+
+The connector never creates tags: a reading is stored only if its tag is in the server's [catalog](tags.md). Add the tags you want to keep, with their codec and error bound, before or while the connector runs. Readings of other tags are skipped: each such tag is logged once, and the counts are logged every minute. The connector reads the catalog when it sees a tag it does not know, at most every 10 seconds, so a newly added tag is picked up within about 10 seconds.
+
+| Style | Topic | Tag |
+|---|---|---|
+| Plain | `plant/area1/TI-101` | `plant/area1/TI-101` (the topic) |
+| Sparkplug B, node metric | `spBv1.0/factory/NDATA/edge1`, metric `Uptime` | `factory/edge1/Uptime` |
+| Sparkplug B, device metric | `spBv1.0/factory/DDATA/edge1/plc1`, metric `Temperature` | `factory/edge1/plc1/Temperature` |
+
+## Time
+
+Times are sent to the server as **milliseconds since the Unix epoch**, the unit Sparkplug B uses. Every tag a server stores must use one unit (see [Running the server](server.md)), so other writers to the same server should use milliseconds too.
+
+## Plain topics
+
+A topic outside `spBv1.0/` is a plain Unified Namespace topic, and its payload is JSON, one reading per message:
+
+| Payload | Reading |
+|---|---|
+| `21.5` | value 21.5, at the time the connector received it, Good |
+| `true` / `false` | value 1 / 0, at the time received, Good |
+| `{"value": 21.5}` | the same as `21.5` |
+| `{"value": 21.5, "timestamp": 1700000000000, "quality": 1073741824}` | value 21.5 at that time (milliseconds), with that [quality code](quality.md) (here Uncertain) |
+
+- `value` is a number or `true`/`false`.
+- `timestamp` is whole milliseconds since the epoch; `timestamp_ms`, as United Manufacturing Hub writes it, works too. Without one, the time the connector received the message is used.
+- `quality` is an OPC UA status code, Good (0) if left out.
+- Other fields (units, descriptions) are ignored.
+
+Any other payload (text, a string such as `"21.5"`, an array, a timestamp as a date string) is skipped and counted as unreadable.
+
+## Sparkplug B
+
+Topics under `spBv1.0/` are read as Sparkplug B (protobuf payloads, Sparkplug 3.0), as a listening application: the connector sends no commands and does not ask nodes to rebirth.
+
+- **Births and data.** Each numeric metric in `NBIRTH`, `DBIRTH`, `NDATA` and `DDATA` becomes a reading at the metric's timestamp, else the payload's, else the time received. Integer types, signed or not, floats and doubles are read by their data type; booleans are 1 and 0. Strings, data sets, templates and other non-numeric metrics are skipped and counted as unreadable.
+- **Aliases.** Data messages may name metrics by the alias their birth gave them. The connector learns aliases and data types from births, so it needs to see a node's birth before its aliased data: start it before the edge nodes, or have them rebirth (from your SCADA or host application). Metrics with an alias it has not seen are skipped and counted. A metric sent by name without a data type, and with no birth, is read as signed if it is an integer.
+- **Quality.** A metric's `Quality` property is an OPC DA code, mapped onto an OPC UA code by its quality bits: 192 to 255 (Good) is Good (0), 64 to 127 (Uncertain) is Uncertain (`0x40000000`), anything else is Bad (`0x80000000`). Without the property a reading is Good. A metric sent as null is stored as Bad.
+- **Deaths.** When a node dies (`NDEATH`), every metric of the node and of its devices gets a Bad reading (`0x80000000`, value 0) at the time received, so the history shows the gap rather than interpolating across it; a device's death (`DDEATH`) does the same for its metrics. A node's death that carries the `bdSeq` of an earlier connection, not its latest birth, is ignored.
+- **Host state** (`spBv1.0/STATE/...`) and commands (`NCMD`, `DCMD`) are ignored.
+
+## Delivery
+
+The connector subscribes with QoS 1 and sends readings to the server in batches. When the server cannot be reached, it holds the current batch and retries, waiting up to 30 seconds between tries, while new readings queue in memory (up to 100,000); when that queue is full it stops reading from the broker until the server is back. A batch the server rejects is logged and dropped. Readings held in memory are lost if the connector stops or is killed: buffering them on disk (store-and-forward) is planned.

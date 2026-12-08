@@ -4,7 +4,7 @@ Instructions for coding agents working in this repository. Humans: see [CONTRIBU
 
 ## Project
 
-VajraDB is an open-source time-series historian for industrial data, written in Rust (2024 edition) under Apache 2.0. It stores one series per tag and compresses it to a guaranteed per-tag error. It is early: the library's `codec`, `file`, `catalog`, `snapshot`, `archive` and `query` modules and the `vajradb-server` binary exist.
+VajraDB is an open-source time-series historian for industrial data, written in Rust (2024 edition) under Apache 2.0. It stores one series per tag and compresses it to a guaranteed per-tag error. It is early: the library's `codec`, `file`, `catalog`, `snapshot`, `archive` and `query` modules, the `vajradb-server` binary, the `vajradb-connect` library and the `vajradb-mqtt` connector exist.
 
 Read before changing anything non-trivial:
 - [docs/design.md](docs/design.md): where the design is heading (data model, storage, queries, connectors, prior art).
@@ -21,6 +21,8 @@ Read before changing anything non-trivial:
 - `crates/vajradb/src/archive.rs`: the archive subsystem: one data file per seal, in the archive's `file::Format` (Vortex or Parquet; files are read by extension, so formats can mix) (`tag`, `t`, `v` as whole numbers, `q`) plus a summary file per data file (decoding, row range, count, first, last, min, max, time-weighted integral per tag), written atomically and named by content hash so re-delivered blocks are no-ops; late blocks go to `<seq>.late.<ext>` files read in sequence order (`read_late`).
 - `crates/vajradb/src/query.rs`: the historian queries on a `Series` (a tag's archive points then its unsealed ones): `recorded`, `at`/`interpolated`, `plot`, `time_weighted`; `Series::of` merges late points in with brackets that keep the bound (`merge`).
 - `crates/vajradb-server`: the historian binary. `src/main.rs`: options, opening catalog, snapshot and archive, sealing every `--seal-every` seconds and on SIGTERM/Ctrl-C. `src/api.rs`: the HTTP/JSON API (axum): `/tags`, `/points`, `/snapshot`, `/recorded`, `/interpolated`, `/plot`, `/time-weighted`. `tests/restart.rs` runs the binary, kills and restarts it.
+- `crates/vajradb-connect`: shared by the connectors: `Client`, which sends batches of `Reading`s to the server (`POST /points`) and reads its catalog (`GET /tags`), over ureq. Store-and-forward buffering goes here next.
+- `crates/vajradb-mqtt`: the MQTT connector (rumqttc). `src/uns.rs`: plain topic JSON payloads; `src/sparkplug.rs`: Sparkplug B messages (prost structs written from the published schema, no build step) and the `Decoder`, which keeps aliases from births and marks deaths Bad; `src/main.rs`: options, subscribing, and the sender thread that batches, drops tags not in the catalog and retries. `tests/connector.rs` runs an embedded broker (rumqttd), the server binary and the connector, and publishes in both styles.
 - `crates/vajradb/examples/ratio.rs`: points kept and bytes per point at each error bound, on a synthetic signal or a CSV file.
 - `scripts/public-datasets.sh`: downloads the public datasets (cached in `target/datasets`) and runs the ratio example on each.
 - `book.toml`, `docs/SUMMARY.md`: the docs as an mdBook, published to vajradb.github.io/vajradb/ by `.github/workflows/docs.yml` together with `assets/` (the landing site at vajradb.github.io loads the logo from there). A new page in `docs/` goes in `SUMMARY.md`.

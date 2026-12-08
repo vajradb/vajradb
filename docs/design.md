@@ -72,6 +72,14 @@ SQL may come through DataFusion, with these as custom functions.
 
 - **Connectors**, with store-and-forward buffering at the edge. MQTT comes first: plants increasingly publish live data to a Unified Namespace (an MQTT broker with an ISA-95 topic tree) and keep history in a historian behind it. VajraDB subscribes to plain Unified Namespace topics and to Sparkplug B. OPC UA follows.
 - **Connectors, not collectors.** A connector links VajraDB to a data source in both directions: it reads readings in and, for output tags, writes values back to the device. "Collector" would say data only flows in.
+- **The MQTT connector** (`vajradb-mqtt`; see [MQTT connector](user/mqtt.md)):
+  - **Tags are topic paths.** A plain topic is its own tag (`plant/area1/TI-101`); a Sparkplug B metric is `group/node/device/metric`, or `group/node/metric` for a node's own. A node metric whose name contains `/` can name the same tag as a device metric; plants are expected to avoid that.
+  - **Only catalog tags are stored.** A connector never creates tags with default settings, since the error bound is a per-tag decision; others are skipped, each logged once and counted. The server rejects a whole batch with an unknown tag, so the connector filters first, reading the catalog when it sees an unknown tag, at most every 10 seconds.
+  - **Milliseconds since the epoch**, the Sparkplug B unit, for every reading; a plain payload without a timestamp takes the receive time.
+  - **Plain payloads** are JSON: a number or boolean, or an object with `value`, optional `timestamp` (or `timestamp_ms`, United Manufacturing Hub's name) and `quality` (OPC UA). Date strings and other shapes are not read yet.
+  - **Sparkplug B qualities** are OPC DA codes, mapped by their quality bits (Good, Uncertain, Bad) onto OPC UA codes; sub-status bits are dropped. A node's or device's death stores Bad on its metrics, so a trend shows the outage instead of interpolating across it.
+  - **A listening application.** It learns aliases from births and never sends commands (no rebirth requests): writing to the field waits for output tags.
+  - **Batches by count or time** (1000 readings or 1 second by default) over one HTTP request each; the message types are hand-written prost structs from the published `sparkplug_b.proto`, so building needs no `protoc`.
 - **Output tags** write values back to a PLC, a controller or an MQTT topic. Writing to the field changes the plant, not just the data, so the rules are strict:
   - **Off by default.** Writing is switched on per connector and marked per tag in the catalog; a tag not marked as an output is never written to a device.
   - **Only the server's value goes out.** A connector writes an output tag's value when it changes in VajraDB, from an authenticated API write or a calculation. No client command passes through to a device directly.

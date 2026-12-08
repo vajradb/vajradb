@@ -1,0 +1,16 @@
+[package]
+name = "vajradb-mqtt"
+description = "VajraDB connector for MQTT: Unified Namespace topics and Sparkplug B"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+prost.workspace = true
+rumqttc.workspace = true
+serde_json.workspace = true
+vajradb-connect.workspace = true
+
+[dev-dependencies]
+rumqttd.workspace = true
