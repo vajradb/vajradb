@@ -4,6 +4,12 @@
 //! `dev`, `step` and `max_gap`, separated by tabs (a line without `max_gap`, as written before
 //! it existed, means 0). It is readable and editable by hand, and rewritten
 //! whole and atomically (a synced temporary file, then a rename) on every change.
+//!
+//! The directory's time unit, the one every timestamp in it is in, is in a file of its own,
+//! `time_unit`, holding its name (`s`, `ms`, `us` or `ns`) and a newline. It is written once,
+//! atomically, when the directory is created, and never changes. A directory created before
+//! it existed has a catalog file but no `time_unit`: its unit is milliseconds, and the file is
+//! written when it is opened.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -44,6 +50,37 @@ impl Codec {
             .iter()
             .find(|(_, n)| *n == name)
             .map(|(c, _)| *c)
+    }
+}
+
+/// The unit of a data directory's timestamps: whole units since the Unix epoch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unit {
+    Seconds,
+    Milliseconds,
+    Microseconds,
+    Nanoseconds,
+}
+
+impl Unit {
+    const NAMES: [(Unit, &str); 4] = [
+        (Unit::Seconds, "s"),
+        (Unit::Milliseconds, "ms"),
+        (Unit::Microseconds, "us"),
+        (Unit::Nanoseconds, "ns"),
+    ];
+
+    /// The unit's name: `s`, `ms`, `us` or `ns`, as the `time_unit` file and the options hold it.
+    pub fn name(self) -> &'static str {
+        Self::NAMES.iter().find(|(u, _)| *u == self).unwrap().1
+    }
+
+    /// The unit with this name, if any.
+    pub fn from_name(name: &str) -> Option<Unit> {
+        Self::NAMES
+            .iter()
+            .find(|(_, n)| *n == name)
+            .map(|(u, _)| *u)
     }
 }
 
@@ -93,19 +130,57 @@ pub fn check_tag(tag: &str) -> Result<()> {
 pub struct Catalog {
     path: PathBuf,
     tags: BTreeMap<String, Settings>,
+    unit: Unit,
 }
 
 impl Catalog {
     /// Opens the catalog in `dir`, creating the directory if needed; no file means no tags.
+    /// Same as [`Catalog::open_in`] without a unit: the directory's own, milliseconds if new.
     pub fn open(dir: &Path) -> Result<Self> {
+        Self::open_in(dir, None)
+    }
+
+    /// Opens the catalog in `dir`, creating the directory if needed, and with it the
+    /// directory's time unit (see the module's documentation). A new directory, one without a
+    /// catalog file, is created in `unit`, milliseconds if `None`; the unit is on disk when
+    /// this returns. An error naming both units if `unit` is given and the directory is in
+    /// another: times are never converted.
+    pub fn open_in(dir: &Path, unit: Option<Unit>) -> Result<Self> {
         fs::create_dir_all(dir)?;
         let path = dir.join("catalog.tsv");
         let mut tags = BTreeMap::new();
         let text = match fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Ok(text) => Some(text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e.into()),
         };
+        let unit_path = dir.join("time_unit");
+        let stored = match fs::read_to_string(&unit_path) {
+            Ok(name) => Some(Unit::from_name(name.trim()).ok_or_else(|| {
+                format!("{}: no time unit {:?}", unit_path.display(), name.trim())
+            })?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        // A catalog file without a unit was written before units were recorded: milliseconds.
+        let existing = stored.or(text.is_some().then_some(Unit::Milliseconds));
+        let unit = match (existing, unit) {
+            (Some(have), Some(asked)) if have != asked => {
+                return Err(format!(
+                    "{}: the data directory's times are in {}, not {} as asked",
+                    dir.display(),
+                    have.name(),
+                    asked.name()
+                )
+                .into());
+            }
+            (Some(have), _) => have,
+            (None, asked) => asked.unwrap_or(Unit::Milliseconds),
+        };
+        if stored.is_none() {
+            write_atomic(&unit_path, &format!("{}\n", unit.name()))?;
+        }
+        let text = text.unwrap_or_default();
         for (i, line) in text.lines().enumerate() {
             if line.is_empty() || line.starts_with('#') {
                 continue;
@@ -132,7 +207,12 @@ impl Catalog {
             settings.check()?;
             tags.insert(tag.to_string(), settings);
         }
-        Ok(Catalog { path, tags })
+        Ok(Catalog { path, tags, unit })
+    }
+
+    /// The unit every timestamp in the directory is in.
+    pub fn unit(&self) -> Unit {
+        self.unit
     }
 
     /// `tag`'s settings, if it is in the catalog.
@@ -170,15 +250,21 @@ impl Catalog {
             let (codec, dev, step, gap) = (s.codec.name(), s.dev, s.step, s.max_gap);
             text += &format!("{tag}\t{codec}\t{dev}\t{step}\t{gap}\n");
         }
-        let tmp = self.path.with_extension("tsv.tmp");
-        let mut f = File::create(&tmp)?;
-        f.write_all(text.as_bytes())?;
-        f.sync_all()?;
-        fs::rename(&tmp, &self.path)?;
-        #[cfg(unix)]
-        File::open(self.path.parent().unwrap())?.sync_all()?;
-        Ok(())
+        write_atomic(&self.path, &text)
     }
+}
+
+/// Replaces `path` with `text` atomically: a synced temporary file, then a rename, synced.
+fn write_atomic(path: &Path, text: &str) -> Result<()> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let mut f = File::create(&tmp)?;
+    f.write_all(text.as_bytes())?;
+    f.sync_all()?;
+    fs::rename(&tmp, path)?;
+    #[cfg(unix)]
+    File::open(path.parent().unwrap())?.sync_all()?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -264,6 +350,48 @@ mod tests {
             err.ends_with("catalog.tsv:2: expected tag, codec, dev, step[, max_gap]"),
             "{err}"
         );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_new_directory_records_its_unit_and_reopens_with_it() {
+        let dir = temp_dir("unit");
+        let c = Catalog::open_in(&dir, Some(Unit::Seconds)).unwrap();
+        assert_eq!(c.unit(), Unit::Seconds);
+        drop(c);
+        assert_eq!(fs::read_to_string(dir.join("time_unit")).unwrap(), "s\n");
+        // Reopened without a unit, or with the same one: still seconds, without a tag set.
+        assert_eq!(Catalog::open(&dir).unwrap().unit(), Unit::Seconds);
+        let c = Catalog::open_in(&dir, Some(Unit::Seconds)).unwrap();
+        assert_eq!(c.unit(), Unit::Seconds);
+        // Another unit is refused, naming both.
+        let e = Catalog::open_in(&dir, Some(Unit::Nanoseconds))
+            .err()
+            .unwrap();
+        let e = e.to_string();
+        assert!(e.contains("in s, not ns"), "{e}");
+        // Without asking, a new directory is in milliseconds.
+        let ms = temp_dir("unit-ms");
+        assert_eq!(Catalog::open(&ms).unwrap().unit(), Unit::Milliseconds);
+        assert_eq!(fs::read_to_string(ms.join("time_unit")).unwrap(), "ms\n");
+        for d in [dir, ms] {
+            fs::remove_dir_all(d).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_directory_from_before_units_opens_as_milliseconds() {
+        let dir = temp_dir("old");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("catalog.tsv"), "t\tlossless\t0\t0\t0\n").unwrap();
+        let e = Catalog::open_in(&dir, Some(Unit::Seconds)).err().unwrap();
+        assert!(e.to_string().contains("in ms, not s"), "{e}");
+        let c = Catalog::open(&dir).unwrap();
+        assert_eq!((c.unit(), c.tags().count()), (Unit::Milliseconds, 1));
+        assert_eq!(fs::read_to_string(dir.join("time_unit")).unwrap(), "ms\n");
+        // A unit file that says nothing known is an error, not a guess.
+        fs::write(dir.join("time_unit"), "minutes\n").unwrap();
+        assert!(Catalog::open(&dir).is_err());
         fs::remove_dir_all(&dir).unwrap();
     }
 

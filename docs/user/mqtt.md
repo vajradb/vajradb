@@ -77,7 +77,7 @@ The connector never creates tags: a reading is stored only if its tag is in the 
 
 ## Time
 
-Times are sent to the server as **milliseconds since the Unix epoch**, the unit Sparkplug B uses. Every tag a server stores must use one unit (see [Running the server](server.md)), so other writers to the same server should use milliseconds too.
+Times are read as **milliseconds since the Unix epoch**, the unit Sparkplug B uses, and buffered so. The connector sends them in the server's [time unit](server.md#time-unit), which it reads from the server (a server too old to say is taken as milliseconds): rounded down to whole seconds for a server in seconds, multiplied for one in microseconds or nanoseconds.
 
 ## Plain topics
 

@@ -65,7 +65,7 @@ The connector never creates tags: a reading is stored only if its tag is in the 
 
 - **Values.** Booleans (stored as 1 and 0) and numbers of every OPC UA numeric type (`SByte` to `UInt64`, `Float`, `Double`) are stored. Anything else (strings, arrays, structures, an empty value, NaN) is skipped: each such node is logged once, and the skipped values are counted in the minute log line.
 - **Quality.** A value's status code is stored as its quality unchanged: OPC UA status codes are VajraDB's [quality codes](quality.md), so sub-codes such as `BadSensorFailure` and the info bits are kept. A Bad value (status `0x80000000` and up) has no value: it is stored as 0, whatever the OPC UA server sent with it.
-- **Time.** A reading's time is the value's source timestamp, else its server timestamp, else the time the connector received it, as **milliseconds since the Unix epoch**, the unit the MQTT connector uses. Every tag a server stores must use one unit (see [Running the server](server.md)).
+- **Time.** A reading's time is the value's source timestamp, else its server timestamp, else the time the connector received it, to the millisecond. The connector buffers milliseconds and sends them in the server's [time unit](server.md#time-unit), which it reads from the server: rounded down to whole seconds for a server in seconds.
 - **Changes, not samples.** OPC UA sends a node's value when it changes (value or status), not every sampling interval, so a steady value is stored once. The connector asks the OPC UA server to queue up to two publishing intervals' worth of samples per node, so a change between two publishes is not lost.
 
 ## Connection

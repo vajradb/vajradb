@@ -16,8 +16,13 @@ struct Server {
 
 impl Server {
     fn start(dir: &Path) -> Server {
+        Server::start_with(dir, &[])
+    }
+
+    fn start_with(dir: &Path, args: &[&str]) -> Server {
         let mut child = Command::new(env!("CARGO_BIN_EXE_vajradb-server"))
             .args(["--dir", dir.to_str().unwrap(), "--listen", "127.0.0.1:0"])
+            .args(args)
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
@@ -35,6 +40,12 @@ impl Server {
 
     /// Sends a request and returns the status and the body.
     fn send(&self, method: &str, path: &str, body: &str) -> (u16, String) {
+        let (head, body) = self.exchange(method, path, body);
+        (head[9..12].parse().unwrap(), body)
+    }
+
+    /// Sends a request and returns the answer's head (status line and headers) and body.
+    fn exchange(&self, method: &str, path: &str, body: &str) -> (String, String) {
         let mut s = TcpStream::connect(&self.addr).unwrap();
         write!(
             s,
@@ -47,7 +58,7 @@ impl Server {
         let mut answer = String::new();
         s.read_to_string(&mut answer).unwrap();
         let (head, body) = answer.split_once("\r\n\r\n").unwrap();
-        (head[9..12].parse().unwrap(), body.to_string())
+        (head.to_string(), body.to_string())
     }
 
     fn ok(&self, method: &str, path: &str, body: &str) -> String {
@@ -195,5 +206,35 @@ fn points_survive_a_kill_and_a_seal() {
     let door = tags.iter().find(|t| t["tag"] == DOOR).unwrap();
     assert_eq!(door["max_gap"], MAX_GAP);
     server.stop();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn the_directory_keeps_its_time_unit_and_the_server_reports_it() {
+    let dir = std::env::temp_dir().join(format!("vajradb-unit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let unit = |server: &Server| {
+        let (head, _) = server.exchange("GET", "/tags", "");
+        let line = head.lines().find(|l| l.starts_with("vajradb-time-unit:"));
+        line.unwrap().split(':').nth(1).unwrap().trim().to_string()
+    };
+    let server = Server::start_with(&dir, &["--unit", "s"]);
+    assert_eq!(unit(&server), "s");
+    server.stop();
+    // Restarted without --unit, or with the same, it is still in seconds.
+    let server = Server::start(&dir);
+    assert_eq!(unit(&server), "s");
+    server.stop();
+    // Asked for another unit, it refuses to start, naming both.
+    let out = Command::new(env!("CARGO_BIN_EXE_vajradb-server"))
+        .args(["--dir", dir.to_str().unwrap(), "--listen", "127.0.0.1:0"])
+        .args(["--unit", "ms"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && err.contains("in s, not ms"),
+        "{err}"
+    );
     std::fs::remove_dir_all(&dir).unwrap();
 }

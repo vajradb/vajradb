@@ -570,6 +570,9 @@ fn a_tls_broker_with_a_login_and_an_https_server_with_tokens() {
             &server_cert,
             "--tls-key",
             &server_key,
+            // In seconds: the connector reads the unit and converts its milliseconds.
+            "--unit",
+            "s",
         ],
     );
     let base = format!("https://{}", line.strip_prefix("listening on ").unwrap());
@@ -644,7 +647,7 @@ fn a_tls_broker_with_a_login_and_an_https_server_with_tokens() {
 
     let (client, mut connection) = publisher("pub-pass");
     std::thread::spawn(move || for _ in connection.iter() {});
-    let reading = json!({"value": 7.5, "timestamp": T0});
+    let reading = json!({"value": 7.5, "timestamp": T0 + 999});
     client
         .publish(TI, QoS::AtLeastOnce, false, reading.to_string())
         .unwrap();
@@ -666,7 +669,8 @@ fn a_tls_broker_with_a_login_and_an_https_server_with_tokens() {
         }
         std::thread::sleep(Duration::from_millis(100));
     };
-    assert_eq!(stored, [json!({"t": T0, "v": 7.5, "q": 0})]);
+    // T0 + 999 ms is T0 / 1000 s, rounded down.
+    assert_eq!(stored, [json!({"t": T0 / 1000, "v": 7.5, "q": 0})]);
     drop(_connector);
     drop(_server);
     std::fs::remove_dir_all(&dir).unwrap();

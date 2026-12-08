@@ -247,7 +247,8 @@ struct Setup {
 }
 
 impl Setup {
-    fn new(name: &str) -> (Setup, UaServer, Process) {
+    /// With `unit`, the server's data directory is in that unit.
+    fn new(name: &str, unit: Option<&str>) -> (Setup, UaServer, Process) {
         let dir = std::env::temp_dir().join(format!("vajradb-opcua-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -272,7 +273,7 @@ impl Setup {
         std::fs::write(&tokens, format!("{hex} admin test\n")).unwrap();
         std::fs::write(s.dir.join("token"), TOKEN).unwrap();
         let data = s.dir.join("data");
-        let args = [
+        let mut args = vec![
             "--dir",
             data.to_str().unwrap(),
             "--listen",
@@ -280,6 +281,9 @@ impl Setup {
             "--tokens",
             tokens.to_str().unwrap(),
         ];
+        if let Some(unit) = unit {
+            args.extend(["--unit", unit]);
+        }
         let (server, line) = start(&binaries().1, &args);
         assert_eq!(line, format!("listening on {}", s.addr));
         assert_eq!(http_as(None, &s.addr, "GET", "/tags", "").0, 401);
@@ -333,7 +337,7 @@ impl Setup {
 
 #[test]
 fn readings_are_stored_under_their_tags_with_their_quality() {
-    let (s, ua, _server) = Setup::new("store");
+    let (s, ua, _server) = Setup::new("store", None);
     let _connector = s.connector("100");
     // After the variables' first values, so these are the only points in the 10 minutes from
     // T0; a second apart and increasing, as the test server samples by source time.
@@ -414,7 +418,8 @@ fn readings_are_stored_under_their_tags_with_their_quality() {
 
 #[test]
 fn a_stopped_connector_exits_0_and_loses_nothing() {
-    let (s, ua, _server) = Setup::new("stop");
+    // The server is in seconds: the connector reads its unit and converts.
+    let (s, ua, _server) = Setup::new("stop", Some("s"));
     // Batches wait a minute: what the connector holds when stopped is in its buffer.
     let mut connector = s.connector("60000");
     let t0 = now_ms() + 60_000;
@@ -446,15 +451,16 @@ fn a_stopped_connector_exits_0_and_loses_nothing() {
         std::thread::sleep(Duration::from_millis(50));
     };
     assert!(status.success(), "{status}");
+    let t0_s = t0.div_euclid(1000);
     assert_eq!(
-        recorded(&s.addr, "plant/count", t0),
+        recorded(&s.addr, "plant/count", t0_s),
         [],
         "nothing sent before the stop"
     );
-    // Restarted, it sends what its buffer kept.
+    // Restarted, it sends what its buffer kept, in seconds.
     let _connector = s.connector("50");
-    let want: Vec<_> = (1..=5).map(|i| (t(i), i as f64, GOOD)).collect();
-    assert_eq!(s.expect("plant/count", t0, 5), want);
+    let want: Vec<_> = (1..=5).map(|i| (t0_s + i, i as f64, GOOD)).collect();
+    assert_eq!(s.expect("plant/count", t0_s, 5), want);
     drop(ua);
     let _ = std::fs::remove_dir_all(&s.dir);
 }

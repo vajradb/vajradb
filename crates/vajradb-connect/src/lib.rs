@@ -1,7 +1,7 @@
 //! Shared by the VajraDB connectors: the [`Buffer`] that keeps readings on disk until the
 //! server has them (store-and-forward), and the [`Client`] that sends batches of readings to a
-//! `vajradb-server` over its HTTP API (`POST /points`) and reads its catalog (`GET /tags`),
-//! over HTTP or HTTPS, with a bearer token if the server asks for one.
+//! `vajradb-server` over its HTTP API (`POST /points`) and reads its catalog and time
+//! [`Unit`] (`GET /tags`), over HTTP or HTTPS, with a bearer token if the server asks for one.
 //!
 //! A connector appends what it receives to the buffer, syncs it, and only then acknowledges it
 //! to its source; a sender thread ([`send`]) drains the buffer to the server in order, acking each batch the
@@ -22,8 +22,9 @@ use std::{fmt, io};
 
 use serde::{Deserialize, Serialize};
 
-/// One reading as the server takes it: the tag, the time as a whole number (the connectors
-/// use milliseconds since the Unix epoch), the value and its OPC UA quality code (0 is Good).
+/// One reading: the tag, the time as a whole number, the value and its OPC UA quality code
+/// (0 is Good). The connectors give and buffer times in milliseconds since the Unix epoch;
+/// [`send`] converts them to the server's [`Unit`]. [`Client::send`] sends them as they are.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Reading {
     pub tag: String,
@@ -31,6 +32,44 @@ pub struct Reading {
     pub v: f64,
     pub q: u32,
 }
+
+/// The unit of a server's timestamps, whole units since the Unix epoch, as its `GET /tags`
+/// names it in the `vajradb-time-unit` header: `s`, `ms`, `us` or `ns`. A server without the
+/// header is older, and in milliseconds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unit {
+    Seconds,
+    Milliseconds,
+    Microseconds,
+    Nanoseconds,
+}
+
+impl Unit {
+    /// The unit with this name, if any.
+    pub fn from_name(name: &str) -> Option<Unit> {
+        Some(match name {
+            "s" => Unit::Seconds,
+            "ms" => Unit::Milliseconds,
+            "us" => Unit::Microseconds,
+            "ns" => Unit::Nanoseconds,
+            _ => return None,
+        })
+    }
+
+    /// `t` milliseconds since the epoch in this unit, rounded down to a whole second for
+    /// seconds; `None` if it does not fit (nanoseconds past the year 2262 or before 1677).
+    pub fn from_millis(self, t: i64) -> Option<i64> {
+        match self {
+            Unit::Seconds => Some(t.div_euclid(1000)),
+            Unit::Milliseconds => Some(t),
+            Unit::Microseconds => t.checked_mul(1000),
+            Unit::Nanoseconds => t.checked_mul(1_000_000),
+        }
+    }
+}
+
+/// The header of `GET /tags` naming the server's time unit.
+const UNIT_HEADER: &str = "vajradb-time-unit";
 
 /// Why a request failed.
 #[derive(Debug, PartialEq)]
@@ -101,8 +140,9 @@ impl Client {
         }
     }
 
-    /// The names of the tags in the server's catalog.
-    pub fn tags(&self) -> Result<HashSet<String>, Error> {
+    /// The names of the tags in the server's catalog, and the unit of its timestamps
+    /// (milliseconds for a server too old to say). An unknown unit is an [`Error::Failed`].
+    pub fn tags(&self) -> Result<(HashSet<String>, Unit), Error> {
         #[derive(Deserialize)]
         struct Tag {
             tag: String,
@@ -111,10 +151,23 @@ impl Client {
         if let Some(b) = &self.bearer {
             request = request.header("Authorization", b);
         }
-        let body = self.answer(request.call())?;
+        let response = request.call();
+        let unit = match &response {
+            Ok(r) => r
+                .headers()
+                .get(UNIT_HEADER)
+                .map(|v| v.to_str().unwrap_or("?").to_string()),
+            Err(_) => None,
+        };
+        let body = self.answer(response)?;
         let tags: Vec<Tag> =
             serde_json::from_str(&body).map_err(|e| Error::Failed(format!("GET /tags: {e}")))?;
-        Ok(tags.into_iter().map(|t| t.tag).collect())
+        let unit = match unit {
+            None => Unit::Milliseconds,
+            Some(name) => Unit::from_name(&name)
+                .ok_or_else(|| Error::Failed(format!("GET /tags: unknown time unit {name:?}")))?,
+        };
+        Ok((tags.into_iter().map(|t| t.tag).collect(), unit))
     }
 
     /// Sends `readings` in one request. On `Ok` the server has them on disk; on an error it
@@ -227,6 +280,45 @@ mod tests {
         assert!(matches!(client.tags(), Err(Error::Failed(_))));
         assert!(matches!(client.tags(), Err(Error::Failed(_))));
         assert!(matches!(client.tags(), Err(Error::Rejected(_))));
+    }
+
+    #[test]
+    fn the_unit_comes_from_the_header_and_milliseconds_without_one() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for header in [
+                "vajradb-time-unit: s\r\n",
+                "",
+                "vajradb-time-unit: fortnights\r\n",
+            ] {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut buf = [0; 4096];
+                let _ = std::io::Read::read(&mut s, &mut buf);
+                let body = r#"[{"tag":"a","codec":"lossless"}]"#;
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\n{header}Content-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                std::io::Write::write_all(&mut s, answer.as_bytes()).unwrap();
+            }
+        });
+        let client = Client::new(&base);
+        let a = HashSet::from(["a".to_string()]);
+        assert_eq!(client.tags(), Ok((a.clone(), Unit::Seconds)));
+        assert_eq!(client.tags(), Ok((a, Unit::Milliseconds)));
+        assert!(matches!(client.tags(), Err(Error::Failed(_))));
+    }
+
+    #[test]
+    fn milliseconds_convert_to_each_unit() {
+        let t = 1_700_000_000_123;
+        assert_eq!(Unit::Seconds.from_millis(t), Some(1_700_000_000));
+        assert_eq!(Unit::Seconds.from_millis(-1), Some(-1)); // down, before the epoch too
+        assert_eq!(Unit::Milliseconds.from_millis(t), Some(t));
+        assert_eq!(Unit::Microseconds.from_millis(t), Some(t * 1000));
+        assert_eq!(Unit::Nanoseconds.from_millis(t), Some(t * 1_000_000));
+        assert_eq!(Unit::Nanoseconds.from_millis(i64::MAX / 1000), None);
     }
 
     #[test]

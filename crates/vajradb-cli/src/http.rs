@@ -83,6 +83,23 @@ impl Server {
         Ok(body)
     }
 
+    /// The unit of the server's times, as `GET /tags` names it (`s`, `ms`, `us` or `ns`);
+    /// `ms` for a server too old to say.
+    pub fn unit(&self) -> Result<String> {
+        let url = format!("{}/tags", self.base);
+        let mut answer = self
+            .auth(self.agent.get(&url))
+            .call()
+            .map_err(|e| format!("cannot reach {}: {e}", self.base))?;
+        let status = answer.status().as_u16();
+        if !(200..300).contains(&status) {
+            let message = answer.body_mut().read_to_string().unwrap_or_default();
+            return Err(format!("GET /tags: {status} {message}").into());
+        }
+        let unit = answer.headers().get("vajradb-time-unit");
+        Ok(unit.map_or("ms", |u| u.to_str().unwrap_or("?")).to_string())
+    }
+
     /// `r` with the bearer token, if any.
     fn auth<B>(&self, r: ureq::RequestBuilder<B>) -> ureq::RequestBuilder<B> {
         match &self.bearer {

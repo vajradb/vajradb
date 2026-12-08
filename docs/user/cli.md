@@ -40,12 +40,13 @@ vajradb-cli import --server http://new:8650 --codec lossless all.csv
 | `--step` | the largest power of ten no bigger than `dev / 4` | The grid step (see [Tags and compression](tags.md)) |
 | `--max-gap` | 0 (none) | The maximum time between stored points, in the file's time unit (see [Tags and compression](tags.md)) |
 | `--batch` | 10000 | Readings per request |
+| `--unit` | the server's or directory's | The unit of the file's times: `s`, `ms`, `us` or `ns`. A server or existing directory in another unit is refused, naming both; times are never converted. A new directory (`--dir`) is created in it (see [Time unit](server.md#time-unit)) |
 
 Each batch is acknowledged once it is in the server's write-ahead log, as for any write. Readings older than the tag's current value are stored as late readings.
 
 ### Into a data directory, offline
 
-With `--dir DIR` instead of a server, `import` writes the data directory itself, exactly as a server would store the readings, and seals it, so a server started on it afterwards serves them. The directory is created if it does not exist; an existing one must not be in use: the command takes the directory's lock (see [Data on disk](data-on-disk.md)) and refuses a directory a running server holds. Without `--codec` the tags must already be in its catalog. `--format vortex|parquet` picks the file format of the archive files it writes.
+With `--dir DIR` instead of a server, `import` writes the data directory itself, exactly as a server would store the readings, and seals it, so a server started on it afterwards serves them. The directory is created if it does not exist; an existing one must not be in use: the command takes the directory's lock (see [Data on disk](data-on-disk.md)) and refuses a directory a running server holds. Without `--codec` the tags must already be in its catalog. `--format vortex|parquet` picks the file format of the archive files it writes, and `--unit` the time unit of a new directory (milliseconds by default).
 
 ```sh
 vajradb-cli import --dir data --codec lossless FQ-200.csv FQ-201.csv

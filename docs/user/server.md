@@ -14,6 +14,7 @@ cargo run --release -p vajradb-server -- --dir data
 | `--listen` | `127.0.0.1:8650` | Address and port to serve HTTP on |
 | `--seal-every` | `600` | Seconds between seals |
 | `--format` | `vortex` | File format for new archive files: `vortex` or `parquet` |
+| `--unit` | the directory's; `ms` for a new one | Unit of the timestamps, `s`, `ms`, `us` or `ns`, set once when the data directory is created (see [Time unit](#time-unit)) |
 | `--tokens` | none | File of the API tokens it accepts (see [Authentication and TLS](#authentication-and-tls)); without it there is no authentication |
 | `--tls-cert`, `--tls-key` | none | Certificate chain and private key (PEM files) to serve HTTPS with instead of HTTP, and Flight SQL over TLS |
 | `--flight` | none (off) | Address and port to serve [SQL over Arrow Flight SQL](sql.md) on, `127.0.0.1:8651` say |
@@ -113,6 +114,19 @@ curl localhost:8650/tags
 
 `codec` is one of `swinging_door`, `pla`, `deadband` or `lossless` (which needs no `dev` or `step`). `max_gap`, the maximum time between stored points, is optional (default 0, none). Putting a tag that exists changes its settings; readings already received keep the old settings until the next seal.
 
+## Time unit
+
+Every timestamp in a data directory is a whole number in one unit since the Unix epoch (1970-01-01 UTC): seconds (`s`), milliseconds (`ms`), microseconds (`us`) or nanoseconds (`ns`). It is chosen when the directory is created, with `--unit` (milliseconds if not given), kept in the directory, and cannot change: starting the server on an existing directory with another `--unit` is an error naming both units. A directory created by a version from before units were recorded is in milliseconds.
+
+`GET /tags` gives the unit in its `vajradb-time-unit` header:
+
+```sh
+curl -si localhost:8650/tags | grep -i vajradb-time-unit
+# vajradb-time-unit: ms
+```
+
+The [MQTT](mqtt.md) and [OPC UA](opcua.md) connectors read it and send their times in it. Choose the unit for the finest times you need to tell apart: the connectors' times are milliseconds, so a server in seconds keeps one reading per tag per second (the last), and one in `us` or `ns` gets whole milliseconds from them. Nanoseconds reach only the years 1677 to 2262.
+
 ## Writing readings
 
 `POST /points` takes a batch of readings, of one tag or many:
@@ -124,7 +138,7 @@ curl -X POST localhost:8650/points -H 'Content-Type: application/json' -d '[
 ]'
 ```
 
-- `t` is a whole number in any unit (seconds, milliseconds, ...); use the same unit for every tag.
+- `t` is a whole number in the server's [time unit](#time-unit), milliseconds since the Unix epoch unless the directory was created with another.
 - `q` is the [quality code](quality.md), 0 (Good) if left out.
 - The answer, `204 No Content`, comes once the batch is on disk.
 - Readings may come in any order. One not later than its tag's last reading is **late**: it is stored exactly (not compressed) and merged in when the tag is read, older than sealed readings or not. A late reading at a time that already has one replaces it; of two at one time, the last written wins.

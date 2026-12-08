@@ -88,9 +88,14 @@ struct TagSettings {
     max_gap: i64,
 }
 
-async fn tags(State(db): State<Arc<Db>>) -> Json<Vec<TagSettings>> {
+/// The header of `GET /tags` naming the unit of the server's timestamps (`s`, `ms`, `us` or
+/// `ns`); a server without it is older, and in milliseconds.
+const UNIT_HEADER: &str = "vajradb-time-unit";
+
+async fn tags(State(db): State<Arc<Db>>) -> impl IntoResponse {
     let catalog = db.catalog.read().unwrap();
-    Json(
+    let unit = [(UNIT_HEADER, catalog.unit().name())];
+    let tags = Json(
         catalog
             .tags()
             .map(|(tag, s)| TagSettings {
@@ -100,8 +105,9 @@ async fn tags(State(db): State<Arc<Db>>) -> Json<Vec<TagSettings>> {
                 step: s.step,
                 max_gap: s.max_gap,
             })
-            .collect(),
-    )
+            .collect::<Vec<_>>(),
+    );
+    (unit, tags)
 }
 
 async fn set_tag(State(db): State<Arc<Db>>, Json(t): Json<TagSettings>) -> Answer<StatusCode> {

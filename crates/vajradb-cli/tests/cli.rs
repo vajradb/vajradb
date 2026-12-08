@@ -447,6 +447,46 @@ fn offline_import_makes_a_data_directory_the_server_reads() {
 }
 
 #[test]
+fn import_checks_the_time_unit_of_a_directory_and_a_server() {
+    let dir = temp_dir("unit");
+    let data = dir.join("data");
+    let d = data.to_str().unwrap();
+    // Times in seconds.
+    let t0 = 1_700_000_000;
+    let first = csv(&dir, "TI-1.csv", &[(t0, 1.0), (t0 + 1, 2.0)]);
+    let more = csv(&dir, "more.csv", &[(t0 + 2, 3.0)]);
+    let last = csv(&dir, "last.csv", &[(t0 + 3, 4.0)]);
+    // A new directory is created in the unit --unit gives; another unit is refused after.
+    ok(&[
+        "import", "--dir", d, "--unit", "s", "--codec", "lossless", &first,
+    ]);
+    assert_eq!(
+        std::fs::read_to_string(data.join("time_unit")).unwrap(),
+        "s\n"
+    );
+    let (success, text) = cli(&["import", "--dir", d, "--unit", "ms", "--tag", "TI-1", &more]);
+    assert!(!success && text.contains("in s, not ms"), "{text}");
+
+    // A server on it is in seconds: an import saying so goes in, one saying otherwise not.
+    let server = Server::start(&data);
+    let url = server.url();
+    let (success, text) = cli(&[
+        "import", "--server", &url, "--unit", "us", "--tag", "TI-1", &more,
+    ]);
+    assert!(!success && text.contains("in s, not us"), "{text}");
+    ok(&[
+        "import", "--server", &url, "--unit", "s", "--tag", "TI-1", &more,
+    ]);
+    ok(&["import", "--server", &url, "--tag", "TI-1", &last]); // no --unit: as they are
+    let out = dir.join("out.csv");
+    ok(&["export", "--server", &url, out.to_str().unwrap()]);
+    let times: Vec<i64> = read_csv(&out).iter().map(|r| r.1).collect();
+    assert_eq!(times, [t0, t0 + 1, t0 + 2, t0 + 3]);
+    server.stop();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn bench_runs_on_a_csv() {
     let dir = temp_dir("bench");
     let points: Vec<_> = (0..2000).map(|t| (t, reading(t))).collect();

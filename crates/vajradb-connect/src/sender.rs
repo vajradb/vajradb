@@ -1,6 +1,7 @@
 //! The sender every connector runs on a thread of its own: it drains the [`Buffer`] to the
-//! server in batches, oldest first, skipping tags not in the server's catalog and retrying
-//! with backoff while the server cannot be reached.
+//! server in batches, oldest first, skipping tags not in the server's catalog, converting
+//! times from milliseconds to the server's unit and retrying with backoff while the server
+//! cannot be reached.
 
 use std::collections::HashSet;
 use std::io;
@@ -8,7 +9,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
-use crate::{Buffer, Client, Error, Reading};
+use crate::{Buffer, Client, Error, Reading, Unit};
 
 /// Least time between two reads of the server's catalog.
 const CATALOG_EVERY: Duration = Duration::from_secs(10);
@@ -29,7 +30,9 @@ pub struct Counts {
 
 /// Sends the buffer's readings to the server in batches of about `size`, oldest first, until
 /// `stop`, and removes from the buffer each batch the server takes or rejects. Readings of tags
-/// not in the catalog are dropped. After a batch smaller than `size` it waits `wait` for more,
+/// not in the catalog are dropped. Times, milliseconds in the buffer, are sent in the unit the
+/// server gives with its catalog (rounded down to a second for seconds); a time that does not
+/// fit in the unit is dropped, counted as rejected. After a batch smaller than `size` it waits `wait` for more,
 /// or until its thread is unparked. Every minute it logs `counts`, naming the unreadable ones
 /// `unreadable` (such as "metrics or payloads unreadable"). Returns an error only if the
 /// buffer fails; on `stop` mid-batch, the batch stays in the buffer.
@@ -45,6 +48,7 @@ pub fn send(
     let mut s = Sender {
         client,
         catalog: HashSet::new(),
+        unit: Unit::Milliseconds,
         read_at: None,
         reported: HashSet::new(),
         counts,
@@ -86,6 +90,8 @@ pub fn send(
 struct Sender<'a> {
     client: Client,
     catalog: HashSet<String>,
+    /// The server's time unit, read with the catalog.
+    unit: Unit,
     /// When the catalog was last read.
     read_at: Option<Instant>,
     /// Tags reported as not in the catalog, so each is logged once.
@@ -112,6 +118,23 @@ impl Sender<'_> {
         });
         let skipped = (before - batch.len()) as u64;
         self.counts.not_in_catalog.fetch_add(skipped, Relaxed);
+        // ponytail: the buffer holds milliseconds, so a server in us or ns gets whole
+        // milliseconds; buffer a finer unit if a source needs sub-millisecond times.
+        let unit = self.unit;
+        batch.retain_mut(|r| match unit.from_millis(r.t) {
+            Some(t) => {
+                r.t = t;
+                true
+            }
+            None => {
+                eprintln!(
+                    "dropping a reading of {:?}: its time does not fit in {unit:?}",
+                    r.tag
+                );
+                self.counts.rejected.fetch_add(1, Relaxed);
+                false
+            }
+        });
         let mut backoff = Duration::from_secs(1);
         while !batch.is_empty() {
             match self.client.send(&batch) {
@@ -141,7 +164,11 @@ impl Sender<'_> {
         let mut backoff = Duration::from_secs(1);
         loop {
             match self.client.tags() {
-                Ok(tags) => {
+                Ok((tags, unit)) => {
+                    if unit != self.unit {
+                        eprintln!("sending times in {unit:?}, the server's unit");
+                        self.unit = unit;
+                    }
                     self.catalog = tags;
                     self.read_at = Some(Instant::now());
                     return true;

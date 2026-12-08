@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use axum_server::tls_rustls::RustlsConfig;
 use vajradb::archive::Archive;
-use vajradb::catalog::Catalog;
+use vajradb::catalog::{Catalog, Unit};
 use vajradb::file::Format;
 use vajradb::snapshot::Snapshot;
 
@@ -23,11 +23,14 @@ mod auth;
 mod sql;
 
 const USAGE: &str = "usage: vajradb-server [--dir DIR] [--listen ADDR] [--seal-every SECONDS] \
-[--format vortex|parquet] [--tokens FILE] [--tls-cert FILE --tls-key FILE] [--flight ADDR]
+[--format vortex|parquet] [--unit s|ms|us|ns] [--tokens FILE] [--tls-cert FILE --tls-key FILE] [--flight ADDR]
   --dir         data directory (default: data)
   --listen      address to serve HTTP on (default: 127.0.0.1:8650)
   --seal-every  seconds between seals (default: 600)
   --format      file format for new archive files (default: vortex)
+  --unit        unit of the timestamps, set when the data directory is created (default:
+                the directory's own, ms for a new one); another unit than the directory's
+                is an error
   --tokens      file of accepted tokens' hashes and roles (default: none, no authentication)
   --tls-cert    certificate chain (PEM) to serve HTTPS with, together with --tls-key
   --tls-key     the certificate's private key (PEM)
@@ -41,6 +44,7 @@ struct Config {
     listen: String,
     seal_every: Duration,
     format: Format,
+    unit: Option<Unit>,
     tokens: Option<PathBuf>,
     tls: Option<(PathBuf, PathBuf)>,
     flight: Option<String>,
@@ -52,6 +56,7 @@ fn config() -> Result<Config, String> {
         listen: "127.0.0.1:8650".into(),
         seal_every: Duration::from_secs(600),
         format: Format::Vortex,
+        unit: None,
         tokens: None,
         tls: None,
         flight: None,
@@ -73,6 +78,10 @@ fn config() -> Result<Config, String> {
                     .into_iter()
                     .find(|x| x.extension() == f)
                     .ok_or(format!("--format: no format {f:?}"))?;
+            }
+            "--unit" => {
+                let u = value()?;
+                c.unit = Some(Unit::from_name(&u).ok_or(format!("--unit: no unit {u:?}"))?);
             }
             "--tokens" => c.tokens = Some(value()?.into()),
             "--tls-cert" => cert = Some(value()?.into()),
@@ -155,7 +164,7 @@ async fn serve(c: Config) -> Result<(), Box<dyn Error + Send + Sync>> {
     };
     // Held until the process ends: no other server or offline command opens the directory.
     let _lock = vajradb::lock(&c.dir)?;
-    let catalog = Arc::new(RwLock::new(Catalog::open(&c.dir)?));
+    let catalog = Arc::new(RwLock::new(Catalog::open_in(&c.dir, c.unit)?));
     let archive = Archive::open(&c.dir.join("archive"), c.format)?;
     let sealed: Vec<_> = catalog
         .read()

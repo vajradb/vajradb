@@ -16,7 +16,7 @@ use arrow_array::{
 };
 use serde::{Deserialize, Serialize};
 use vajradb::archive::Archive;
-use vajradb::catalog::{Catalog, Codec, Settings, check_tag};
+use vajradb::catalog::{Catalog, Codec, Settings, Unit, check_tag};
 use vajradb::codec::{Point, default_step};
 use vajradb::file::{Format, ParquetWriter, Result, points_from_csv};
 use vajradb::query::Series;
@@ -27,7 +27,7 @@ mod http;
 
 const USAGE: &str = "usage:
   vajradb-cli import [--server URL | --dir DIR] [--tag TAG] [--codec C] [--dev D] [--step S]
-                     [--max-gap G] [--batch N] [--format vortex|parquet] FILE...
+                     [--max-gap G] [--batch N] [--format vortex|parquet] [--unit U] FILE...
   vajradb-cli export [--server URL | --dir DIR] [--tag TAG] [--page N] OUT
   vajradb-cli inspect FILE
   vajradb-cli bench [FILE]
@@ -49,6 +49,9 @@ const USAGE: &str = "usage:
   --batch   points per write (default 10000)
   --page    export: about how many points to read and write at a time (default 100000)
   --format  file format of the archive files import --dir writes (default: vortex)
+  --unit    import: the unit of the file's times, s, ms, us or ns (default: the server's or
+            the directory's); a new directory is created in it, and a server or directory in
+            another unit is refused
   OUT       export: ends in .csv or .parquet; token: the new file the token goes in
   --role    what the token may do: read, write (readings) or admin (tags too)
   --name    who or what the token is for, kept in the tokens file";
@@ -76,6 +79,7 @@ fn main() -> ExitCode {
                 "--max-gap",
                 "--batch",
                 "--format",
+                "--unit",
                 "--ca",
                 "--token-file",
             ],
@@ -251,6 +255,10 @@ fn import(a: Args) -> Result<()> {
         }
     };
     let batch = a.num("--batch", 10_000usize)?.max(1);
+    let unit = match a.get("--unit") {
+        None => None,
+        Some(u) => Some(Unit::from_name(u).ok_or(format!("--unit: no unit {u:?}"))?),
+    };
     let mut series: Vec<Readings> = Vec::new();
     for file in &a.files {
         let text = fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
@@ -286,12 +294,23 @@ fn import(a: Args) -> Result<()> {
                 .find(|x| x.extension() == f)
                 .ok_or(format!("--format: no format {f:?}"))?,
         };
-        return import_offline(dir, settings, format, &series, batch);
+        return import_offline(dir, settings, format, unit, &series, batch);
     }
     if a.get("--format").is_some() {
         return Err("--format is only for --dir".into());
     }
     let server = a.server()?;
+    if let Some(unit) = unit {
+        let have = server.unit()?;
+        if have != unit.name() {
+            return Err(format!(
+                "the server's times are in {have}, not {} as --unit says; times are never \
+                 converted",
+                unit.name()
+            )
+            .into());
+        }
+    }
     for (tag, points, quality) in &series {
         if let Some(s) = settings {
             let body = TagSettings {
@@ -316,18 +335,20 @@ fn import(a: Args) -> Result<()> {
     Ok(())
 }
 
-/// Writes `series` into the stopped data directory `dir`, creating it if needed, as the server
-/// would store them, and seals it. With `settings`, defines (or redefines) each tag first;
-/// without, each tag must be in the catalog.
+/// Writes `series` into the stopped data directory `dir`, creating it if needed (in `unit`,
+/// if given), as the server would store them, and seals it. With `settings`, defines (or
+/// redefines) each tag first; without, each tag must be in the catalog. With `unit`, an
+/// existing directory in another unit is refused.
 fn import_offline(
     dir: &Path,
     settings: Option<Settings>,
     format: Format,
+    unit: Option<Unit>,
     series: &[Readings],
     batch: usize,
 ) -> Result<()> {
     let tags: Vec<&str> = series.iter().map(|(t, _, _)| t.as_str()).collect();
-    let mut d = Dir::open(dir, format, &tags, settings)?;
+    let mut d = Dir::open(dir, format, unit, &tags, settings)?;
     for (tag, points, quality) in series {
         for (chunk, q) in points.chunks(batch).zip(quality.chunks(batch)) {
             let chunk: Vec<_> = chunk
@@ -354,11 +375,18 @@ struct Dir {
 }
 
 impl Dir {
-    /// Locks and opens `dir`, creating it if needed; new archive files are in `format`. With
-    /// `settings`, sets each of `tags` to them first; without, each must be in the catalog.
-    fn open(dir: &Path, format: Format, tags: &[&str], settings: Option<Settings>) -> Result<Dir> {
+    /// Locks and opens `dir`, creating it if needed (in `unit`, if given: see
+    /// [`Catalog::open_in`]); new archive files are in `format`. With `settings`, sets each of
+    /// `tags` to them first; without, each must be in the catalog.
+    fn open(
+        dir: &Path,
+        format: Format,
+        unit: Option<Unit>,
+        tags: &[&str],
+        settings: Option<Settings>,
+    ) -> Result<Dir> {
         let lock = vajradb::lock(dir)?;
-        let mut catalog = Catalog::open(dir)?;
+        let mut catalog = Catalog::open_in(dir, unit)?;
         for tag in tags {
             match settings {
                 Some(s) => catalog.set(tag, s)?,
@@ -438,7 +466,7 @@ fn export(a: Args) -> Result<()> {
             if !dir.is_dir() {
                 return Err(format!("{}: no such data directory", dir.display()).into());
             }
-            Source::Dir(Dir::open(dir, Format::Vortex, &[], None)?)
+            Source::Dir(Dir::open(dir, Format::Vortex, None, &[], None)?)
         }
         None => Source::Server(a.server()?),
     };

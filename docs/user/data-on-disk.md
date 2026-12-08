@@ -6,6 +6,7 @@ VajraDB keeps recent readings in a write-ahead log and seals them periodically i
 data/
   lock                              held by the process that has the directory open
   catalog.tsv                       tags and their settings
+  time_unit                         the unit of every timestamp: s, ms, us or ns
   snapshot/wal                      recent readings, not yet sealed
   archive/<hash>.vortex             one file per seal, all tags
   archive/<hash>.summary.vortex     per-tag summaries of that file
@@ -14,6 +15,10 @@ data/
 ```
 
 One process at a time opens a data directory: the server while it runs, or `vajradb-cli import --dir` / `export --dir` while the server is stopped. It holds a lock on the `lock` file, which the operating system releases when the process ends, however it ends; a second process exits with an error naming the directory. Deleting the `lock` file does not unlock it, and it never needs deleting.
+
+## The time unit
+
+`time_unit` holds the unit of every timestamp in the directory, as one word and a newline: `s`, `ms`, `us` or `ns` (whole seconds, milliseconds, microseconds or nanoseconds since the Unix epoch). It is written once, when the directory is created, and never changes. A directory without it, made by a version from before units were recorded, is in milliseconds; the file is added the first time such a directory is opened. Do not edit it: changing it does not convert the stored times, it only misreads them (see [Time unit](server.md#time-unit)).
 
 ## The write-ahead log
 
