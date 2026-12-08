@@ -25,7 +25,7 @@ vajradb-cli import TI-101.csv TI-102.csv     # tags named after the files, alrea
 
 Each file is one tag's series, in the same formats as the benchmark reads: `timestamp,value` per line (integer timestamps, strictly increasing) or just `value` (timestamps 0, 1, 2, ...); a header line is skipped, and commas, semicolons or tabs separate the fields. A third column, `timestamp,value,quality`, gives each reading's [quality code](quality.md), an OPC UA status code in decimal (`2147483648`) or hex (`0x80000000`); without it, readings get Good quality.
 
-A file that `export` wrote as CSV imports back as it is: its header line `tag,t,value,quality` marks it, and each row goes to the tag it names (so `--tag` is not taken), with its quality. Into lossless tags, the readings, Bad ones included, come back bit for bit:
+A file that `export` wrote imports back as it is: a `.parquet` file, or a CSV file whose header line is an export's (`tag,t_ms,value,quality`, or `tag,t,value,quality` from before exports named their unit). Each row goes to the tag it names (so `--tag` is not taken), with its quality, and its time is converted from the unit the file names to the server's or directory's, as `--unit` would (a `--unit` naming another unit is refused; for an export from before units were named, `--unit` says what it is in, and without it the times go in as they are). Into lossless tags, the readings, Bad ones included, come back bit for bit:
 
 ```sh
 vajradb-cli export --server http://old:8650 all.csv
@@ -40,7 +40,7 @@ vajradb-cli import --server http://new:8650 --codec lossless all.csv
 | `--step` | the largest power of ten no bigger than `dev / 4` | The grid step (see [Tags and compression](tags.md)) |
 | `--max-gap` | 0 (none) | The maximum time between stored points, in the file's time unit (see [Tags and compression](tags.md)) |
 | `--batch` | 10000 | Readings per request |
-| `--unit` | the server's or directory's | The unit of the file's times: `s`, `ms`, `us` or `ns`. Times (and `--max-gap`) are converted to the server's or existing directory's unit exactly; a time that would lose precision (`1500` us into milliseconds) or not fit in 64 bits (seconds past the year 2262 into nanoseconds) is refused with its file and line, never rounded, and nothing of that import is written. A new directory (`--dir`) is created in it (see [Time unit](server.md#time-unit)) |
+| `--unit` | the unit an exported file names, else the server's or directory's | The unit of the file's times: `s`, `ms`, `us` or `ns`. Times (and `--max-gap`) are converted to the server's or existing directory's unit exactly; a time that would lose precision (`1500` us into milliseconds) or not fit in 64 bits (seconds past the year 2262 into nanoseconds) is refused with its file and line, never rounded, and nothing of that import is written. A new directory (`--dir`) is created in it, or without it in the unit the first exported file names, else in milliseconds (see [Time unit](server.md#time-unit)) |
 
 Each batch is acknowledged once it is in the server's write-ahead log, as for any write. Readings older than the tag's current value are stored as late readings.
 
@@ -66,11 +66,11 @@ vajradb-cli export --dir /var/lib/vajradb everything.parquet   # the server stop
 | Column | Type | |
 |---|---|---|
 | `tag` | text | Tag name |
-| `t` | 64-bit integer | Timestamp |
+| `t` (CSV: `t_s`, `t_ms`, `t_us` or `t_ns`) | timestamp in the directory's unit, UTC | Timestamp |
 | `value` | 64-bit float | The stored value, decoded exactly |
 | `quality` | 32-bit unsigned integer | [Quality code](quality.md) |
 
-The file's extension picks the format: `.parquet` (zstd-compressed) or `.csv` (with a header line; tag names holding a comma or quote are quoted). The rows are the tag's stored points as `GET /recorded` returns them over all time: sealed and unsealed, with late readings merged in. A lossless tag's values come back bit for bit, in both formats; a bounded tag's are the stored points, within its `dev` of the readings.
+The file's extension picks the format: `.parquet` (zstd-compressed) or `.csv` (with a header line; tag names holding a comma or quote are quoted). Both say the unit of their times, the server's or directory's (see [Time unit](server.md#time-unit)): in Parquet, `t` is a UTC timestamp in that unit, which Arrow-based tools (pyarrow, Polars, DataFusion) read as one; in milliseconds, microseconds and nanoseconds it is Parquet's own `TIMESTAMP` type, which other Parquet readers such as DuckDB read too, while Parquet has no type for seconds, so there those see whole seconds as plain integers. In CSV, the time column's name says it: `t_ms` holds milliseconds since the Unix epoch. The rows are the tag's stored points as `GET /recorded` returns them over all time: sealed and unsealed, with late readings merged in. A lossless tag's values come back bit for bit, in both formats; a bounded tag's are the stored points, within its `dev` of the readings.
 
 Any tool that reads Parquet or CSV can then use the data without knowing the archive's encoding (see [Data on disk](data-on-disk.md)). With `--dir` it reads the directory as the server would, so the file is the same either way; it refuses a directory a running server holds, so export through that server instead.
 

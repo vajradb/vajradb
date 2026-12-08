@@ -12,7 +12,8 @@ use std::sync::Arc;
 
 use arrow_array::{
     Array, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray, StringViewArray,
-    UInt32Array,
+    TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
+    TimestampSecondArray, UInt32Array,
 };
 use serde::{Deserialize, Serialize};
 use vajradb::archive::Archive;
@@ -28,6 +29,7 @@ mod http;
 const USAGE: &str = "usage:
   vajradb-cli import [--server URL | --dir DIR] [--tag TAG] [--codec C] [--dev D] [--step S]
                      [--max-gap G] [--batch N] [--format vortex|parquet] [--unit U] FILE...
+                     (FILE: a CSV series, or a file export wrote, CSV or .parquet)
   vajradb-cli export [--server URL | --dir DIR] [--tag TAG] [--page N] OUT
   vajradb-cli inspect FILE
   vajradb-cli bench [FILE]
@@ -49,14 +51,16 @@ const USAGE: &str = "usage:
   --batch   points per write (default 10000)
   --page    export: about how many points to read and write at a time (default 100000)
   --format  file format of the archive files import --dir writes (default: vortex)
-  --unit    import: the unit of the file's times, s, ms, us or ns (default: the server's or
-            the directory's); they are converted to the server's or directory's unit, and a
-            time that would lose precision or overflow is refused; a new directory is created
-            in it
+  --unit    import: the unit of the file's times, s, ms, us or ns (default: the unit an
+            exported file names, else the server's or the directory's); they are converted to
+            the server's or directory's unit, and a time that would lose precision or overflow
+            is refused; a new directory is created in it
   OUT       export: ends in .csv or .parquet; token: the new file the token goes in
   --role    what the token may do: read, write (readings) or admin (tags too)
   --name    who or what the token is for, kept in the tokens file";
 
+/// The time zone of an export's timestamps: times are since the Unix epoch, in UTC.
+const UTC: &str = "UTC";
 const DEFAULT_SERVER: &str = "http://127.0.0.1:8650";
 /// The environment variable holding the API token when `--token-file` is not given.
 const TOKEN_VAR: &str = "VAJRADB_TOKEN";
@@ -201,7 +205,7 @@ struct In<'a> {
 }
 
 /// A tag's readings to import, from a file: its name, points and their qualities, the line
-/// of the file each point is on, and the unit of their times if known.
+/// (of a Parquet file, the row) each point is on, and the unit of their times if known.
 #[derive(Debug)]
 struct Readings {
     tag: String,
@@ -248,7 +252,12 @@ impl Readings {
             }
             Err(k) => {
                 let (file, line, t) = (&self.file, self.lines[k], self.points[k].0);
-                Err(format!("{file}: line {line}: time {t} {} {why}", from.name()).into())
+                let at = if file.ends_with(".parquet") {
+                    "row"
+                } else {
+                    "line"
+                };
+                Err(format!("{file}: {at} {line}: time {t} {} {why}", from.name()).into())
             }
         }
     }
@@ -260,8 +269,26 @@ type Page = Vec<(Point, Quality)>;
 /// About how many points `export` reads at a time, unless `--page` says otherwise.
 const PAGE: usize = 100_000;
 
-/// The header line of an exported CSV file, which is also what marks one for import.
-const EXPORT_HEADER: &str = "tag,t,value,quality";
+/// The columns of an exported file. An exported CSV file's header line names them, with the
+/// unit of its times in the time column's name (see [`export_header`]).
+const EXPORT_COLUMNS: &str = "tag,t,value,quality";
+
+/// The header line of an exported CSV file with times in `unit`: `tag,t_ms,value,quality`
+/// for milliseconds.
+fn export_header(unit: Unit) -> String {
+    format!("tag,t_{},value,quality", unit.name())
+}
+
+/// If `line` is an exported CSV file's header, the unit of its times: `None` for
+/// [`EXPORT_COLUMNS`] as is, the header of an export from before the unit was named.
+fn export_unit(line: &str) -> Option<Option<Unit>> {
+    let rest = line.trim().strip_prefix("tag,")?;
+    let t = rest.strip_suffix(",value,quality")?;
+    if t == "t" {
+        return Some(None);
+    }
+    Some(Some(Unit::from_name(t.strip_prefix("t_")?)?))
+}
 
 /// Tag settings as `PUT /tags` takes them and `GET /tags` gives them.
 #[derive(Serialize, Deserialize)]
@@ -284,7 +311,7 @@ struct Out {
 
 fn import(a: Args) -> Result<()> {
     if a.files.is_empty() {
-        return Err(format!("import needs a CSV file\n{USAGE}").into());
+        return Err(format!("import needs a file\n{USAGE}").into());
     }
     if a.get("--tag").is_some() && a.files.len() > 1 {
         return Err("--tag needs exactly one file".into());
@@ -316,12 +343,36 @@ fn import(a: Args) -> Result<()> {
     };
     let mut series: Vec<Readings> = Vec::new();
     for file in &a.files {
-        let text = fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
-        if text.lines().next().map(str::trim) == Some(EXPORT_HEADER) {
+        // An exported file: Parquet, or CSV with an export's header.
+        let parquet = file.ends_with(".parquet");
+        let text = match parquet {
+            true => String::new(),
+            false => fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?,
+        };
+        let exported = if parquet {
+            let bytes = fs::read(file).map_err(|e| format!("{file}: {e}"))?;
+            Some(tagged_from_parquet(bytes))
+        } else {
+            let named = text.lines().next().and_then(export_unit);
+            named.map(|named| Ok((named, tagged_from_csv(&text)?)))
+        };
+        if let Some(exported) = exported {
+            let (named, tagged) = exported.map_err(|e| format!("{file}: {e}"))?;
             if a.get("--tag").is_some() {
                 return Err(format!("{file}: --tag: the file names its tags").into());
             }
-            for r in tagged_from_csv(&text).map_err(|e| format!("{file}: {e}"))? {
+            let unit = match (named, unit) {
+                (Some(f), Some(u)) if f != u => {
+                    return Err(format!(
+                        "{file}: its times are in {}, not {} as --unit says",
+                        f.name(),
+                        u.name()
+                    )
+                    .into());
+                }
+                (f, u) => f.or(u),
+            };
+            for r in tagged {
                 check_tag(&r.tag)?;
                 series.push(Readings {
                     file: file.clone(),
@@ -366,6 +417,8 @@ fn import(a: Args) -> Result<()> {
                 .find(|x| x.extension() == f)
                 .ok_or(format!("--format: no format {f:?}"))?,
         };
+        // A new directory is in --unit, else in the unit the first file to name one names.
+        let unit = unit.or_else(|| series.iter().find_map(|r| r.unit));
         return import_offline(dir, settings, format, unit, series, batch);
     }
     if a.get("--format").is_some() {
@@ -553,7 +606,14 @@ fn export(a: Args) -> Result<()> {
         Some(tag) => vec![tag.to_string()],
         None => source.tags()?,
     };
-    let mut writer = Writer::create(out)?;
+    let unit = match &source {
+        Source::Server(server) => {
+            let have = server.unit()?;
+            Unit::from_name(&have).ok_or(format!("the server's time unit {have:?}"))?
+        }
+        Source::Dir(d) => d.catalog.unit(),
+    };
+    let mut writer = Writer::create(out, unit)?;
     let written = (|| {
         let (mut points, mut pages) = (0, 0);
         for tag in &tags {
@@ -576,26 +636,26 @@ fn export(a: Args) -> Result<()> {
     Ok(())
 }
 
-/// The export file, written as it goes.
+/// The export file, written as it goes, with times in a unit it names.
 enum Writer {
     Csv(std::io::BufWriter<File>),
-    Parquet(Box<ParquetWriter<File>>),
+    Parquet(Box<ParquetWriter<File>>, Unit),
 }
 
 impl Writer {
-    /// A new file at `path`, in the format its extension names.
-    fn create(path: &str) -> Result<Writer> {
+    /// A new file at `path`, in the format its extension names, for times in `unit`.
+    fn create(path: &str, unit: Unit) -> Result<Writer> {
         let file = || File::create(path).map_err(|e| format!("{path}: {e}"));
         if path.ends_with(".csv") {
             let mut w = std::io::BufWriter::new(file()?);
-            writeln!(w, "{EXPORT_HEADER}")?;
+            writeln!(w, "{}", export_header(unit))?;
             Ok(Writer::Csv(w))
         } else if path.ends_with(".parquet") {
-            let schema = rows("", &[])?.schema();
-            Ok(Writer::Parquet(Box::new(ParquetWriter::new(
-                file()?,
-                schema,
-            )?)))
+            let schema = rows("", &[], unit)?.schema();
+            Ok(Writer::Parquet(
+                Box::new(ParquetWriter::new(file()?, schema)?),
+                unit,
+            ))
         } else {
             Err(format!("{path}: the name must end in .csv or .parquet").into())
         }
@@ -611,31 +671,41 @@ impl Writer {
                 }
                 Ok(())
             }
-            Writer::Parquet(w) => w.write(&rows(tag, points)?),
+            Writer::Parquet(w, unit) => w.write(&rows(tag, points, *unit)?),
         }
     }
 
     fn finish(self) -> Result<()> {
         match self {
             Writer::Csv(mut w) => w.flush()?,
-            Writer::Parquet(w) => drop(w.finish()?),
+            Writer::Parquet(w, _) => drop(w.finish()?),
         }
         Ok(())
     }
 }
 
-/// `tag`'s points as rows of the export's Parquet schema.
-fn rows(tag: &str, points: &[(Point, Quality)]) -> Result<RecordBatch> {
+/// `tag`'s points as rows of the export's Parquet schema, `t` a UTC timestamp in `unit`.
+fn rows(tag: &str, points: &[(Point, Quality)], unit: Unit) -> Result<RecordBatch> {
     let n = points.len();
+    let t = points.iter().map(|p| p.0.0);
+    let t: Arc<dyn Array> = match unit {
+        Unit::Seconds => Arc::new(TimestampSecondArray::from_iter_values(t).with_timezone(UTC)),
+        Unit::Milliseconds => {
+            Arc::new(TimestampMillisecondArray::from_iter_values(t).with_timezone(UTC))
+        }
+        Unit::Microseconds => {
+            Arc::new(TimestampMicrosecondArray::from_iter_values(t).with_timezone(UTC))
+        }
+        Unit::Nanoseconds => {
+            Arc::new(TimestampNanosecondArray::from_iter_values(t).with_timezone(UTC))
+        }
+    };
     Ok(RecordBatch::try_from_iter([
         (
             "tag",
             Arc::new(StringArray::from(vec![tag; n])) as Arc<dyn Array>,
         ),
-        (
-            "t",
-            Arc::new(Int64Array::from_iter_values(points.iter().map(|p| p.0.0))),
-        ),
+        ("t", t),
         (
             "value",
             Arc::new(Float64Array::from_iter_values(points.iter().map(|p| p.0.1))),
@@ -647,18 +717,55 @@ fn rows(tag: &str, points: &[(Point, Quality)]) -> Result<RecordBatch> {
     ])?)
 }
 
-/// The readings in CSV text as `export` writes it: the line [`EXPORT_HEADER`], then a
-/// `tag,t,value,quality` row per reading (the tag quoted if it holds a comma or quote, the
+/// Readings grouped by tag, one entry per tag in the order they first appear.
+#[derive(Default)]
+struct Tagged {
+    series: Vec<Readings>,
+    index: HashMap<String, usize>,
+}
+
+impl Tagged {
+    /// Adds a reading of `tag` found at line (or row) `at`; an error unless its time is after
+    /// the tag's last one.
+    fn push(&mut self, tag: &str, (t, v): Point, q: Quality, at: usize) -> Result<()> {
+        let k = match self.index.get(tag) {
+            Some(&k) => k,
+            None => {
+                self.series.push(Readings {
+                    tag: tag.to_string(),
+                    points: Vec::new(),
+                    quality: Vec::new(),
+                    lines: Vec::new(),
+                    file: String::new(),
+                    unit: None,
+                });
+                self.index.insert(tag.to_string(), self.series.len() - 1);
+                self.series.len() - 1
+            }
+        };
+        let r = &mut self.series[k];
+        if r.points.last().is_some_and(|last| t <= last.0) {
+            return Err("a tag's timestamps must strictly increase".into());
+        }
+        r.points.push((t, v));
+        r.quality.push(q);
+        r.lines.push(at);
+        Ok(())
+    }
+}
+
+/// The readings in CSV text as `export` writes it: a header line (see [`export_unit`]), then
+/// a `tag,t,value,quality` row per reading (the tag quoted if it holds a comma or quote, the
 /// quality a decimal status code), each tag's rows in strictly increasing time. One entry per
-/// tag, in the order they first appear, with the line of each reading (no file or unit). A bad line is an error naming its line number.
+/// tag, in the order they first appear, with the line of each reading (no file or unit). A
+/// bad line is an error naming its line number.
 fn tagged_from_csv(text: &str) -> Result<Vec<Readings>> {
-    let mut series: Vec<Readings> = Vec::new();
-    let mut index: HashMap<String, usize> = HashMap::new();
+    let mut tagged = Tagged::default();
     for (i, line) in text.lines().enumerate().skip(1) {
         if line.trim().is_empty() {
             continue;
         }
-        let bad = || format!("line {}: expected `{EXPORT_HEADER}`", i + 1);
+        let bad = || format!("line {}: expected `{EXPORT_COLUMNS}`", i + 1);
         let (tag, rest) = csv_tag(line).ok_or_else(bad)?;
         let [t, v, q] = rest.split(',').collect::<Vec<_>>()[..] else {
             return Err(bad().into());
@@ -669,28 +776,52 @@ fn tagged_from_csv(text: &str) -> Result<Vec<Readings>> {
         if !v.is_finite() {
             return Err(bad().into());
         }
-        let k = *index.entry(tag.clone()).or_insert_with(|| {
-            series.push(Readings {
-                tag,
-                points: Vec::new(),
-                quality: Vec::new(),
-                lines: Vec::new(),
-                file: String::new(),
-                unit: None,
-            });
-            series.len() - 1
-        });
-        let r = &mut series[k];
-        if r.points.last().is_some_and(|last| t <= last.0) {
-            return Err(
-                format!("line {}: a tag's timestamps must strictly increase", i + 1).into(),
-            );
-        }
-        r.points.push((t, v));
-        r.quality.push(q);
-        r.lines.push(i + 1);
+        (tagged.push(&tag, (t, v), q, i + 1)).map_err(|e| format!("line {}: {e}", i + 1))?;
     }
-    Ok(series)
+    Ok(tagged.series)
+}
+
+/// The readings in a Parquet file as `export` writes it, as [`tagged_from_csv`] gives them
+/// (with the row of each reading, from 1), and the unit of its times: the unit of `t`'s
+/// timestamp type, `None` for a 64-bit integer `t` (an export from before the unit was
+/// recorded). A bad row is an error naming it.
+fn tagged_from_parquet(bytes: Vec<u8>) -> Result<(Option<Unit>, Vec<Readings>)> {
+    let batch = vajradb::file::read_parquet(bytes)?;
+    let bad = || format!("expected the columns {EXPORT_COLUMNS} as export writes them");
+    let col = |name| batch.column_by_name(name).ok_or_else(bad);
+    if batch.columns().iter().any(|c| c.null_count() > 0) {
+        return Err(format!("{}: a value is missing", bad()).into());
+    }
+    let tag = col("tag")?.as_any().downcast_ref::<StringArray>();
+    let t = col("t")?.as_any();
+    let v = col("value")?.as_any().downcast_ref::<Float64Array>();
+    let q = col("quality")?.as_any().downcast_ref::<UInt32Array>();
+    let (unit, t) = if let Some(t) = t.downcast_ref::<TimestampSecondArray>() {
+        (Some(Unit::Seconds), t.values())
+    } else if let Some(t) = t.downcast_ref::<TimestampMillisecondArray>() {
+        (Some(Unit::Milliseconds), t.values())
+    } else if let Some(t) = t.downcast_ref::<TimestampMicrosecondArray>() {
+        (Some(Unit::Microseconds), t.values())
+    } else if let Some(t) = t.downcast_ref::<TimestampNanosecondArray>() {
+        (Some(Unit::Nanoseconds), t.values())
+    } else if let Some(t) = t.downcast_ref::<Int64Array>() {
+        (None, t.values())
+    } else {
+        return Err(bad().into());
+    };
+    let (Some(tag), Some(v), Some(q)) = (tag, v, q) else {
+        return Err(bad().into());
+    };
+    let mut tagged = Tagged::default();
+    for i in 0..batch.num_rows() {
+        let at = || format!("row {}", i + 1);
+        if !v.value(i).is_finite() {
+            return Err(format!("{}: the value is not finite", at()).into());
+        }
+        let p = (t[i], v.value(i));
+        (tagged.push(tag.value(i), p, q.value(i), i + 1)).map_err(|e| format!("{}: {e}", at()))?;
+    }
+    Ok((unit, tagged.series))
 }
 
 /// A CSV line's first field, unquoted (see [`csv_field`]), and the rest of the line after its
@@ -906,6 +1037,22 @@ mod tests {
         }
         assert_eq!(csv_tag("\"a,b"), None);
         assert_eq!(csv_tag("\"a\"x,1"), None);
+    }
+
+    #[test]
+    fn an_export_header_names_its_unit() {
+        let unit = export_unit;
+        assert_eq!(unit("tag,t_s,value,quality"), Some(Some(Unit::Seconds)));
+        assert_eq!(
+            unit("tag,t_ns,value,quality\r"),
+            Some(Some(Unit::Nanoseconds))
+        );
+        assert_eq!(unit("tag,t,value,quality"), Some(None)); // before units were named
+        assert_eq!(unit("tag,t_min,value,quality"), None);
+        assert_eq!(unit("time,value"), None);
+        for u in [Unit::Seconds, Unit::Microseconds] {
+            assert_eq!(unit(&export_header(u)), Some(Some(u)));
+        }
     }
 
     #[test]

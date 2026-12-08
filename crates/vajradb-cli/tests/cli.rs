@@ -13,7 +13,10 @@ use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
-use arrow_array::{Float64Array, Int64Array, StringArray, UInt32Array};
+use arrow_array::{
+    Array, Float64Array, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray,
+    TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt32Array,
+};
 use serde_json::{Value, json};
 use vajradb::codec::interpolate;
 
@@ -131,7 +134,13 @@ fn csv(dir: &Path, name: &str, points: &[(i64, f64)]) -> String {
 fn read_csv(path: &Path) -> Vec<(String, i64, u64, u32)> {
     let text = std::fs::read_to_string(path).unwrap();
     let mut lines = text.lines();
-    assert_eq!(lines.next(), Some("tag,t,value,quality"));
+    let header = lines.next().unwrap();
+    assert!(
+        ["s", "ms", "us", "ns"]
+            .iter()
+            .any(|u| header == format!("tag,t_{u},value,quality")),
+        "{header}"
+    );
     lines
         .map(|line| {
             let (tag, rest) = match line.strip_prefix('"') {
@@ -161,15 +170,32 @@ fn read_parquet(path: &Path) -> Vec<(String, i64, u64, u32)> {
     let batch = vajradb::file::read_parquet(std::fs::read(path).unwrap()).unwrap();
     let col = |name| batch.column_by_name(name).unwrap().as_any();
     let tag = col("tag").downcast_ref::<StringArray>().unwrap();
-    let t = col("t").downcast_ref::<Int64Array>().unwrap();
+    let t = times(batch.column_by_name("t").unwrap().as_ref()).1;
     let v = col("value").downcast_ref::<Float64Array>().unwrap();
     let q = col("quality").downcast_ref::<UInt32Array>().unwrap();
     (0..batch.num_rows())
         .map(|i| {
             let tag = tag.value(i).to_string();
-            (tag, t.value(i), v.value(i).to_bits(), q.value(i))
+            (tag, t[i], v.value(i).to_bits(), q.value(i))
         })
         .collect()
+}
+
+/// The unit and values of an exported Parquet file's `t` column, a UTC timestamp.
+fn times(t: &dyn Array) -> (&'static str, Vec<i64>) {
+    let any = t.as_any();
+    let (unit, tz, values) = if let Some(t) = any.downcast_ref::<TimestampSecondArray>() {
+        ("s", t.timezone(), t.values().to_vec())
+    } else if let Some(t) = any.downcast_ref::<TimestampMillisecondArray>() {
+        ("ms", t.timezone(), t.values().to_vec())
+    } else if let Some(t) = any.downcast_ref::<TimestampMicrosecondArray>() {
+        ("us", t.timezone(), t.values().to_vec())
+    } else {
+        let t = any.downcast_ref::<TimestampNanosecondArray>().unwrap();
+        ("ns", t.timezone(), t.values().to_vec())
+    };
+    assert_eq!(tz, Some("UTC"));
+    (unit, values)
 }
 
 // A tag name that needs quoting in CSV and escaping in a URL.
@@ -890,5 +916,169 @@ fn offline_export_in_pages_matches_a_whole_read() {
         ]);
         assert_eq!(read_parquet(&parquet), rows, "{page}");
     }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn exports_name_their_unit_and_import_converts_from_it() {
+    let dir = temp_dir("export-unit");
+    let path = |name: &str| dir.join(name).to_str().unwrap().to_string();
+    let header = |file: &str| {
+        let text = std::fs::read_to_string(path(file)).unwrap();
+        text.lines().next().unwrap().to_string()
+    };
+    let unit_of = |file: &str| {
+        let batch = vajradb::file::read_parquet(std::fs::read(path(file)).unwrap()).unwrap();
+        times(batch.column_by_name("t").unwrap().as_ref())
+    };
+    let t0 = 1_700_000_000;
+    let points: Vec<_> = (0..20).map(|i| (t0 + i, reading(i))).collect();
+    let file = csv(&dir, "TI-1.csv", &points);
+
+    // A directory in seconds exports `t_s` and a timestamp in seconds.
+    let (s, ms, us) = (path("s"), path("ms"), path("us"));
+    ok(&[
+        "import", "--dir", &s, "--unit", "s", "--codec", "lossless", &file,
+    ]);
+    ok(&["export", "--dir", &s, &path("s.csv")]);
+    ok(&["export", "--dir", &s, &path("s.parquet")]);
+    assert_eq!(header("s.csv"), "tag,t_s,value,quality");
+    let want: Vec<i64> = points.iter().map(|p| p.0).collect();
+    assert_eq!(unit_of("s.parquet"), ("s", want.clone()));
+
+    // Into a directory in milliseconds without --unit, both convert; out again, both name
+    // milliseconds; into a new directory, it takes the files' unit.
+    ok(&[
+        "import", "--dir", &ms, "--unit", "ms", "--tag", "x", "--codec", "lossless", &file,
+    ]);
+    let (success, text) = cli(&["import", "--dir", &ms, "--unit", "ms", &path("s.csv")]);
+    assert!(
+        !success && text.contains("in s, not ms as --unit says"),
+        "{text}"
+    );
+    ok(&[
+        "import",
+        "--dir",
+        &ms,
+        "--codec",
+        "lossless",
+        &path("s.csv"),
+    ]);
+    ok(&["export", "--dir", &ms, "--tag", "TI-1", &path("ms.csv")]);
+    ok(&["export", "--dir", &ms, "--tag", "TI-1", &path("ms.parquet")]);
+    assert_eq!(header("ms.csv"), "tag,t_ms,value,quality");
+    let in_ms: Vec<i64> = want.iter().map(|t| t * 1000).collect();
+    assert_eq!(unit_of("ms.parquet"), ("ms", in_ms.clone()));
+    let rows = read_csv(&dir.join("ms.csv"));
+    assert_eq!(rows.iter().map(|r| r.1).collect::<Vec<_>>(), in_ms);
+    assert_eq!(read_parquet(&dir.join("ms.parquet")), rows);
+    ok(&[
+        "import",
+        "--dir",
+        &us,
+        "--codec",
+        "lossless",
+        &path("ms.parquet"),
+    ]);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("us/time_unit")).unwrap(),
+        "ms\n"
+    );
+    ok(&[
+        "import",
+        "--dir",
+        &path("s2"),
+        "--codec",
+        "lossless",
+        &path("s.parquet"),
+    ]);
+    ok(&["export", "--dir", &path("s2"), &path("s2.csv")]);
+    assert_eq!(
+        std::fs::read(path("s2.csv")).unwrap(),
+        std::fs::read(path("s.csv")).unwrap()
+    );
+
+    // Milliseconds that are not whole seconds are refused going back, naming the row.
+    ok(&[
+        "import",
+        "--dir",
+        &ms,
+        "--tag",
+        "odd",
+        "--codec",
+        "lossless",
+        &csv(&dir, "odd.csv", &[(t0 * 1000 + 1, 1.0)]),
+    ]);
+    ok(&["export", "--dir", &ms, "--tag", "odd", &path("odd.parquet")]);
+    let (success, text) = cli(&[
+        "import",
+        "--dir",
+        &s,
+        "--codec",
+        "lossless",
+        &path("odd.parquet"),
+    ]);
+    assert!(!success, "{text}");
+    assert!(
+        text.contains("odd.parquet: row 1: time 1700000000001 ms is not a whole number of s"),
+        "{text}"
+    );
+
+    // Files from before the unit was named: as they are, or from --unit.
+    let old_csv = path("old.csv");
+    std::fs::write(
+        &old_csv,
+        format!("tag,t,value,quality\nold,{},1.5,0\n", t0 * 1000),
+    )
+    .unwrap();
+    let batch = RecordBatch::try_from_iter([
+        (
+            "tag",
+            std::sync::Arc::new(StringArray::from(vec!["old-pq"])) as _,
+        ),
+        ("t", std::sync::Arc::new(Int64Array::from(vec![t0])) as _),
+        (
+            "value",
+            std::sync::Arc::new(Float64Array::from(vec![2.5])) as _,
+        ),
+        (
+            "quality",
+            std::sync::Arc::new(UInt32Array::from(vec![0u32])) as _,
+        ),
+    ])
+    .unwrap();
+    std::fs::write(
+        path("old.parquet"),
+        vajradb::file::write_parquet(&batch).unwrap(),
+    )
+    .unwrap();
+    ok(&[
+        "import",
+        "--dir",
+        &s,
+        "--codec",
+        "lossless",
+        &path("old.parquet"),
+    ]);
+    ok(&[
+        "import", "--dir", &s, "--unit", "ms", "--codec", "lossless", &old_csv,
+    ]);
+    ok(&["export", "--dir", &s, "--tag", "old", &path("old-out.csv")]);
+    ok(&[
+        "export",
+        "--dir",
+        &s,
+        "--tag",
+        "old-pq",
+        &path("old-pq.csv"),
+    ]);
+    assert_eq!(
+        read_csv(&dir.join("old-out.csv")),
+        [("old".into(), t0, 1.5f64.to_bits(), 0)]
+    );
+    assert_eq!(
+        read_csv(&dir.join("old-pq.csv")),
+        [("old-pq".into(), t0, 2.5f64.to_bits(), 0)]
+    );
     std::fs::remove_dir_all(&dir).unwrap();
 }
