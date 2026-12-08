@@ -46,10 +46,8 @@ twox-hash = { version = "2", default-features = false, features = ["xxhash64"] }
 ureq = { version = "3.5", default-features = false }
 vortex = { version = "0.96", default-features = false, features = ["files", "zstd"] }
 
-# The released binaries (`cargo build --profile dist`, run by the release workflow): fat LTO
-# across all crates takes the server from 170 MB to 119 MB stripped, at about five times the
-# build time, so everyday `--release` builds keep the default. See docs/design.md, Releases.
+# The released binaries (`cargo build --profile dist`, run by the release workflow). Fat LTO
+# (`lto = "fat"`, `codegen-units = 1`) takes the server from 170 MB to 119 MB stripped, but its
+# link was killed on GitHub's arm64 runner, so it is off for now. See docs/design.md, Releases.
 [profile.dist]
 inherits = "release"
-lto = "fat"
-codegen-units = 1

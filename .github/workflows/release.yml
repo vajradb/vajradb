@@ -40,12 +40,9 @@ jobs:
             exit 1
           fi
           echo "VERSION=$version" >> "$GITHUB_ENV"
-      # One program at a time: each fat-LTO link takes several GB, and four at once ran the
-      # aarch64 runner out of memory. The shared dependencies are compiled once, by the first.
-      - run: |
-          for p in vajradb-server vajradb-cli vajradb-mqtt vajradb-opcua; do
-            cargo build --profile dist --locked --target ${{ matrix.target }} -p "$p"
-          done
+      - run: >
+          cargo build --profile dist --locked --target ${{ matrix.target }}
+          -p vajradb-server -p vajradb-cli -p vajradb-mqtt -p vajradb-opcua
       - name: Archive
         run: |
           name=vajradb-$VERSION-${{ matrix.target }}
