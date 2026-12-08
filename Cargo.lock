@@ -5865,7 +5865,7 @@ dependencies = [
 
 [[package]]
 name = "vajradb"
-version = "0.1.0"
+version = "0.1.1-rc.1"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -5878,7 +5878,7 @@ dependencies = [
 
 [[package]]
 name = "vajradb-cli"
-version = "0.1.0"
+version = "0.1.1-rc.1"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -5892,7 +5892,7 @@ dependencies = [
 
 [[package]]
 name = "vajradb-connect"
-version = "0.1.0"
+version = "0.1.1-rc.1"
 dependencies = [
  "rcgen",
  "serde",
@@ -5903,7 +5903,7 @@ dependencies = [
 
 [[package]]
 name = "vajradb-mqtt"
-version = "0.1.0"
+version = "0.1.1-rc.1"
 dependencies = [
  "aws-lc-rs",
  "prost",
@@ -5919,7 +5919,7 @@ dependencies = [
 
 [[package]]
 name = "vajradb-opcua"
-version = "0.1.0"
+version = "0.1.1-rc.1"
 dependencies = [
  "async-opcua",
  "aws-lc-rs",
@@ -5931,7 +5931,7 @@ dependencies = [
 
 [[package]]
 name = "vajradb-server"
-version = "0.1.0"
+version = "0.1.1-rc.1"
 dependencies = [
  "arrow-flight",
  "aws-lc-rs",
