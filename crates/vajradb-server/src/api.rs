@@ -179,6 +179,7 @@ struct RangeQuery {
     end: i64,
     interval: Option<i64>,
     intervals: Option<i64>,
+    limit: Option<i64>,
 }
 
 /// `tag`'s history around `start..=end` (see [`Series::of`]); 404 if the catalog doesn't
@@ -209,18 +210,43 @@ async fn current(State(db): State<Arc<Db>>, Query(q): Query<TagQuery>) -> Answer
     .await
 }
 
-async fn recorded(
-    State(db): State<Arc<Db>>,
-    Query(q): Query<RangeQuery>,
-) -> Answer<Json<Vec<Out>>> {
+/// A page of recorded points, and where the next page starts: `null` once the range is done.
+#[derive(Serialize)]
+struct Page {
+    points: Vec<Out>,
+    next: Option<i64>,
+}
+
+/// The stored points in the range; with `limit`, at most that many as a [`Page`].
+async fn recorded(State(db): State<Arc<Db>>, Query(q): Query<RangeQuery>) -> Answer<Response> {
+    let limit = match q.limit {
+        None => None,
+        Some(n @ 1..=MAX_VALUES) => Some(n as usize),
+        Some(_) => return Err(bad_request(format!("limit must be from 1 to {MAX_VALUES}"))),
+    };
     blocking(db, move |db| {
-        let s = series(db, &q.tag, q.start, q.end)?;
-        Ok(Json(
-            s.recorded(q.start, q.end)
+        let Some(limit) = limit else {
+            let s = series(db, &q.tag, q.start, q.end)?;
+            let points: Vec<Out> = s
+                .recorded(q.start, q.end)
                 .into_iter()
                 .map(Out::stored)
-                .collect(),
-        ))
+                .collect();
+            return Ok(Json(points).into_response());
+        };
+        // Read only as far as the archive's blocks hold one point more than the page.
+        let enough = db
+            .store
+            .lock()
+            .unwrap()
+            .archive
+            .end_for(&q.tag, q.start, limit + 1);
+        let end = enough.map_or(q.end, |t| t.min(q.end));
+        let mut points = series(db, &q.tag, q.start, end)?.recorded(q.start, end);
+        let next = points.get(limit).map(|p| p.0.0);
+        points.truncate(limit);
+        let points = points.into_iter().map(Out::stored).collect();
+        Ok(Json(Page { points, next }).into_response())
     })
     .await
 }

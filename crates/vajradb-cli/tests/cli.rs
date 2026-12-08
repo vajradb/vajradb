@@ -268,6 +268,46 @@ fn imports_read_back_through_the_server_and_export_bit_for_bit() {
     }
     exact.insert(205, ((0.1 + 0.2f64).to_bits(), 0));
 
+    // `/recorded` with a limit: pages of at most that many, each saying where the next starts,
+    // together the answer without one (sealed, late and unsealed points).
+    let tag = "plant%2Farea1%2FFQ-200";
+    let whole: Value = serde_json::from_str(&server.send(
+        "GET",
+        &format!("/recorded?tag={tag}&start=0&end=3000"),
+        "",
+    ))
+    .unwrap();
+    let (mut paged, mut start, mut pages) = (Vec::new(), 0, 0);
+    loop {
+        let path = format!("/recorded?tag={tag}&start={start}&end=3000&limit=7");
+        let page: Value = serde_json::from_str(&server.send("GET", &path, "")).unwrap();
+        let points = page["points"].as_array().unwrap();
+        assert!(points.len() <= 7);
+        paged.extend(points.iter().cloned());
+        pages += 1;
+        match page["next"].as_i64() {
+            Some(t) => {
+                assert_eq!(points.len(), 7);
+                start = t;
+            }
+            None => break,
+        }
+    }
+    assert_eq!(Value::from(paged), whole);
+    assert_eq!(pages, exact.len().div_ceil(7));
+    for limit in ["0", "-1", "1000001", "x"] {
+        let mut s = TcpStream::connect(&server.addr).unwrap();
+        let path = format!("/recorded?tag={tag}&start=0&end=1&limit={limit}");
+        write!(
+            s,
+            "GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut answer = String::new();
+        s.read_to_string(&mut answer).unwrap();
+        assert!(answer.starts_with("HTTP/1.1 400"), "{limit}: {answer}");
+    }
+
     let url = server.url();
     for name in ["all.csv", "all.parquet"] {
         let out = dir.join(name);
@@ -685,7 +725,7 @@ fn an_export_imports_back_with_its_qualities_bit_for_bit() {
     let url = server.url();
     ok(&["import", "--server", &url, "--codec", "lossless", a_csv]);
     let c_csv = dir.join("c.csv");
-    ok(&[
+    let text = ok(&[
         "export",
         "--server",
         &url,
@@ -694,6 +734,8 @@ fn an_export_imports_back_with_its_qualities_bit_for_bit() {
         c_csv.to_str().unwrap(),
     ]);
     assert_eq!(std::fs::read(&c_csv).unwrap(), std::fs::read(&a).unwrap());
+    // Every page full but each tag's last, however the density changes: 400 points a tag.
+    assert!(text.contains("800 points in 160 pages"), "{text}");
     // A file that names its tags takes no --tag.
     let (success, text) = cli(&["import", "--server", &url, "--tag", "x", a_csv]);
     assert!(!success && text.contains("names its tags"), "{text}");

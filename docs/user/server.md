@@ -171,7 +171,7 @@ Every query takes the tag as `tag`, URL-encoded (`/` is `%2F`), and a time range
 | Query | Parameters | Answer |
 |---|---|---|
 | `GET /snapshot` | `tag` | The tag's current value |
-| `GET /recorded` | `tag`, `start`, `end` | The stored points in the range |
+| `GET /recorded` | `tag`, `start`, `end`, optional `limit` | The stored points in the range; with `limit`, a page (below) |
 | `GET /interpolated` | `tag`, `start`, `end`, `interval` | The value at `start`, `start + interval`, ... up to `end` |
 | `GET /plot` | `tag`, `start`, `end`, `intervals` | The range cut into `intervals` parts (one per pixel, say); per part, the first and last point and the points with the smallest and largest value |
 | `GET /time-weighted` | `tag`, `start`, `end` | `average`, `integral` (value × time unit) and `duration`: the time covered |
@@ -188,5 +188,10 @@ How values are read:
 - **Late readings** read back exactly. For a tag that is not lossless, each also brings two points one time unit either side, holding the values read there before it arrived, so that no other reading moves.
 - **Snapshot** is the last reading received. After a restart, for a tag whose readings have all been sealed, it is the last point as stored: within `dev` of the reading.
 - A query returns at most 1,000,000 values.
+- **Recorded in pages.** With `limit` (1 to 1,000,000), `/recorded` answers `{"points": [...], "next": t}`: the first `limit` points of the range, and `next`, the time of the first point left out, from which to ask for the next page (same `end`), or `null` when the range is done. Without `limit` the answer is the plain list of points. A query reads only the stored files its range needs, and a page only as far as it needs.
+
+```sh
+curl 'localhost:8650/recorded?tag=plant%2Farea1%2FTI-101&start=0&end=9223372036854775807&limit=100000'
+```
 
 The same queries, and ordinary SQL on top of them, are available over [Arrow Flight SQL](sql.md).

@@ -249,6 +249,24 @@ impl Archive {
         self.read_files(&files)
     }
 
+    /// A time by which `tag` has stored at least `n` points that were not late from `start`
+    /// on, counting only the blocks that begin at or after `start`: the last point of the
+    /// block that reaches `n`. `None` if those blocks hold fewer. A query from `start` to that
+    /// time holds at least `n` points (a late point replaces the stored one at its time or adds
+    /// to them), so a reader that needs only the first `n` can stop there.
+    pub fn end_for(&self, tag: &str, start: i64, n: usize) -> Option<i64> {
+        let files = self.index.get(tag)?;
+        let from = files.partition_point(|(_, s)| s.first.0.0 < start);
+        let mut count = 0;
+        for (_, s) in &files[from..] {
+            count += s.count;
+            if count >= n {
+                return Some(s.last.0.0);
+            }
+        }
+        None
+    }
+
     // ponytail: reads each whole data file; read only the tag's rows once files get large.
     fn read_files(&self, files: &[(String, Summary)]) -> Result<(Vec<Point>, Vec<Quality>)> {
         let (mut points, mut quality) = (Vec::new(), Vec::new());
@@ -576,6 +594,12 @@ mod tests {
             assert_eq!(back_q, quality, "{tag}");
             assert_eq!(archive.summaries(tag).len(), 2, "{tag}: one block per seal");
         }
+        // Enough points from a time: whole blocks after it, counted.
+        assert_eq!(archive.end_for("exact", 0, 1000), Some(999));
+        assert_eq!(archive.end_for("exact", 0, 1001), Some(1999));
+        assert_eq!(archive.end_for("exact", 1, 5), Some(1999));
+        assert_eq!(archive.end_for("exact", 0, 2001), None);
+        assert_eq!(archive.end_for("nope", 0, 1), None);
         // Lossless storage picks its encoding per block.
         assert_eq!(archive.summaries("exact")[0].decimals, 2);
         assert_eq!(archive.summaries("raw")[0].decimals, -1);

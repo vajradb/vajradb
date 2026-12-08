@@ -648,18 +648,13 @@ impl Source {
     }
 
     /// Calls `f` with `tag`'s stored points over all time and their qualities, as
-    /// `GET /recorded` gives them (sealed and unsealed, late points merged in), a page of about
-    /// `page` points at a time, in time order.
+    /// `GET /recorded` gives them (sealed and unsealed, late points merged in), `page` points
+    /// at a time (fewer in the last page), in time order.
     ///
-    /// From a server, each page is a time range: from the tag's first point (found with
-    /// `/plot`) on, `span` time units at a time, the span halved when a page holds more than
-    /// twice `page` (that answer is dropped and the range read again) and multiplied, up to 16
-    /// times, when it holds less than half. It starts at 1 for each tag: a span carried over
-    /// from a sparse tag would read a dense one whole. Points written meanwhile are in the
-    /// export if their page is read after.
-    // ponytail: memory is bounded by an accepted page (at most 2 × `page`, or one timestamp's
-    // point), plus a dropped answer when the density jumps up by more than the span grew; a
-    // `/recorded` limit on the server would bound that too.
+    /// From a server, each page is one `/recorded` answer with `limit` set to `page` (at most
+    /// the server's 1,000,000), starting where the last one said the next page starts, so
+    /// memory is bounded by a page. Points written meanwhile are in the export if their page is
+    /// read after.
     fn pages(
         &self,
         tag: &str,
@@ -669,9 +664,8 @@ impl Source {
         let server = match self {
             Source::Server(server) => server,
             Source::Dir(d) => {
-                // ponytail: the library reads a tag's whole history (`Series::of`), so offline
-                // memory is bounded by one tag, not a page; the output is still written a page
-                // at a time.
+                // ponytail: offline, a tag is read whole (`Series::of` over all time), so
+                // memory is one tag's history; the output is still written a page at a time.
                 let codec = d
                     .catalog
                     .get(tag)
@@ -685,41 +679,30 @@ impl Source {
                 return Ok(());
             }
         };
-        let get = |query: &str, start: i64, end: i64| -> Result<Vec<(Point, Quality)>> {
-            let path = format!("/{query}tag={}&start={start}&end={end}", http::encode(tag));
-            let points: Vec<Out> = serde_json::from_slice(&server.send("GET", &path, b"")?)?;
-            points
+        #[derive(Deserialize)]
+        struct Page {
+            points: Vec<Out>,
+            next: Option<i64>,
+        }
+        let (tag_q, limit, end) = (http::encode(tag), page.min(1_000_000), i64::MAX);
+        let mut start = i64::MIN;
+        loop {
+            let path = format!("/recorded?tag={tag_q}&start={start}&end={end}&limit={limit}");
+            let answer: Page = serde_json::from_slice(&server.send("GET", &path, b"")?)?;
+            let points = answer
+                .points
                 .into_iter()
                 .map(|p| match (p.v, p.q) {
                     (Some(v), Some(q)) => Ok(((p.t, v), q)),
-                    _ => Err(format!("{tag}: no value at {}", p.t).into()),
+                    _ => Err(format!("{tag}: no value at {}", p.t)),
                 })
-                .collect()
-        };
-        // The first and last stored points are in a plot of one interval.
-        let ends = get("plot?intervals=1&", i64::MIN, i64::MAX)?;
-        let (Some(first), Some(last)) = (ends.first(), ends.last()) else {
-            return Ok(());
-        };
-        let (mut start, last) = (first.0.0, last.0.0);
-        let mut span: i64 = 1;
-        loop {
-            let end = (start as i128 + span as i128 - 1).min(last as i128) as i64;
-            let points = get("recorded?", start, end)?;
-            if points.len() > 2 * page && span > 1 {
-                span /= 2;
-                continue;
-            }
+                .collect::<std::result::Result<Vec<_>, _>>()?;
             if !points.is_empty() {
                 f(&points)?;
             }
-            if end == last {
-                return Ok(());
-            }
-            start = end + 1;
-            if points.len() < page / 2 {
-                let grow = (page / points.len().max(1)).min(16) as i64;
-                span = span.saturating_mul(grow.max(2));
+            match answer.next {
+                Some(t) => start = t,
+                None => return Ok(()),
             }
         }
     }
