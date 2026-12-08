@@ -19,7 +19,7 @@ VajraDB 0.1 is the first release: a Rust library, the historian server built on 
 | OPC UA connector (subscriptions, security None) | Built |
 | Store-and-forward buffering in the connectors | Built |
 | SQL over Arrow Flight SQL, command-line tool | Built |
-| MCP endpoint for AI agents (read-only) | Built |
+| MCP endpoint for AI agents (queries; writes by role) | Built |
 
 VajraDB has not yet run in production: try it alongside your existing historian before relying on it, and expect changes between 0.x releases, each listed in the [changelog](https://github.com/vajradb/vajradb/blob/main/CHANGELOG.md). This guide describes what works now and marks what is planned.
 

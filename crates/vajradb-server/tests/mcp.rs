@@ -1,7 +1,9 @@
 //! Starts the server binary (without Flight SQL), writes points over HTTP, and drives `/mcp`
 //! as an MCP client would: initialize, the initialized notification, tools/list, and every
 //! tool through tools/call, comparing the answers with the HTTP API's; pages through recorded
-//! and interpolated values; and checks that with tokens a call needs a valid one.
+//! and interpolated values; and checks that with tokens a call needs a valid one, and that
+//! the tools offered and allowed follow the token's role: reads, writing readings, defining
+//! tags.
 #![cfg(unix)]
 
 use std::io::{BufRead, BufReader};
@@ -212,13 +214,16 @@ fn mcp_answers_as_the_http_api() {
     assert_eq!(status, 202);
     assert_eq!(rpc(&base, None, "ping", json!({})), json!({}));
 
-    // The tools, read-only, each description naming the unit.
+    // Without tokens every tool is offered; the queries read-only, each description naming
+    // the unit.
     let tools = rpc(&base, None, "tools/list", json!({}));
     let tools = tools["tools"].as_array().unwrap();
     let names: Vec<_> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
         names,
         [
+            "define_tag",
+            "write_readings",
             "tags",
             "snapshot",
             "recorded",
@@ -228,7 +233,18 @@ fn mcp_answers_as_the_http_api() {
             "sql"
         ]
     );
-    for t in tools {
+    for t in &tools[..2] {
+        assert_eq!(t["annotations"]["readOnlyHint"], false, "{t}");
+        assert_eq!(t["annotations"]["destructiveHint"], true, "{t}");
+        assert_eq!(t["annotations"]["idempotentHint"], true, "{t}");
+    }
+    assert!(
+        tools[1]["description"]
+            .as_str()
+            .unwrap()
+            .contains("milliseconds")
+    );
+    for t in &tools[2..] {
         assert_eq!(t["annotations"]["readOnlyHint"], true, "{t}");
         assert_eq!(t["inputSchema"]["type"], "object", "{t}");
         assert!(
@@ -422,28 +438,133 @@ fn hex_sha256(s: &str) -> String {
     d.as_ref().iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// A tool call with `token`: its result (which may be a tool error).
+fn call_as(base: &str, token: &str, name: &str, arguments: Value) -> Value {
+    rpc(
+        base,
+        Some(token),
+        "tools/call",
+        json!({"name": name, "arguments": arguments}),
+    )
+}
+
+/// A tool call with `token` refused as a protocol error: its message.
+fn refused(base: &str, token: &str, name: &str, arguments: Value) -> String {
+    let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": name, "arguments": arguments}});
+    let (status, answer) = post(
+        base,
+        Some(token),
+        &[("MCP-Protocol-Version", VERSION)],
+        body,
+    );
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["error"]["code"], -32602, "{answer}");
+    answer["error"]["message"].as_str().unwrap().to_string()
+}
+
+fn names(tools: &Value) -> Vec<String> {
+    let tools = tools["tools"].as_array().unwrap();
+    tools
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().into())
+        .collect()
+}
+
 #[test]
-fn mcp_needs_a_read_token() {
+fn mcp_tools_follow_the_token_role() {
     const READ: &str = "read-token-0123456789abcdef0123456789abcdef";
+    const WRITE: &str = "write-token-0123456789abcdef0123456789abcdef";
+    const ADMIN: &str = "admin-token-0123456789abcdef0123456789abcdef";
     let tmp = std::env::temp_dir().join(format!("vajradb-mcp-auth-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
     let tokens = tmp.join("tokens");
-    std::fs::write(&tokens, format!("{} read\n", hex_sha256(READ))).unwrap();
+    let lines = format!(
+        "{} read\n{} write\n{} admin\n",
+        hex_sha256(READ),
+        hex_sha256(WRITE),
+        hex_sha256(ADMIN)
+    );
+    std::fs::write(&tokens, lines).unwrap();
     let (server, base) = start(&tmp.join("data"), &["--tokens", tokens.to_str().unwrap()]);
     let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
     let v = [("MCP-Protocol-Version", VERSION)];
     assert_eq!(post(&base, None, &v, list.clone()).0, 401);
     assert_eq!(post(&base, Some("wrong"), &v, list.clone()).0, 401);
-    let tools = rpc(&base, Some(READ), "tools/list", json!({}));
-    assert_eq!(tools["tools"].as_array().unwrap().len(), 7);
-    let tags = rpc(
-        &base,
-        Some(READ),
-        "tools/call",
-        json!({"name": "tags", "arguments": {}}),
+
+    // Each role sees the tools it may call, and is refused the ones above it.
+    let read = names(&rpc(&base, Some(READ), "tools/list", json!({})));
+    assert_eq!(read.len(), 7);
+    assert!(
+        !read
+            .iter()
+            .any(|n| n == "write_readings" || n == "define_tag")
     );
-    assert_eq!(tags["structuredContent"], json!({"unit": "ms", "tags": []}));
+    let write = names(&rpc(&base, Some(WRITE), "tools/list", json!({})));
+    assert_eq!(write[0], "write_readings");
+    assert_eq!(write.len(), 8);
+    assert_eq!(
+        names(&rpc(&base, Some(ADMIN), "tools/list", json!({})))[..2],
+        ["define_tag", "write_readings"]
+    );
+    let tag = json!({"tag": "flow", "codec": "swinging_door", "dev": 0.5, "step": 0.1});
+    let readings = json!({"readings": [
+        {"tag": "flow", "t": 10, "v": 1.5},
+        {"tag": "flow", "t": "1970-01-01T00:00:00.020Z", "v": 2.5, "q": 0x4000_0000u32},
+    ]});
+    let message = refused(&base, READ, "write_readings", readings.clone());
+    assert!(message.contains("needs the write role"), "{message}");
+    assert!(refused(&base, WRITE, "define_tag", tag.clone()).contains("needs the admin role"));
+    let tags = call_as(&base, READ, "tags", json!({}));
+    assert_eq!(tags["structuredContent"]["tags"], json!([]));
+
+    // An admin token defines a tag, as PUT /tags would.
+    let r = call_as(&base, ADMIN, "define_tag", tag);
+    assert_eq!(r["structuredContent"], json!({"defined": "flow"}), "{r}");
+    let r = call_as(
+        &base,
+        ADMIN,
+        "define_tag",
+        json!({"tag": "x", "codec": "pla", "dev": -1}),
+    );
+    assert_eq!(r["isError"], true, "{r}");
+    assert!(r["content"][0]["text"].as_str().unwrap().contains("dev"));
+    let tags = call_as(&base, READ, "tags", json!({}));
+    assert_eq!(
+        tags["structuredContent"]["tags"],
+        json!([{"tag": "flow", "codec": "swinging_door", "dev": 0.5, "step": 0.1, "max_gap": 0}])
+    );
+
+    // A write token writes readings, durable before the answer, which /recorded returns.
+    let r = call_as(&base, WRITE, "write_readings", readings);
+    assert_eq!(r["structuredContent"], json!({"written": 2}), "{r}");
+    let mut answer = agent()
+        .get(format!("{base}/recorded?tag=flow&start=0&end=100"))
+        .header("Authorization", format!("Bearer {READ}"))
+        .call()
+        .unwrap();
+    let recorded: Value =
+        serde_json::from_str(&answer.body_mut().read_to_string().unwrap()).unwrap();
+    assert_eq!(
+        recorded,
+        json!([{"t": 10, "v": 1.5, "q": 0}, {"t": 20, "v": 2.5, "q": 0x4000_0000u32}])
+    );
+
+    // One bad reading (an unknown tag, a time finer than the unit) rejects the whole batch.
+    for bad in [
+        json!({"tag": "none", "t": 30, "v": 3.0}),
+        json!({"tag": "flow", "t": "1970-01-01T00:00:00.0305Z", "v": 3.0}),
+    ] {
+        let batch = json!({"readings": [{"tag": "flow", "t": 30, "v": 3.0}, bad]});
+        let r = call_as(&base, ADMIN, "write_readings", batch);
+        assert_eq!(r["isError"], true, "{r}");
+        let text = r["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("nothing was written"), "{text}");
+    }
+    let snap = call_as(&base, READ, "snapshot", json!({"tags": ["flow"]}));
+    assert_eq!(snap["structuredContent"]["values"][0]["t"], 20);
+
     stop(server);
     std::fs::remove_dir_all(&tmp).unwrap();
 }

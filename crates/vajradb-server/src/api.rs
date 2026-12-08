@@ -78,16 +78,17 @@ async fn blocking<T: Send + 'static>(
         .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
 }
 
+/// A tag and its settings, as `PUT /tags` takes them and `GET /tags` gives them.
 #[derive(Deserialize, Serialize)]
-struct TagSettings {
-    tag: String,
-    codec: String,
+pub(crate) struct TagSettings {
+    pub(crate) tag: String,
+    pub(crate) codec: String,
     #[serde(default)]
-    dev: f64,
+    pub(crate) dev: f64,
     #[serde(default)]
-    step: f64,
+    pub(crate) step: f64,
     #[serde(default)]
-    max_gap: i64,
+    pub(crate) max_gap: i64,
 }
 
 /// The header of `GET /tags` naming the unit of the server's timestamps (`s`, `ms`, `us` or
@@ -113,6 +114,16 @@ async fn tags(State(db): State<Arc<Db>>) -> impl IntoResponse {
 }
 
 async fn set_tag(State(db): State<Arc<Db>>, Json(t): Json<TagSettings>) -> Answer<StatusCode> {
+    blocking(db, move |db| {
+        define(db, &t)?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
+/// Defines `t.tag` or changes its settings, on disk before it returns; an error (and nothing
+/// changed) for an unknown codec or settings the catalog refuses. Blocks on disk I/O.
+pub(crate) fn define(db: &Db, t: &TagSettings) -> Answer<()> {
     let codec =
         Codec::from_name(&t.codec).ok_or_else(|| bad_request(format!("no codec {:?}", t.codec)))?;
     let settings = Settings {
@@ -121,11 +132,8 @@ async fn set_tag(State(db): State<Arc<Db>>, Json(t): Json<TagSettings>) -> Answe
         step: t.step,
         max_gap: t.max_gap,
     };
-    blocking(db, move |db| {
-        db.catalog.write().unwrap().set(&t.tag, settings)?;
-        Ok(StatusCode::NO_CONTENT)
-    })
-    .await
+    db.catalog.write().unwrap().set(&t.tag, settings)?;
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -144,10 +152,17 @@ async fn write(State(db): State<Arc<Db>>, Json(points): Json<Vec<In>>) -> Answer
             .iter()
             .map(|p| (p.tag.as_str(), (p.t, p.v), p.q))
             .collect();
-        db.store.lock().unwrap().snapshot.write(&points)?;
+        write_points(db, &points)?;
         Ok(StatusCode::NO_CONTENT)
     })
     .await
+}
+
+/// Writes readings and returns once they are on disk; writes none if any is invalid (see
+/// `Snapshot::write`). Blocks on disk I/O and the store's lock.
+pub(crate) fn write_points(db: &Db, points: &[(&str, Point, Quality)]) -> Answer<()> {
+    db.store.lock().unwrap().snapshot.write(points)?;
+    Ok(())
 }
 
 /// A point in an answer. `v` is null where there is no value: in a Bad interval, or

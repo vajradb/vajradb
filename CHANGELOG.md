@@ -6,6 +6,7 @@ Every notable change to VajraDB is listed here. The format follows [Keep a Chang
 
 ### Added
 
+- **MCP tools that write**: with a `write` token an agent is offered `write_readings`, and with an `admin` token `define_tag`, `POST /points` and `PUT /tags` as tools with the same checks (a bad reading rejects the whole call) and the same durability. A `read` token still sees only the queries, and a call above the token's role is refused (docs/user/mcp.md, Which token).
 - **Compaction**: the server folds late readings into the archive's data files once 16 late files have piled up, right after a seal, and removes the late files, so reads no longer merge them each time. Every query answers as before; a crash part way is finished or undone when the archive is next opened. After a restart, a tag whose last sealed reading was replaced by a late one now shows the late value as its snapshot, as it did before the restart.
 - **MCP for AI agents**: `vajradb-server` serves the Model Context Protocol at `/mcp` on its HTTP address, behind the same tokens and TLS, so Claude Code and other MCP clients can list tags and run the snapshot, recorded, interpolated, plot, time-weighted and SQL queries, read-only, in pages of a row limit (docs/user/mcp.md).
 - `vajradb-cli import` reads Parquet written by other tools: `tag` as any Arrow text type (Utf8, LargeUtf8, Utf8View or dictionary-encoded), `t` as a timestamp in any unit or Int64, and Snappy-compressed files (the default of pyarrow, pandas, DuckDB and Spark).

@@ -128,7 +128,13 @@ fn hex32(s: &str) -> Option<[u8; 32]> {
 }
 
 /// Middleware: 401 without a known bearer token, 403 if its role is too low for the request.
-pub async fn check(State(tokens): State<Arc<Tokens>>, request: Request, next: Next) -> Response {
+/// A request let through carries the token's [`Role`] in its extensions (MCP's tools are
+/// listed and allowed by it).
+pub async fn check(
+    State(tokens): State<Arc<Tokens>>,
+    mut request: Request,
+    next: Next,
+) -> Response {
     let token = request
         .headers()
         .get(header::AUTHORIZATION)
@@ -147,7 +153,10 @@ pub async fn check(State(tokens): State<Arc<Tokens>>, request: Request, next: Ne
             format!("this needs the {need} role; the token's role is {role}"),
         )
             .into_response(),
-        Some(_) => next.run(request).await,
+        Some(role) => {
+            request.extensions_mut().insert(role);
+            next.run(request).await
+        }
     }
 }
 

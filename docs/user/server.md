@@ -53,8 +53,8 @@ With `--tokens`, every request needs a bearer token, and each token has a role t
 | Role | May |
 |---|---|
 | `read` | Query: `GET /tags`, `/snapshot`, `/recorded`, `/interpolated`, `/plot`, `/time-weighted`, [SQL](sql.md) and [MCP](mcp.md) (`/mcp`) |
-| `write` | What `read` may, and write readings: `POST /points`. For connectors and importers |
-| `admin` | What `write` may, and change tags: `PUT /tags` |
+| `write` | What `read` may, and write readings: `POST /points` and MCP's `write_readings`. For connectors and importers |
+| `admin` | What `write` may, and change tags: `PUT /tags` and MCP's `define_tag` |
 
 A request without a token, or with one the server does not know, gets `401 Unauthorized`; a known token whose role is too low gets `403 Forbidden`. Writing output tags, when they come, will need a role of its own that none of these grants.
 

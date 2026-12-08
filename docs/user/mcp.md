@@ -1,6 +1,6 @@
 # AI agents (MCP)
 
-The server speaks the [Model Context Protocol](https://modelcontextprotocol.io) (MCP), so an AI agent (Claude Code, an IDE's agent, your own) can find and run the historian's queries itself: list the tags, read current values, query a range, run SQL. The endpoint is `/mcp` on the server's HTTP address, always on, behind the same [tokens and TLS](server.md#authentication-and-tls) as the HTTP API. It only reads: no tool writes readings or changes tags.
+The server speaks the [Model Context Protocol](https://modelcontextprotocol.io) (MCP), so an AI agent (Claude Code, an IDE's agent, your own) can find and run the historian's queries itself: list the tags, read current values, query a range, run SQL. The endpoint is `/mcp` on the server's HTTP address, always on, behind the same [tokens and TLS](server.md#authentication-and-tls) as the HTTP API. With a `read` token it only reads; a `write` token adds a tool to write readings, and an `admin` token one to define tags (see [Which token](#which-token)).
 
 ## Tools
 
@@ -13,13 +13,29 @@ The server speaks the [Model Context Protocol](https://modelcontextprotocol.io) 
 | `plot` | `tag`, `start`, `end`, `intervals` (1 to 2,500) | Per interval, the first, last, smallest and largest point |
 | `time_weighted` | `tag`, `start`, `end` | `average`, `integral` (value × time unit), `duration` |
 | `sql` | `query`, `limit` | The query's `rows` as objects, at most `limit`, and `truncated`, true if there were more |
+| `write_readings` (`write`) | `readings`: a list of `tag`, `t`, `v`, `q` (default 0, Good) | `written`, how many |
+| `define_tag` (`admin`) | `tag`, `codec`, `dev`, `step`, `max_gap` | `defined`, the tag |
 
-They are the [HTTP queries](server.md#queries) and [SQL](sql.md) (the same read-only session as Flight SQL, whether or not `--flight` is on), with these differences, which the tools' descriptions also tell the agent:
+The first seven are the [HTTP queries](server.md#queries) and [SQL](sql.md) (the same read-only session as Flight SQL, whether or not `--flight` is on), with these differences, which the tools' descriptions also tell the agent:
 
 - **Times** in answers are whole numbers in the data directory's [time unit](server.md#time-unit), milliseconds since the Unix epoch unless the directory was created otherwise; in `sql` answers, `t` columns are timestamps. `start` and `end` may be those numbers or RFC 3339 timestamps (`"2026-01-31T08:00:00Z"`), both included; a start finer than the unit rounds up and an end down. `interval` is a whole number in the unit.
 - **Values** are within each tag's `dev` of what was recorded (see [Tags and compression](tags.md)). `q` is the [quality code](quality.md): 0 is Good; a Bad value is `null`, as in SQL (the HTTP API gives a Bad stored point's value as stored).
 - **Answers are bounded**, since an agent's context is small. `recorded` and `interpolated` answer at most `limit` points; when `next` is not `null`, more follow, from `start` = `next`. `plot` answers at most four points per interval and `time_weighted` one row, so for a long range the descriptions steer the agent to those.
 - **Mistakes** (an unknown tag, a bad time, an SQL error) come back as tool errors the agent reads and can correct.
+
+`write_readings` and `define_tag` are [`POST /points` and `PUT /tags`](server.md#writing-readings) as tools: the same checks, and the same answer once on disk. If any reading in a call is refused (a tag not in the catalog, a value that is not finite, a time finer than the unit), none is written. `t` is a whole number in the unit or an RFC 3339 timestamp. A reading at a time the tag already has replaces it, so writing the same readings twice changes nothing. Their annotations mark them as writes that may replace data, so a client asks before running them.
+
+## Which token
+
+The tools an agent is offered (`tools/list`) are the ones its token's role allows, and calling another is refused:
+
+| The agent should | Give it a token with role | Tools |
+|---|---|---|
+| answer questions about the data | `read` | the queries |
+| also record readings (a backfill from a file, a derived value, an operator note as a tag) | `write` | and `write_readings` |
+| also set up or change tags | `admin` | and `define_tag` |
+
+Give an agent the lowest role that does the job, in a token of its own so it can be revoked alone. **An agent with `write` can write any tag in the catalog**, including ones fed by connectors, and a reading at an existing time replaces the recorded one: there are no per-tag permissions. Without `--tokens` every tool is offered.
 
 ## Connect Claude Code
 
@@ -30,7 +46,7 @@ claude mcp add --transport http vajradb https://historian.example.com:8650/mcp \
   --header "Authorization: Bearer $(cat read.token)"
 ```
 
-`read` is the only role MCP needs. If the certificate comes from a private CA, tell Claude Code (a Node.js program) to trust it: start it with `NODE_EXTRA_CA_CERTS=ca.pem`. On one machine without tokens, `claude mcp add --transport http vajradb http://127.0.0.1:8650/mcp` is enough.
+For writes, use a `write` or `admin` token instead (see [Which token](#which-token)). If the certificate comes from a private CA, tell Claude Code (a Node.js program) to trust it: start it with `NODE_EXTRA_CA_CERTS=ca.pem`. On one machine without tokens, `claude mcp add --transport http vajradb http://127.0.0.1:8650/mcp` is enough.
 
 Then ask: "Which tags does VajraDB have?", "What was the average of TI-101 per hour yesterday?". `/mcp` in Claude Code lists the server and its tools.
 
@@ -66,4 +82,4 @@ curl -s --cacert ca.pem https://historian.example.com:8650/mcp \
 - Without `--tokens`, anyone who can reach the server can query it over MCP, as over HTTP; the server listens on `127.0.0.1` unless told otherwise, and warns at start when it is told to listen beyond it without tokens.
 - With `--tokens`, every request needs a token of any role (`401` without one); with `--tls-cert` and `--tls-key`, `/mcp` is served over HTTPS only.
 - A request from a web browser (one with an `Origin` header) is refused (`403`), so a web page cannot use an agent's access. On a loopback address the server also refuses a `Host` other than `localhost`, `127.0.0.1` or `::1`, against DNS rebinding.
-- An agent can read every tag its token can, which is every tag. Give it a `read` token of its own, so it can be revoked alone.
+- An agent can read every tag, and with a `write` token write any tag. Give it a token of its own with the lowest role that does the job, so it can be revoked alone.

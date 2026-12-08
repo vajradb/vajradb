@@ -1,5 +1,5 @@
 //! MCP (Model Context Protocol) for AI agents: the historian queries and SQL as read-only
-//! tools, served over Streamable HTTP at `/mcp` on the HTTP API's listener, behind its tokens
+//! tools, and tools to write readings and define tags for tokens whose role allows them, served over Streamable HTTP at `/mcp` on the HTTP API's listener, behind its tokens
 //! and TLS, through the official SDK (`rmcp`). Stateless: every request stands alone, and
 //! answers are single JSON bodies, not event streams. Described in the user guide
 //! (docs/user/mcp.md); the decisions are in docs/design.md.
@@ -28,6 +28,7 @@ use vajradb::snapshot::{Quality, is_bad};
 
 use crate::Db;
 use crate::api;
+use crate::auth::Role;
 use crate::sql::{self, Round, Sql};
 
 /// Rows a tool answers with when the call gives no `limit`: a page an agent's context holds.
@@ -78,8 +79,17 @@ impl Historian {
         self.db.catalog.read().unwrap().unit()
     }
 
-    /// The tools, their descriptions naming the data directory's time unit.
-    fn tools(&self) -> Vec<Tool> {
+    /// The tools `role` may call, their descriptions naming the data directory's time unit.
+    fn tools(&self, role: Role) -> Vec<Tool> {
+        self.all_tools()
+            .into_iter()
+            .filter(|(need, _)| *need <= role)
+            .map(|(_, t)| t)
+            .collect()
+    }
+
+    /// Every tool and the role it needs.
+    fn all_tools(&self) -> Vec<(Role, Tool)> {
         let unit = self.unit();
         let times = format!(
             "Times in answers are whole numbers of {} since the Unix epoch (UTC), the data \
@@ -130,9 +140,81 @@ impl Historian {
         };
         let read_only = ToolAnnotations::new().read_only(true);
         let tool = |name: &'static str, description: String, input: JsonObject| {
-            Tool::new(name, description, input).with_annotations(read_only.clone())
+            (
+                Role::Read,
+                Tool::new(name, description, input).with_annotations(read_only.clone()),
+            )
         };
+        // Writes: not read-only, and destructive, since a reading at a time already recorded
+        // replaces it and a tag's new settings apply to its next sealed block; repeating one
+        // changes nothing more.
+        let writes = ToolAnnotations::new()
+            .read_only(false)
+            .destructive(true)
+            .idempotent(true)
+            .open_world(false);
+        let codecs = ["swinging_door", "pla", "deadband", "lossless"];
         vec![
+            (
+                Role::Admin,
+                Tool::new(
+                    "define_tag",
+                    "Adds a tag to the catalog, or changes its settings (from its next sealed \
+                     block on), as `PUT /tags` does; readings are only accepted for tags in the \
+                     catalog. `codec`: `swinging_door` or `pla` for a continuous signal, \
+                     `deadband` for a step signal (a setpoint, a state), `lossless` to keep \
+                     every value exactly. `dev`: the error bound, every value read back is \
+                     within it of what was written (0 is exact). `step`: the grid values are \
+                     rounded to, from 0 to 2 × `dev` (0: values kept as written). `max_gap`: \
+                     most time between stored points, in the data directory's unit (0: none). \
+                     `dev`, `step` and `max_gap` default to 0 and are ignored for `lossless`. \
+                     Answers `defined`, the tag."
+                        .to_string(),
+                    schema(
+                        json!({
+                            "tag": {"type": "string", "description": "The tag's name."},
+                            "codec": {"type": "string", "enum": codecs},
+                            "dev": {"type": "number", "minimum": 0},
+                            "step": {"type": "number", "minimum": 0},
+                            "max_gap": {"type": "integer", "minimum": 0},
+                        }),
+                        &["tag", "codec"],
+                    ),
+                )
+                .with_annotations(writes.clone()),
+            ),
+            (
+                Role::Write,
+                Tool::new(
+                    "write_readings",
+                    format!(
+                        "Writes readings, as `POST /points` does: each a `tag` (in the \
+                         catalog, see `tags`), time `t`, value `v` and quality `q` (an OPC UA \
+                         status code, 0 = Good, the default). Answers once they are on disk, \
+                         with `written`, how many. If any reading is refused (an unknown tag, \
+                         a value that is not finite), none is written. A reading at a time \
+                         the tag already has replaces it; writing the same readings again \
+                         changes nothing. `t`: a whole number of {} since the Unix epoch, or \
+                         an RFC 3339 timestamp no finer than that unit.",
+                        unit_words(unit)
+                    ),
+                    schema(
+                        json!({"readings": {"type": "array", "minItems": 1, "items": {
+                            "type": "object",
+                            "properties": {
+                                "tag": {"type": "string"},
+                                "t": time("Time"),
+                                "v": {"type": "number"},
+                                "q": {"type": "integer", "minimum": 0, "maximum": u32::MAX},
+                            },
+                            "required": ["tag", "t", "v"],
+                            "additionalProperties": false,
+                        }}}),
+                        &["readings"],
+                    ),
+                )
+                .with_annotations(writes),
+            ),
             tool(
                 "tags",
                 format!(
@@ -278,6 +360,76 @@ impl Historian {
                 })
                 .await
                 .map_err(|e| e.to_string())?
+            }
+            "define_tag" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Args {
+                    tag: String,
+                    codec: String,
+                    #[serde(default)]
+                    dev: f64,
+                    #[serde(default)]
+                    step: f64,
+                    #[serde(default)]
+                    max_gap: i64,
+                }
+                let a: Args = parse(args)?;
+                let t = api::TagSettings {
+                    tag: a.tag,
+                    codec: a.codec,
+                    dev: a.dev,
+                    step: a.step,
+                    max_gap: a.max_gap,
+                };
+                tokio::task::spawn_blocking(move || api::define(&db, &t).map(|()| t.tag))
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .map(|tag| json!({"defined": tag}))
+                    .map_err(|e| e.1)
+            }
+            "write_readings" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Reading {
+                    tag: String,
+                    t: Value,
+                    v: f64,
+                    #[serde(default)]
+                    q: Quality,
+                }
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Args {
+                    readings: Vec<Reading>,
+                }
+                let a: Args = parse(args)?;
+                let mut points = Vec::with_capacity(a.readings.len());
+                for (i, r) in a.readings.iter().enumerate() {
+                    // A time finer than the unit is refused, not rounded: a write keeps its time.
+                    let t = time(&r.t, unit, Round::Up)
+                        .and_then(|t| {
+                            (time(&r.t, unit, Round::Down)? == t)
+                                .then_some(t)
+                                .ok_or_else(|| {
+                                    format!("{} is finer than the data directory's unit", r.t)
+                                })
+                        })
+                        .map_err(|e| format!("reading {i}: {e}; nothing was written"))?;
+                    points.push((r.tag.clone(), (t, r.v), r.q));
+                }
+                let n = points.len();
+                tokio::task::spawn_blocking(move || {
+                    let points: Vec<_> = points
+                        .iter()
+                        .map(|(tag, p, q)| (tag.as_str(), *p, *q))
+                        .collect();
+                    api::write_points(&db, &points)
+                })
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| format!("{}; nothing was written", e.1))?;
+                Ok(json!({"written": n}))
             }
             "sql" => {
                 #[derive(Deserialize)]
@@ -429,7 +581,8 @@ impl ServerHandler for Historian {
                  Times are whole numbers of {} since the Unix epoch, or RFC 3339 timestamps. \
                  Values are within each tag's `dev` of what was recorded. Quality 0 is Good; \
                  a Bad value is null. Answers are limited in rows: for long ranges use `plot` \
-                 or `time_weighted`. Every tool is read-only.",
+                 or `time_weighted`. The tools offered are the ones the token's role allows: \
+                 queries for `read`, `write_readings` for `write`, `define_tag` for `admin`.",
                 unit_words(unit)
             ))
     }
@@ -437,23 +590,34 @@ impl ServerHandler for Historian {
     async fn list_tools(
         &self,
         _request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        Ok(ListToolsResult::with_all_items(self.tools()))
+        Ok(ListToolsResult::with_all_items(self.tools(role(&context))))
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
-        self.tools().into_iter().find(|t| t.name == name)
+        self.all_tools()
+            .into_iter()
+            .map(|(_, t)| t)
+            .find(|t| t.name == name)
     }
 
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let name = request.name.as_ref();
-        if !self.tools().iter().any(|t| t.name == name) {
+        let Some((need, _)) = self.all_tools().into_iter().find(|(_, t)| t.name == name) else {
             return Err(ErrorData::invalid_params(format!("no tool {name:?}"), None));
+        };
+        // Refused as a protocol error, as an unknown tool is: `tools/list` does not offer it.
+        let role = role(&context);
+        if role < need {
+            return Err(ErrorData::invalid_params(
+                format!("the tool {name:?} needs the {need} role; the token's role is {role}"),
+                None,
+            ));
         }
         let args = Value::Object(request.arguments.unwrap_or_default());
         // A query's mistake goes back to the agent as a tool error, which it can read and fix.
@@ -463,6 +627,16 @@ impl ServerHandler for Historian {
         }
         .into())
     }
+}
+
+/// The caller's role: its token's, which the token middleware put in the HTTP request's
+/// extensions; without tokens there is none, and every tool is allowed, as over HTTP.
+fn role(context: &RequestContext<RoleServer>) -> Role {
+    context
+        .extensions
+        .get::<axum::http::request::Parts>()
+        .and_then(|p| p.extensions.get::<Role>().copied())
+        .unwrap_or(Role::Admin)
 }
 
 #[cfg(test)]
