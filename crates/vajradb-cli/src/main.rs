@@ -1,10 +1,10 @@
-//! `vajradb-cli`: admin and offline tools. Import CSV series into a server or into a new data
-//! directory, export tags as plain `(tag, t, value, quality)` files, inspect a data or summary
-//! file, run the compression benchmark, and make API tokens for the server. The commands are described in the user guide
-//! (docs/user/cli.md).
+//! `vajradb-cli`: admin and offline tools. Import CSV series into a server or into a stopped
+//! data directory, export tags as plain `(tag, t, value, quality)` files from either, inspect a
+//! data or summary file, run the compression benchmark, and make API tokens for the server.
+//! The commands are described in the user guide (docs/user/cli.md).
 
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, File};
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -18,6 +18,7 @@ use vajradb::archive::Archive;
 use vajradb::catalog::{Catalog, Codec, Settings, check_tag};
 use vajradb::codec::{Point, default_step};
 use vajradb::file::{Format, Result, points_from_csv, write_parquet};
+use vajradb::query::Series;
 use vajradb::snapshot::{Quality, Snapshot};
 
 mod bench;
@@ -26,7 +27,7 @@ mod http;
 const USAGE: &str = "usage:
   vajradb-cli import [--server URL | --dir DIR] [--tag TAG] [--codec C] [--dev D] [--step S]
                      [--max-gap G] [--batch N] [--format vortex|parquet] FILE...
-  vajradb-cli export [--server URL] [--tag TAG] OUT
+  vajradb-cli export [--server URL | --dir DIR] [--tag TAG] OUT
   vajradb-cli inspect FILE
   vajradb-cli bench [FILE]
   vajradb-cli token --role read|write|admin [--name NAME] OUT
@@ -34,17 +35,18 @@ const USAGE: &str = "usage:
   --server  the server's URL, http:// or https:// (default: http://127.0.0.1:8650)
   --ca      PEM file of the CA certificates to trust for https:// (default: the public CAs)
   --token-file  file holding the server's API token (default: the VAJRADB_TOKEN variable)
-  --dir     import into this new data directory instead of a server
+  --dir     work on this data directory, offline, instead of a server: it must not be in use
+            (import creates it if needed)
   --tag     the tag (default for import: each file's name without extension; for export:
             every tag)
   --codec   swinging_door, pla, deadband or lossless: (re)define the tag before importing;
-            needed with --dir
+            without it the tag must exist
   --dev     the error bound (default 0)
   --step    the grid step (default: the largest power of ten no bigger than dev / 4)
   --max-gap the maximum time between stored points, in the file's time unit (default 0:
             none)
   --batch   points per write (default 10000)
-  --format  file format of a new data directory (default: vortex)
+  --format  file format of the archive files import --dir writes (default: vortex)
   OUT       export: ends in .csv or .parquet; token: the new file the token goes in
   --role    what the token may do: read, write (readings) or admin (tags too)
   --name    who or what the token is for, kept in the tokens file";
@@ -77,7 +79,10 @@ fn main() -> ExitCode {
             ],
             import,
         ),
-        "export" => run(&["--server", "--tag", "--ca", "--token-file"], export),
+        "export" => run(
+            &["--server", "--dir", "--tag", "--ca", "--token-file"],
+            export,
+        ),
         "token" => run(&["--role", "--name"], token),
         "inspect" => run(&[], |a| match &a.files[..] {
             [file] => inspect(file),
@@ -145,6 +150,14 @@ impl Args {
         self.get(name).map_or(Ok(default), |v| {
             v.parse().map_err(|e| format!("{name}: {e}").into())
         })
+    }
+
+    /// The data directory to work on offline, if `--dir` is given (an error with `--server`).
+    fn offline(&self) -> Result<Option<&Path>> {
+        match (self.get("--dir"), self.get("--server")) {
+            (Some(_), Some(_)) => Err("give --server or --dir, not both".into()),
+            (dir, _) => Ok(dir.map(Path::new)),
+        }
     }
 
     fn server(&self) -> Result<http::Server> {
@@ -234,8 +247,7 @@ fn import(a: Args) -> Result<()> {
         let points = points_from_csv(&text).map_err(|e| format!("{file}: {e}"))?;
         series.push((tag, points));
     }
-    if let Some(dir) = a.get("--dir") {
-        let settings = settings.ok_or("--dir needs --codec")?;
+    if let Some(dir) = a.offline()? {
         let format = match a.get("--format") {
             None => Format::Vortex,
             Some(f) => Format::ALL
@@ -243,7 +255,7 @@ fn import(a: Args) -> Result<()> {
                 .find(|x| x.extension() == f)
                 .ok_or(format!("--format: no format {f:?}"))?,
         };
-        return import_offline(Path::new(dir), settings, format, &series, batch);
+        return import_offline(dir, settings, format, &series, batch);
     }
     if a.get("--format").is_some() {
         return Err("--format is only for --dir".into());
@@ -269,41 +281,75 @@ fn import(a: Args) -> Result<()> {
     Ok(())
 }
 
-/// Writes `series` into a new data directory `dir`, as the server would store them, sealed.
-/// Refuses a directory that exists: a server could be using it, and its files are the
-/// server's alone (see docs/user/cli.md).
+/// Writes `series` into the stopped data directory `dir`, creating it if needed, as the server
+/// would store them, and seals it. With `settings`, defines (or redefines) each tag first;
+/// without, each tag must be in the catalog.
 fn import_offline(
     dir: &Path,
-    settings: Settings,
+    settings: Option<Settings>,
     format: Format,
     series: &[(String, Vec<Point>)],
     batch: usize,
 ) -> Result<()> {
-    if let Some(parent) = dir.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::create_dir(dir).map_err(|e| {
-        format!(
-            "{}: {e}; --dir only creates a new data directory, import into a running server \
-             with --server instead",
-            dir.display()
-        )
-    })?;
-    let mut catalog = Catalog::open(dir)?;
-    for (tag, _) in series {
-        catalog.set(tag, settings)?;
-    }
-    let tags: HashMap<String, Settings> = catalog.tags().map(|(t, s)| (t.to_string(), s)).collect();
-    let mut snapshot = Snapshot::open(&dir.join("snapshot"), move |t| tags.get(t).copied(), [])?;
-    let mut archive = Archive::open(&dir.join("archive"), format)?;
+    let tags: Vec<&str> = series.iter().map(|(t, _)| t.as_str()).collect();
+    let mut d = Dir::open(dir, format, &tags, settings)?;
     for (tag, points) in series {
         for chunk in points.chunks(batch) {
             let chunk: Vec<_> = chunk.iter().map(|&p| (tag.as_str(), p, 0)).collect();
-            snapshot.write(&chunk)?;
+            d.snapshot.write(&chunk)?;
         }
         println!("{tag}: {} points", points.len());
     }
+    let Dir {
+        snapshot, archive, ..
+    } = &mut d;
     snapshot.seal(|blocks| archive.write(blocks))
+}
+
+/// A stopped data directory, opened as the server opens it and locked while this lives.
+struct Dir {
+    _lock: File,
+    catalog: Catalog,
+    archive: Archive,
+    snapshot: Snapshot,
+}
+
+impl Dir {
+    /// Locks and opens `dir`, creating it if needed; new archive files are in `format`. With
+    /// `settings`, sets each of `tags` to them first; without, each must be in the catalog.
+    fn open(dir: &Path, format: Format, tags: &[&str], settings: Option<Settings>) -> Result<Dir> {
+        let lock = vajradb::lock(dir)?;
+        let mut catalog = Catalog::open(dir)?;
+        for tag in tags {
+            match settings {
+                Some(s) => catalog.set(tag, s)?,
+                None if catalog.get(tag).is_none() => {
+                    return Err(
+                        format!("{tag}: not in the catalog; give --codec to define it").into(),
+                    );
+                }
+                None => {}
+            }
+        }
+        let archive = Archive::open(&dir.join("archive"), format)?;
+        let known: HashMap<String, Settings> =
+            catalog.tags().map(|(t, s)| (t.to_string(), s)).collect();
+        let sealed: Vec<_> = known
+            .keys()
+            .filter_map(|tag| Some((tag.clone(), archive.summaries(tag).last()?.last)))
+            .collect();
+        let snapshot = Snapshot::open(
+            &dir.join("snapshot"),
+            move |t| known.get(t).copied(),
+            sealed,
+        )?;
+        Ok(Dir {
+            _lock: lock,
+            catalog,
+            archive,
+            snapshot,
+        })
+    }
 }
 
 /// Makes a token: 32 random bytes in hex, written to a new file readable by its owner only;
@@ -347,31 +393,26 @@ fn export(a: Args) -> Result<()> {
     let [out] = &a.files[..] else {
         return Err(format!("export takes one output file\n{USAGE}").into());
     };
-    let server = a.server()?;
+    let source = match a.offline()? {
+        Some(dir) => {
+            if !dir.is_dir() {
+                return Err(format!("{}: no such data directory", dir.display()).into());
+            }
+            Source::Dir(Dir::open(dir, Format::Vortex, &[], None)?)
+        }
+        None => Source::Server(a.server()?),
+    };
     let tags: Vec<String> = match a.get("--tag") {
         Some(tag) => vec![tag.to_string()],
-        None => serde_json::from_slice::<Vec<TagSettings>>(&server.send("GET", "/tags", b"")?)?
-            .into_iter()
-            .map(|s| s.tag)
-            .collect(),
+        None => source.tags()?,
     };
     let (mut tag, mut t, mut value, mut quality) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     // ponytail: the whole export in memory, each tag in one answer; page by time range once
     // histories outgrow memory.
     for name in &tags {
-        let path = format!(
-            "/recorded?tag={}&start={}&end={}",
-            http::encode(name),
-            i64::MIN,
-            i64::MAX
-        );
-        let points: Vec<Out> = serde_json::from_slice(&server.send("GET", &path, b"")?)?;
-        for p in points {
-            let (Some(v), Some(q)) = (p.v, p.q) else {
-                return Err(format!("{name}: no value at {}", p.t).into());
-            };
+        for ((pt, v), q) in source.recorded(name)? {
             tag.push(name.as_str());
-            t.push(p.t);
+            t.push(pt);
             value.push(v);
             quality.push(q);
         }
@@ -403,6 +444,58 @@ fn export(a: Args) -> Result<()> {
     fs::write(out, bytes).map_err(|e| format!("{out}: {e}"))?;
     println!("{out}: {} tags, {} points", tags.len(), t.len());
     Ok(())
+}
+
+/// Where an export reads from: a running server, or a stopped data directory.
+enum Source {
+    Server(http::Server),
+    Dir(Dir),
+}
+
+impl Source {
+    /// Every tag, by name.
+    fn tags(&self) -> Result<Vec<String>> {
+        Ok(match self {
+            Source::Server(server) => {
+                let tags: Vec<TagSettings> =
+                    serde_json::from_slice(&server.send("GET", "/tags", b"")?)?;
+                tags.into_iter().map(|s| s.tag).collect()
+            }
+            Source::Dir(d) => d.catalog.tags().map(|(t, _)| t.to_string()).collect(),
+        })
+    }
+
+    /// `tag`'s stored points over all time, with their qualities, as `GET /recorded` gives
+    /// them: sealed and unsealed, late points merged in.
+    fn recorded(&self, tag: &str) -> Result<Vec<(Point, Quality)>> {
+        match self {
+            Source::Server(server) => {
+                let path = format!(
+                    "/recorded?tag={}&start={}&end={}",
+                    http::encode(tag),
+                    i64::MIN,
+                    i64::MAX
+                );
+                let points: Vec<Out> = serde_json::from_slice(&server.send("GET", &path, b"")?)?;
+                points
+                    .into_iter()
+                    .map(|p| match (p.v, p.q) {
+                        (Some(v), Some(q)) => Ok(((p.t, v), q)),
+                        _ => Err(format!("{tag}: no value at {}", p.t).into()),
+                    })
+                    .collect()
+            }
+            Source::Dir(d) => {
+                let codec = d
+                    .catalog
+                    .get(tag)
+                    .ok_or_else(|| format!("no tag {tag:?}"))?
+                    .codec;
+                let series = Series::of(&d.archive, &d.snapshot, tag, codec)?;
+                Ok(series.recorded(i64::MIN, i64::MAX))
+            }
+        }
+    }
 }
 
 /// `s` as a CSV field: quoted, with quotes doubled, if it holds a comma, quote or line break.

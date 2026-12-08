@@ -1,6 +1,6 @@
 //! Runs `vajradb-cli` against the server binary: imports CSV series, reads them back through
-//! the server, exports every tag and checks the export bit for bit; imports into a new data
-//! directory offline; inspects archive files; runs the benchmark on a CSV; makes tokens and
+//! the server, exports every tag and checks the export bit for bit; imports into and exports
+//! from a data directory offline, refused while a server holds it; inspects archive files; runs the benchmark on a CSV; makes tokens and
 //! imports and exports through a server that requires them, over HTTPS.
 //!
 //! Needs `vajradb-server` built next to `vajradb-cli`, as `cargo test` at the workspace root
@@ -328,9 +328,6 @@ fn offline_import_makes_a_data_directory_the_server_reads() {
     let file = csv(&dir, "FQ-7.csv", &points); // tag from the file name
     let d = data.to_str().unwrap();
     ok(&["import", "--dir", d, "--codec", "lossless", &file]);
-    // Never into a directory that exists: a server could be using it.
-    let (success, text) = cli(&["import", "--dir", d, "--codec", "lossless", &file]);
-    assert!(!success && text.contains("new data directory"), "{text}");
 
     // Inspect the sealed data file and its summary.
     let archive = data.join("archive");
@@ -352,15 +349,63 @@ fn offline_import_makes_a_data_directory_the_server_reads() {
         }
     }
 
+    // While a server has the directory, nothing else opens it: not a second server, not an
+    // offline import or export.
     let server = Server::start(&data);
+    let exe = Path::new(env!("CARGO_BIN_EXE_vajradb-cli"))
+        .with_file_name(format!("vajradb-server{}", std::env::consts::EXE_SUFFIX));
+    let second = Command::new(exe)
+        .args(["--dir", d, "--listen", "127.0.0.1:0"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&second.stderr);
+    assert!(!second.status.success() && text.contains(d), "{text}");
+    assert!(text.contains("another process"), "{text}");
+    let more: Vec<_> = (500..600).map(|t| (t * 10, t as f64 * 0.1)).collect();
+    let more_file = csv(&dir, "more.csv", &more);
+    let offline_out = dir.join("offline.csv");
+    for args in [
+        vec!["import", "--dir", d, "--tag", "FQ-7", &more_file],
+        vec!["export", "--dir", d, offline_out.to_str().unwrap()],
+    ] {
+        let (success, text) = cli(&args);
+        assert!(!success && text.contains(d), "{args:?}: {text}");
+        assert!(text.contains("another process"), "{args:?}: {text}");
+    }
     let out = dir.join("out.csv");
     ok(&["export", "--server", &server.url(), out.to_str().unwrap()]);
-    let want: Vec<_> = points
+    let mut want: Vec<_> = points
         .iter()
         .map(|&(t, v)| ("FQ-7".to_string(), t, v.to_bits(), 0))
         .collect();
     assert_eq!(read_csv(&out), want);
     server.stop();
+
+    // Stopped, the directory takes more readings offline (the tag exists: no --codec), and
+    // exports offline as the server exports it.
+    ok(&["import", "--dir", d, "--tag", "FQ-7", &more_file]);
+    let (success, text) = cli(&["import", "--dir", d, "--tag", "new", &more_file]);
+    assert!(!success && text.contains("--codec"), "{text}");
+    ok(&["export", "--dir", d, offline_out.to_str().unwrap()]);
+    want.extend(
+        more.iter()
+            .map(|&(t, v)| ("FQ-7".to_string(), t, v.to_bits(), 0)),
+    );
+    assert_eq!(read_csv(&offline_out), want);
+    let server = Server::start(&data);
+    ok(&["export", "--server", &server.url(), out.to_str().unwrap()]);
+    assert_eq!(
+        std::fs::read(&out).unwrap(),
+        std::fs::read(&offline_out).unwrap()
+    );
+    server.stop();
+    let (success, text) = cli(&["export", "--dir", "/no/such/dir", "x.csv"]);
+    assert!(
+        !success && text.contains("no such data directory"),
+        "{text}"
+    );
+    let (success, text) = cli(&["export", "--dir", d, "--server", "http://x", "x.csv"]);
+    assert!(!success && text.contains("not both"), "{text}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

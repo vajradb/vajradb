@@ -153,6 +153,8 @@ async fn serve(c: Config) -> Result<(), Box<dyn Error + Send + Sync>> {
         }
         None => None,
     };
+    // Held until the process ends: no other server or offline command opens the directory.
+    let _lock = vajradb::lock(&c.dir)?;
     let catalog = Arc::new(RwLock::new(Catalog::open(&c.dir)?));
     let archive = Archive::open(&c.dir.join("archive"), c.format)?;
     let sealed: Vec<_> = catalog

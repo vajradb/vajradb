@@ -4,6 +4,7 @@ VajraDB keeps recent readings in a write-ahead log and seals them periodically i
 
 ```text
 data/
+  lock                              held by the process that has the directory open
   catalog.tsv                       tags and their settings
   snapshot/wal                      recent readings, not yet sealed
   archive/<hash>.vortex             one file per seal, all tags
@@ -11,6 +12,8 @@ data/
   archive/<seq>.late.vortex         late readings of one seal, all tags, with
   archive/<seq>.late.summary.vortex   their summaries
 ```
+
+One process at a time opens a data directory: the server while it runs, or `vajradb-cli import --dir` / `export --dir` while the server is stopped. It holds a lock on the `lock` file, which the operating system releases when the process ends, however it ends; a second process exits with an error naming the directory. Deleting the `lock` file does not unlock it, and it never needs deleting.
 
 ## The write-ahead log
 

@@ -10,7 +10,7 @@ cargo run --release -p vajradb-server -- --dir data
 
 | Option | Default | |
 |---|---|---|
-| `--dir` | `data` | Data directory (see [Data on disk](data-on-disk.md)) |
+| `--dir` | `data` | Data directory (see [Data on disk](data-on-disk.md)); the server holds a lock on it while it runs, and refuses one another process holds |
 | `--listen` | `127.0.0.1:8650` | Address and port to serve HTTP on |
 | `--seal-every` | `600` | Seconds between seals |
 | `--format` | `vortex` | File format for new archive files: `vortex` or `parquet` |

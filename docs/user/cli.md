@@ -6,7 +6,7 @@
 cargo run --release -p vajradb-cli -- COMMAND [OPTIONS]
 ```
 
-Commands that talk to a server take `--server URL` (default `http://127.0.0.1:8650`; `http://` or `https://`). For a server that requires a token (see [Authentication and TLS](server.md#authentication-and-tls)), give it with `--token-file FILE` or the `VAJRADB_TOKEN` variable, never on the command line; for an `https://` server whose certificate is not from a public CA, give its CA's certificate with `--ca FILE`:
+`import` and `export` work through a server, or with `--dir DIR` on a stopped data directory (one of the two, not both). Commands that talk to a server take `--server URL` (default `http://127.0.0.1:8650`; `http://` or `https://`). For a server that requires a token (see [Authentication and TLS](server.md#authentication-and-tls)), give it with `--token-file FILE` or the `VAJRADB_TOKEN` variable, never on the command line; for an `https://` server whose certificate is not from a public CA, give its CA's certificate with `--ca FILE`:
 
 ```sh
 vajradb-cli export --server https://historian:8650 --ca cert.pem --token-file ops.token all.parquet
@@ -36,24 +36,23 @@ Each file is one tag's series, in the same formats as the benchmark reads: `time
 
 Each batch is acknowledged once it is in the server's write-ahead log, as for any write. Readings older than the tag's current value are stored as late readings.
 
-### Into a new data directory
+### Into a data directory, offline
 
-With `--dir DIR` instead of a server, `import` writes the data directory itself, exactly as a server would store the readings, and seals it, so a server started on it afterwards serves them. `--codec` is required, and `--format vortex|parquet` picks the archive's file format.
+With `--dir DIR` instead of a server, `import` writes the data directory itself, exactly as a server would store the readings, and seals it, so a server started on it afterwards serves them. The directory is created if it does not exist; an existing one must not be in use: the command takes the directory's lock (see [Data on disk](data-on-disk.md)) and refuses a directory a running server holds. Without `--codec` the tags must already be in its catalog. `--format vortex|parquet` picks the file format of the archive files it writes.
 
 ```sh
 vajradb-cli import --dir data --codec lossless FQ-200.csv FQ-201.csv
 vajradb-server --dir data
 ```
 
-It only creates a new directory and refuses one that exists: a server could be using it, and a data directory's files belong to the one process that has it open. To add readings to an existing directory, import into its server.
-
 ## export
 
-Writes every tag's readings, or one tag's with `--tag`, from a running server to one file of plain rows:
+Writes every tag's readings, or one tag's with `--tag`, from a running server, or with `--dir DIR` from a stopped data directory, to one file of plain rows:
 
 ```sh
 vajradb-cli export everything.parquet
 vajradb-cli export --tag plant/area1/FQ-200 FQ-200.csv
+vajradb-cli export --dir /var/lib/vajradb everything.parquet   # the server stopped
 ```
 
 | Column | Type | |
@@ -65,7 +64,7 @@ vajradb-cli export --tag plant/area1/FQ-200 FQ-200.csv
 
 The file's extension picks the format: `.parquet` (zstd-compressed) or `.csv` (with a header line; tag names holding a comma or quote are quoted). The rows are the tag's stored points as `GET /recorded` returns them over all time: sealed and unsealed, with late readings merged in. A lossless tag's values come back bit for bit, in both formats; a bounded tag's are the stored points, within its `dev` of the readings.
 
-Any tool that reads Parquet or CSV can then use the data without knowing the archive's encoding (see [Data on disk](data-on-disk.md)). Export reads through the server rather than the files so that it never disturbs a running server; to export a stopped data directory, start a server on it (on another port with `--listen` if needed).
+Any tool that reads Parquet or CSV can then use the data without knowing the archive's encoding (see [Data on disk](data-on-disk.md)). With `--dir` it reads the directory as the server would, so the file is the same either way; it refuses a directory a running server holds, so export through that server instead.
 
 The export is built in memory, so it suits histories that fit in memory.
 
