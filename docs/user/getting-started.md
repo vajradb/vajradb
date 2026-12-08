@@ -1,31 +1,75 @@
 # Getting started
 
-VajraDB has no installer or release yet. You can build it, run the historian server, and measure how small it stores your own data with the [command-line tool](cli.md).
+This page takes you from installing VajraDB to a first tag, its first readings and a first query, then measures how small it stores your own data.
 
-## Build
+## Install
 
-You need a recent stable Rust toolchain ([rustup.rs](https://rustup.rs)).
-
-```sh
-git clone https://github.com/vajradb/vajradb
-cd vajradb
-cargo test
-```
-
-## Run the server
+[Install](install.md) the programs from a release, or build them from source. Then, in an empty directory:
 
 ```sh
-cargo run --release -p vajradb-server
+vajradb-server
 ```
 
-See [Running the server](server.md) for adding tags, writing readings and querying them.
+It makes the data directory `data` here and prints `listening on 127.0.0.1:8650`. Leave it running, and use another terminal for the rest. (From a source checkout without installing, `cargo run --release -p vajradb-server` does the same.)
+
+## A first tag
+
+Readings are stored only for tags in the catalog. Add one: a temperature, stored with [swinging door](tags.md) compression, each value read back within 0.5 of the reading:
+
+```sh
+curl -X PUT localhost:8650/tags -H 'Content-Type: application/json' \
+  -d '{"tag": "plant/area1/TI-101", "codec": "swinging_door", "dev": 0.5, "step": 0.1}'
+curl localhost:8650/tags
+```
+
+```json
+[{"tag":"plant/area1/TI-101","codec":"swinging_door","dev":0.5,"step":0.1,"max_gap":0}]
+```
+
+## First readings
+
+Write four readings a minute apart. Times are milliseconds since 1970-01-01 UTC (here from 2026-01-01 00:00); a connector does this for you from MQTT or OPC UA.
+
+```sh
+curl -X POST localhost:8650/points -H 'Content-Type: application/json' -d '[
+  {"tag": "plant/area1/TI-101", "t": 1767225600000, "v": 20.0},
+  {"tag": "plant/area1/TI-101", "t": 1767225660000, "v": 21.0},
+  {"tag": "plant/area1/TI-101", "t": 1767225720000, "v": 22.1},
+  {"tag": "plant/area1/TI-101", "t": 1767225780000, "v": 21.6}
+]'
+```
+
+The server answers once the readings are on disk.
+
+## A first query
+
+The stored points, and the value every 30 seconds:
+
+```sh
+curl 'localhost:8650/recorded?tag=plant%2Farea1%2FTI-101&start=1767225600000&end=1767225780000'
+curl 'localhost:8650/interpolated?tag=plant%2Farea1%2FTI-101&start=1767225600000&end=1767225780000&interval=30000'
+```
+
+```json
+[{"t":1767225600000,"v":20.0,"q":0},{"t":1767225720000,"v":22.1,"q":0},{"t":1767225780000,"v":21.6,"q":0}]
+[{"t":1767225600000,"v":20.0,"q":0},{"t":1767225630000,"v":20.525,"q":0},{"t":1767225660000,"v":21.05,"q":0},...]
+```
+
+The reading of 21.0 was not stored: the line from 20.0 to 22.1 passes within 0.5 of it, so reading the tag at that time gives 21.05. That is the error bound at work; a tag whose every reading must be kept uses the `lossless` codec. `q` is each point's [quality](quality.md), 0 for Good.
+
+From here:
+
+- [Running the server](server.md): the other queries (snapshot, plot values, time-weighted averages), tokens and HTTPS.
+- [SQL](sql.md): the same queries in SQL, from Python or a JDBC client such as DBeaver.
+- [MQTT connector](mqtt.md) and [OPC UA connector](opcua.md): readings from a broker or a PLC instead of `curl`.
+- [Tags and compression](tags.md): choosing each tag's codec and error bound.
 
 ## Measure compression on your data
 
 Export one tag's history to a CSV file with one reading per line, either `timestamp,value` (integer timestamps, in any unit, strictly increasing) or just `value`. A header line is skipped, and commas, semicolons or tabs all work as separators.
 
 ```sh
-cargo run --release -p vajradb-cli -- bench my-tag.csv
+vajradb-cli bench my-tag.csv
 ```
 
 The output lists, for error bounds from 0.1% to 5% of the series' value range, how many points each codec keeps and the size on disk in bytes per input point:

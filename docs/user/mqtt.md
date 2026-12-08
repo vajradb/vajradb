@@ -30,22 +30,7 @@ It prints `subscribed on HOST:PORT` each time it has connected and subscribed, a
 
 ### As a systemd service
 
-```ini
-[Unit]
-Description=VajraDB MQTT connector
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-ExecStart=/usr/local/bin/vajradb-mqtt --broker 127.0.0.1:1883 --server http://127.0.0.1:8650 \
-  --topic plant/# --topic spBv1.0/# --buffer /var/lib/vajradb-mqtt
-Restart=on-failure
-
-[Install]
-WantedBy=multi-user.target
-```
-
-`systemctl stop` sends SIGTERM; the connector stops within a second or so, with nothing lost, and systemd reports a clean stop. It does not wait for the server: what the server has not taken stays in the buffer for the next start. Running as a Windows service is planned.
+See [Install](install.md#as-systemd-services) for the unit file. `systemctl stop` sends SIGTERM; the connector stops within a second or so, with nothing lost, and systemd reports a clean stop. It does not wait for the server: what the server has not taken stays in the buffer for the next start. Running as a Windows service is planned.
 
 To keep the password and the token out of the unit file, put them in files readable by the service's user only and name them with `--password-file` and `--token-file`, or set the variables with systemd's `LoadCredential=` or an `EnvironmentFile=`.
 

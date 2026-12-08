@@ -34,13 +34,13 @@ The library's modules (`crates/vajradb/src`):
 
 The docs are an [mdBook](https://rust-lang.github.io/mdBook/) built from `docs/` (`mdbook serve` to read them locally).
 
-- [User guide](docs/introduction.md): getting started, running the server, SQL, the MQTT and OPC UA connectors, the command-line tool, tags and compression, quality codes, data on disk
+- [User guide](docs/introduction.md): install, getting started, running the server, SQL, the MQTT and OPC UA connectors, the command-line tool, tags and compression, quality codes, data on disk
 - [Design](docs/design.md): data model, storage, queries, deployment, internal subsystems and scope
 - [Compression](docs/compression.md): the codecs and their error bound, numbers on public datasets, lossless storage, quality codes and open questions
 
 ## Install
 
-From 0.1.0, each [release](https://github.com/vajradb/vajradb/releases) has the four binaries for Linux x86_64 and aarch64, with SHA-256 checksums, and the server as a container image (see [Running the server](docs/user/server.md#in-a-container)):
+From 0.1.0, each [release](https://github.com/vajradb/vajradb/releases) has the four binaries for Linux x86_64 and aarch64, with SHA-256 checksums, and the server as a container image. See [Install](docs/user/install.md) for checking a download, running the server and connectors as systemd services, and building from source, then [Getting started](docs/user/getting-started.md) for a first tag and query.
 
 ```sh
 docker run -p 127.0.0.1:8650:8650 -v vajradb-data:/data ghcr.io/vajradb/vajradb

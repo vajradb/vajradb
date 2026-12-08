@@ -18,13 +18,14 @@ VajraDB is early. What exists today is a Rust library, the historian server buil
 | MQTT connector (Unified Namespace topics, Sparkplug B) | Built |
 | OPC UA connector (subscriptions, security None) | Built |
 | Store-and-forward buffering in the connectors | Built |
-| SQL over Arrow Flight SQL, command-line tool | Planned |
+| SQL over Arrow Flight SQL, command-line tool | Built |
 
 Nothing here is ready to store real plant data yet. This guide describes what works now and marks what is planned.
 
 ## Where to go next
 
-- [Getting started](user/getting-started.md): build VajraDB and measure compression on your own data.
+- [Install](user/install.md): from a release, as systemd services, as a container, or from source.
+- [Getting started](user/getting-started.md): a first tag, its first readings and a first query, then compression measured on your own data.
 - [Running the server](user/server.md): start the historian, write readings and query them over HTTP.
 - [MQTT connector](user/mqtt.md): store readings published to an MQTT broker, as plain Unified Namespace topics or Sparkplug B.
 - [OPC UA connector](user/opcua.md): store the values of nodes on an OPC UA server, with their status codes.

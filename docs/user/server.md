@@ -25,20 +25,7 @@ Without `--tokens` the API has no authentication, so the default address only ac
 
 ### As a systemd service
 
-```ini
-[Unit]
-Description=VajraDB historian
-After=network.target
-
-[Service]
-ExecStart=/usr/local/bin/vajradb-server --dir /var/lib/vajradb
-Restart=on-failure
-
-[Install]
-WantedBy=multi-user.target
-```
-
-Running as a Windows service is planned.
+See [Install](install.md#as-systemd-services) for the unit file. Running as a Windows service is planned.
 
 ### In a container
 

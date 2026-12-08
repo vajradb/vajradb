@@ -29,22 +29,7 @@ To the VajraDB server it connects as the MQTT connector does: over HTTPS with a 
 
 ### As a systemd service
 
-```ini
-[Unit]
-Description=VajraDB OPC UA connector
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-ExecStart=/usr/local/bin/vajradb-opcua --endpoint opc.tcp://plc1:4840/ \
-  --nodes /etc/vajradb/nodes.tsv --server http://127.0.0.1:8650 --buffer /var/lib/vajradb-opcua
-Restart=on-failure
-
-[Install]
-WantedBy=multi-user.target
-```
-
-`systemctl stop` sends SIGTERM; the connector stops within a second or so, with nothing it has taken lost, and systemd reports a clean stop. Running as a Windows service is planned.
+See [Install](install.md#as-systemd-services) for the unit file. `systemctl stop` sends SIGTERM; the connector stops within a second or so, with nothing it has taken lost, and systemd reports a clean stop. Running as a Windows service is planned.
 
 ## Nodes
 

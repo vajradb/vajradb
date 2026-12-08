@@ -1,0 +1,123 @@
+# Install
+
+VajraDB is four programs: the historian server `vajradb-server`, the connectors `vajradb-mqtt` and `vajradb-opcua`, and the command-line tool `vajradb-cli`. Each [release](https://github.com/vajradb/vajradb/releases) has them built for Linux on x86_64 and aarch64, and the server as a container image. Or build them from source.
+
+Windows is planned, with the server and connectors as Windows services.
+
+## From a release
+
+Each release has, per target, a `vajradb-VERSION-TARGET.tar.gz` holding the four programs, and its SHA-256 checksum in a `.sha256` file. The targets are `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu` (64-bit ARM, such as a Raspberry Pi 4 or 5 or most edge gateways). They need glibc 2.35 or newer: Ubuntu 22.04, Debian 12, Fedora 36 or newer. On an older system (RHEL 9 and its rebuilds have 2.34), use the [container image](#container-image) or [build from source](#from-source).
+
+```sh
+VERSION=0.1.0
+TARGET=$(uname -m)-unknown-linux-gnu
+curl -LO https://github.com/vajradb/vajradb/releases/download/v$VERSION/vajradb-$VERSION-$TARGET.tar.gz
+curl -LO https://github.com/vajradb/vajradb/releases/download/v$VERSION/vajradb-$VERSION-$TARGET.tar.gz.sha256
+sha256sum -c vajradb-$VERSION-$TARGET.tar.gz.sha256
+tar xzf vajradb-$VERSION-$TARGET.tar.gz
+sudo install -m 755 vajradb-$VERSION-$TARGET/vajradb-* /usr/local/bin/
+vajradb-server --help
+```
+
+`sha256sum -c` must print `OK`; if it does not, the download is damaged or not the one released, so do not install it. Install only the programs a machine needs: an edge gateway may run only a connector, the historian machine only the server and the tool.
+
+To upgrade, stop the services, install the new programs the same way and start them again. Within 0.x, a release that changes the programs' options, the HTTP API or the data directory says so in its notes ([versioning](../design.md#versioning)).
+
+## As systemd services
+
+Run each program as its own system user, with its directory under `/var/lib` made by systemd (`StateDirectory=`). Make the user once:
+
+```sh
+sudo useradd --system --no-create-home --shell /usr/sbin/nologin vajradb
+```
+
+Then put the server's unit in `/etc/systemd/system/vajradb.service`:
+
+```ini
+[Unit]
+Description=VajraDB historian
+After=network.target
+
+[Service]
+User=vajradb
+StateDirectory=vajradb
+ExecStart=/usr/local/bin/vajradb-server --dir /var/lib/vajradb
+Restart=on-failure
+# SIGTERM makes it seal before it exits; give a large seal time to finish.
+TimeoutStopSec=120
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl enable --now vajradb
+journalctl -u vajradb    # "listening on 127.0.0.1:8650"
+```
+
+The connectors go in units of their own, on the machine with the server or next to the broker or PLC, each with its own buffer directory. The MQTT connector, `/etc/systemd/system/vajradb-mqtt.service`:
+
+```ini
+[Unit]
+Description=VajraDB MQTT connector
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=vajradb
+StateDirectory=vajradb-mqtt
+ExecStart=/usr/local/bin/vajradb-mqtt --broker 127.0.0.1:1883 --server http://127.0.0.1:8650 \
+  --topic plant/# --topic spBv1.0/# --buffer /var/lib/vajradb-mqtt
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+```
+
+The OPC UA connector, `/etc/systemd/system/vajradb-opcua.service`, with its [node list](opcua.md#nodes) in `/etc/vajradb/nodes.tsv`:
+
+```ini
+[Unit]
+Description=VajraDB OPC UA connector
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=vajradb
+StateDirectory=vajradb-opcua
+ExecStart=/usr/local/bin/vajradb-opcua --endpoint opc.tcp://plc1:4840/ \
+  --nodes /etc/vajradb/nodes.tsv --server http://127.0.0.1:8650 --buffer /var/lib/vajradb-opcua
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Enable them as the server: `sudo systemctl enable --now vajradb-mqtt`. A connector need not start after the server: until the server answers, it keeps readings in its buffer.
+
+These run without authentication, on `127.0.0.1` only. Before the server listens on any other address, give it tokens and a certificate ([Authentication and TLS](server.md#authentication-and-tls)): add `--tokens`, `--tls-cert` and `--tls-key` to its `ExecStart`, and `--server https://...`, `--server-ca` and `--token-file` to each connector's. Keep the token and key files readable by the `vajradb` user only (`chown vajradb: FILE; chmod 600 FILE`), never in the unit file.
+
+## Container image
+
+Each release publishes the server as `ghcr.io/vajradb/vajradb`, for x86_64 and aarch64, tagged with the version and `latest`:
+
+```sh
+docker run -d --name vajradb -p 127.0.0.1:8650:8650 -v vajradb-data:/data ghcr.io/vajradb/vajradb:0.1.0
+```
+
+See [In a container](server.md#in-a-container) for tokens and TLS in a container. The connectors have no image yet; run them from the release archive.
+
+## From source
+
+You need a recent stable Rust toolchain ([rustup.rs](https://rustup.rs)), a C compiler and libclang (`build-essential libclang-dev` on Debian and Ubuntu, `gcc clang-devel` on Fedora):
+
+```sh
+git clone https://github.com/vajradb/vajradb
+cd vajradb
+git checkout v0.1.0     # a release; leave it out for the latest code
+cargo build --release
+sudo install -m 755 target/release/vajradb-{server,mqtt,opcua,cli} /usr/local/bin/
+```
+
+`cargo test` runs the tests, which start servers, brokers and connectors on local ports. See [CONTRIBUTING.md](https://github.com/vajradb/vajradb/blob/main/CONTRIBUTING.md) to work on VajraDB itself.

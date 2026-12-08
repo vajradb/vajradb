@@ -4,6 +4,7 @@
 
 # User guide
 
+- [Install](user/install.md)
 - [Getting started](user/getting-started.md)
 - [Running the server](user/server.md)
 - [SQL](user/sql.md)
