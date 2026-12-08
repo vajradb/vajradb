@@ -658,7 +658,7 @@ impl TableFunctionImpl for Function {
 /// point's value is null here, where the HTTP API gives it as stored).
 fn query(db: &Db, kind: Kind, tag: &str, start: i64, end: i64, x: i64) -> Result<MemTable> {
     let fail = |message: String| DataFusionError::Plan(message);
-    let series = |db| api::series(db, tag).map_err(|e| fail(e.1));
+    let series = |db| api::series(db, tag, start, end).map_err(|e| fail(e.1));
     match kind {
         Kind::Recorded => table(
             points_schema(),

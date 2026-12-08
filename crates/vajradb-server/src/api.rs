@@ -181,14 +181,22 @@ struct RangeQuery {
     intervals: Option<i64>,
 }
 
-/// `tag`'s history; 404 if the catalog doesn't have it.
-pub(crate) fn series(db: &Db, tag: &str) -> Answer<Series> {
+/// `tag`'s history around `start..=end` (see [`Series::of`]); 404 if the catalog doesn't
+/// have it.
+pub(crate) fn series(db: &Db, tag: &str, start: i64, end: i64) -> Answer<Series> {
     let settings = db.catalog.read().unwrap().get(tag);
     let settings =
         settings.ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("no tag {tag:?}")))?;
     let store = db.store.lock().unwrap();
-    Series::of(&store.archive, &store.snapshot, tag, settings.codec)
-        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+    Series::of(
+        &store.archive,
+        &store.snapshot,
+        tag,
+        settings.codec,
+        start,
+        end,
+    )
+    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
 async fn current(State(db): State<Arc<Db>>, Query(q): Query<TagQuery>) -> Answer<Json<Out>> {
@@ -206,7 +214,7 @@ async fn recorded(
     Query(q): Query<RangeQuery>,
 ) -> Answer<Json<Vec<Out>>> {
     blocking(db, move |db| {
-        let s = series(db, &q.tag)?;
+        let s = series(db, &q.tag, q.start, q.end)?;
         Ok(Json(
             s.recorded(q.start, q.end)
                 .into_iter()
@@ -232,7 +240,7 @@ async fn interpolated(
         )));
     }
     blocking(db, move |db| {
-        let s = series(db, &q.tag)?;
+        let s = series(db, &q.tag, q.start, q.end)?;
         let values = s.interpolated(q.start, q.end, interval);
         Ok(Json(
             values
@@ -254,7 +262,7 @@ async fn plot(State(db): State<Arc<Db>>, Query(q): Query<RangeQuery>) -> Answer<
         .filter(|i| (1..=MAX_VALUES / 4).contains(i))
         .ok_or_else(|| bad_request(format!("intervals must be from 1 to {}", MAX_VALUES / 4)))?;
     blocking(db, move |db| {
-        let s = series(db, &q.tag)?;
+        let s = series(db, &q.tag, q.start, q.end)?;
         Ok(Json(
             s.plot(q.start, q.end, intervals as usize)
                 .into_iter()
@@ -279,7 +287,8 @@ async fn time_weighted(
     Query(q): Query<RangeQuery>,
 ) -> Answer<Json<TimeWeighted>> {
     blocking(db, move |db| {
-        let (integral, duration) = series(db, &q.tag)?.time_weighted(q.start, q.end);
+        let (integral, duration) =
+            series(db, &q.tag, q.start, q.end)?.time_weighted(q.start, q.end);
         Ok(Json(TimeWeighted {
             average: (duration > 0).then(|| integral / duration as f64),
             integral,

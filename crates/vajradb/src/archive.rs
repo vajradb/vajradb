@@ -211,22 +211,48 @@ impl Archive {
 
     /// Every stored point of `tag` that was not late, in time order, and the quality of each.
     pub fn read(&self, tag: &str) -> Result<(Vec<Point>, Vec<Quality>)> {
-        self.read_files(self.index.get(tag))
+        self.read_files(self.index.get(tag).map_or(&[][..], |f| &f[..]))
     }
 
-    /// `tag`'s late blocks in the order written, each in time order, and the quality of
-    /// each point.
-    pub fn read_late(&self, tag: &str) -> Result<(Vec<Point>, Vec<Quality>)> {
-        self.read_files(self.late.get(tag))
+    /// `tag`'s stored points that were not late, in time order, and the quality of each, from
+    /// the data files whose blocks overlap `start..=end` and the nearest file either side: so
+    /// every point from `start` to `end`, the last point before `start` and the first after
+    /// `end` (where there are such points), and possibly more around them. Other files are
+    /// not opened.
+    pub fn read_around(
+        &self,
+        tag: &str,
+        start: i64,
+        end: i64,
+    ) -> Result<(Vec<Point>, Vec<Quality>)> {
+        let files = self.index.get(tag).map_or(&[][..], |f| &f[..]);
+        // A tag's blocks follow one another in time: seals are in order, late points apart.
+        let a = files
+            .partition_point(|(_, s)| s.last.0.0 < start)
+            .saturating_sub(1);
+        let b = (files.partition_point(|(_, s)| s.first.0.0 <= end) + 1).min(files.len());
+        self.read_files(files.get(a..b).unwrap_or_default())
+    }
+
+    /// `tag`'s late blocks that hold a point from `start` to `end`, in the order written, each
+    /// in time order (with any of its points outside the range), and the quality of each
+    /// point. Other late files are not opened.
+    pub fn read_late(&self, tag: &str, start: i64, end: i64) -> Result<(Vec<Point>, Vec<Quality>)> {
+        let files: Vec<_> = self
+            .late
+            .get(tag)
+            .into_iter()
+            .flatten()
+            .filter(|(_, s)| s.first.0.0 <= end && s.last.0.0 >= start)
+            .cloned()
+            .collect();
+        self.read_files(&files)
     }
 
     // ponytail: reads each whole data file; read only the tag's rows once files get large.
-    fn read_files(
-        &self,
-        files: Option<&Vec<(String, Summary)>>,
-    ) -> Result<(Vec<Point>, Vec<Quality>)> {
+    fn read_files(&self, files: &[(String, Summary)]) -> Result<(Vec<Point>, Vec<Quality>)> {
         let (mut points, mut quality) = (Vec::new(), Vec::new());
-        for (file, s) in files.into_iter().flatten() {
+        for (file, s) in files {
             let (f, _) = Format::of(file).ok_or("archive file of unknown format")?;
             let batch = f.read(fs::read(self.dir.join(file))?)?;
             let batch = batch.slice(s.offset, s.count);
@@ -794,7 +820,7 @@ mod tests {
         }
         // Reading either form, late point merged in, meets the tag's bound at every time.
         for tag in tags {
-            let s = Series::of(&archive, &snapshot, tag, Codec::SwingingDoor).unwrap();
+            let s = Series::of(&archive, &snapshot, tag, Codec::SwingingDoor, 0, 1999).unwrap();
             for t in 0..2000 {
                 let (v, q) = s.at(t).unwrap();
                 if is_bad(quality(t)) {

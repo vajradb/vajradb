@@ -677,7 +677,7 @@ impl Source {
                     .get(tag)
                     .ok_or_else(|| format!("no tag {tag:?}"))?
                     .codec;
-                let s = Series::of(&d.archive, &d.snapshot, tag, codec)?;
+                let s = Series::of(&d.archive, &d.snapshot, tag, codec, i64::MIN, i64::MAX)?;
                 for (p, q) in s.points.chunks(page).zip(s.quality.chunks(page)) {
                     let rows: Vec<_> = p.iter().copied().zip(q.iter().copied()).collect();
                     f(&rows)?;

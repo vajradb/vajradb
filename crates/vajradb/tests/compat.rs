@@ -208,7 +208,8 @@ fn a_0_1_data_directory_opens() {
             snapshot.seal(|blocks| archive.write(blocks)).unwrap();
         }
         for (tag, settings) in TAGS {
-            let series = Series::of(&archive, &snapshot, tag, settings.codec).unwrap();
+            let series =
+                Series::of(&archive, &snapshot, tag, settings.codec, i64::MIN, i64::MAX).unwrap();
             let of_tag = |r: &[Reading]| -> Vec<Reading> {
                 r.iter().filter(|r| r.0 == tag).copied().collect()
             };

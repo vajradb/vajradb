@@ -32,14 +32,30 @@ pub struct Series {
 }
 
 impl Series {
-    /// `tag`'s history, stored with `codec`: its sealed points, then its unsealed ones, with
-    /// its late points merged in. The newest stretch, from the last point made final to the
-    /// current value, is still open, so the error bound holds there only once it is sealed.
-    // ponytail: reads the tag's whole history; read only the files overlapping the range
-    // (their summaries give first and last) once histories get long.
-    pub fn of(archive: &Archive, snapshot: &Snapshot, tag: &str, codec: Codec) -> Result<Series> {
-        let (mut points, mut quality) = archive.read(tag)?;
-        let sealed = points.last().map(|p| p.0);
+    /// `tag`'s history around `start..=end`, stored with `codec`: its sealed points, then its
+    /// unsealed ones, with its late points merged in. The newest stretch, from the last point
+    /// made final to the current value, is still open, so the error bound holds there only
+    /// once it is sealed.
+    ///
+    /// The series holds every point from `start` to `end`, the last point before `start` and
+    /// the first after `end` (where the whole history has such points), exactly as the whole
+    /// history ([`i64::MIN`] to [`i64::MAX`]) holds them, and no point that the whole history
+    /// does not hold. So [`Series::recorded`], [`Series::interpolated`], [`Series::plot`],
+    /// [`Series::time_weighted`] and [`Series::at`] answer within `start..=end` exactly as on
+    /// the whole history. Only the archive files that can hold such points are read: those
+    /// whose blocks overlap the range and the nearest either side, and the late files with a
+    /// point between those nearest points.
+    pub fn of(
+        archive: &Archive,
+        snapshot: &Snapshot,
+        tag: &str,
+        codec: Codec,
+        start: i64,
+        end: i64,
+    ) -> Result<Series> {
+        let end = end.max(start);
+        let (mut points, mut quality) = archive.read_around(tag, start, end)?;
+        let sealed = archive.summaries(tag).last().map(|s| s.last.0.0);
         let (p, q) = snapshot.unsealed(tag);
         for (p, q) in p.into_iter().zip(q) {
             // The current value can be the last sealed point as well.
@@ -53,10 +69,33 @@ impl Series {
             quality,
             hold: codec == Codec::Deadband,
         };
-        let (p, q) = archive.read_late(tag)?;
+        // The stored points nearest outside the range, `a` before and `b` after, are kept or
+        // replaced by a late point at their time, so the merged history has a point at each:
+        // only what lies from `a` to `b` is needed, and only late points from `a - 1` to
+        // `b + 1` change it (with their brackets). Without `a`, every late point before the
+        // range counts, but no bracket can fall there.
+        let before = series.points.partition_point(|p| p.0 < start);
+        let a = before.checked_sub(1).map(|i| series.points[i].0);
+        let b = series
+            .points
+            .get(series.points.partition_point(|p| p.0 <= end))
+            .map(|p| p.0);
+        let lo = a.map_or(i64::MIN, |a| a - 1); // a < start, so a - 1 doesn't overflow
+        let hi = b.map_or(i64::MAX, |b| b.saturating_add(1));
+        let (p, q) = archive.read_late(tag, lo, hi)?;
         let mut late: Vec<_> = p.into_iter().zip(q).collect();
         late.extend(snapshot.late(tag));
+        late.retain(|(p, _)| (lo..=hi).contains(&p.0));
         series.merge(late, codec != Codec::Lossless);
+        // Beyond `a` and `b` the stored points read may be missing some, so the merge may
+        // differ from the whole history's there: drop it.
+        let (lo, hi) = (a.unwrap_or(i64::MIN), b.unwrap_or(i64::MAX));
+        let i = series.points.partition_point(|p| p.0 < lo);
+        let j = series.points.partition_point(|p| p.0 <= hi);
+        series.points.truncate(j);
+        series.quality.truncate(j);
+        series.points.drain(..i);
+        series.quality.drain(..i);
         Ok(series)
     }
 
@@ -352,7 +391,15 @@ mod tests {
 
         let (snapshot, archive) = open(); // a restart
         for tag in tags {
-            let s = Series::of(&archive, &snapshot, tag, settings(tag).unwrap().codec).unwrap();
+            let s = Series::of(
+                &archive,
+                &snapshot,
+                tag,
+                settings(tag).unwrap().codec,
+                0,
+                2999,
+            )
+            .unwrap();
             assert!(
                 s.points.windows(2).all(|w| w[0].0 < w[1].0),
                 "{tag}: in order"
@@ -372,6 +419,141 @@ mod tests {
                 assert_eq!(s.points.len(), 3000, "lossless: no points added");
             }
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Every query a range reads, as text so that values compare bit for bit.
+    fn answers(s: &Series, start: i64, end: i64) -> String {
+        let interval = ((end as i128 - start as i128) / 50).clamp(1, i64::MAX as i128) as i64;
+        format!(
+            "{:?} {:?} {:?} {:?}",
+            s.recorded(start, end),
+            s.plot(start, end, 7),
+            s.time_weighted(start, end),
+            (start <= end).then(|| (s.interpolated(start, end, interval), s.at(start), s.at(end))),
+        )
+    }
+
+    #[test]
+    fn range_reads_answer_as_the_whole_history() {
+        use crate::file::Format;
+        let dir = std::env::temp_dir().join(format!("vajradb-query-range-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tags = ["door", "band", "exact"];
+        let (adir, sdir) = (dir.join("archive"), dir.join("snapshot"));
+        let open = || {
+            let a = Archive::open(&adir, Format::Vortex).unwrap();
+            let sealed = tags
+                .into_iter()
+                .filter_map(|t| Some((t.to_string(), a.summaries(t).last()?.last)));
+            (Snapshot::open(&sdir, settings, sealed).unwrap(), a)
+        };
+        let (mut snapshot, mut archive) = open();
+        let write = |s: &mut Snapshot, t: i64, q: Quality| {
+            s.write(&tags.map(|tag| (tag, (t, reading(t)), q))).unwrap();
+        };
+        // Twelve seals, each of times k * 1000 to k * 1000 + 699, a gap after each; a Bad
+        // stretch in block 3. After each seal, late points two blocks back: inside the block,
+        // one Bad, and in the gap after it; and one before all data.
+        for k in 0..12 {
+            for t in k * 1000..k * 1000 + 700 {
+                let q = if (3300..3400).contains(&t) { BAD } else { GOOD };
+                write(&mut snapshot, t, q);
+            }
+            snapshot.seal(|b| archive.write(b)).unwrap();
+            if k >= 2 {
+                let base = (k - 2) * 1000;
+                for t in [base + 123, base + 124, base + 126, base + 850] {
+                    write(&mut snapshot, t, GOOD);
+                }
+                write(&mut snapshot, base + 400, BAD);
+            }
+            if k == 1 {
+                write(&mut snapshot, -50, GOOD);
+            }
+        }
+        // Unsealed: on-time points, and late points in the snapshot.
+        for t in 12_000..12_300 {
+            write(&mut snapshot, t, GOOD);
+        }
+        for t in [10_123, 11_850, 12_100] {
+            write(&mut snapshot, t, UNCERTAIN);
+        }
+
+        // Ranges: before all data, around the point before it, after all data, between two
+        // files, around late points and the Bad stretch, empty, then random ones.
+        let mut ranges = vec![
+            (-1000, -100),
+            (-100, -10),
+            (-49, 0),
+            (13_000, 14_000),
+            (12_299, 12_299),
+            (750, 950),
+            (760, 840),
+            (851, 999),
+            (3290, 3410),
+            (5120, 5127),
+            (6850, 6850),
+            (12_050, 12_150),
+            (500, 400),
+            (i64::MIN, i64::MAX),
+        ];
+        let mut x: u64 = 1;
+        for _ in 0..100 {
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let start = (x >> 33) as i64 % 15_000 - 1500;
+            let len = (x >> 13) as i64 % 3000;
+            ranges.push((start, start + len % (1 + len % 50 * 60)));
+        }
+        for (codec, tag) in [Codec::SwingingDoor, Codec::Deadband, Codec::Lossless]
+            .into_iter()
+            .zip(tags)
+        {
+            let whole = Series::of(&archive, &snapshot, tag, codec, i64::MIN, i64::MAX).unwrap();
+            for &(start, end) in &ranges {
+                let s = Series::of(&archive, &snapshot, tag, codec, start, end).unwrap();
+                assert_eq!(
+                    answers(&s, start, end),
+                    answers(&whole, start, end),
+                    "{tag} {start}..={end}"
+                );
+            }
+        }
+
+        // Files outside a range are not opened: remove every data file (data and late) whose
+        // points all lie outside blocks 4 to 6, and the range in block 5 still answers.
+        let expected: Vec<String> = tags
+            .iter()
+            .map(|&tag| {
+                let codec = settings(tag).unwrap().codec;
+                let whole = Series::of(&archive, &snapshot, tag, codec, i64::MIN, i64::MAX);
+                answers(&whole.unwrap(), 5100, 5200)
+            })
+            .collect();
+        let mut removed = 0;
+        for e in std::fs::read_dir(&adir).unwrap() {
+            let path = e.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if name.contains(".summary.") {
+                continue; // the archive still knows the file
+            }
+            let batch = Format::Vortex.read(std::fs::read(&path).unwrap()).unwrap();
+            let t = crate::file::column::<arrow_array::Int64Array>(&batch, "t").unwrap();
+            if t.values().iter().all(|t| !(4000..7000).contains(t)) {
+                std::fs::remove_file(&path).unwrap();
+                removed += 1;
+            }
+        }
+        assert!(removed >= 15, "{removed} files removed");
+        let archive = Archive::open(&adir, Format::Vortex).unwrap();
+        for (tag, expected) in tags.iter().zip(expected) {
+            let codec = settings(tag).unwrap().codec;
+            let s = Series::of(&archive, &snapshot, tag, codec, 5100, 5200).unwrap();
+            assert_eq!(answers(&s, 5100, 5200), expected, "{tag}");
+        }
+        assert!(Series::of(&archive, &snapshot, "door", Codec::SwingingDoor, 0, 99).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
