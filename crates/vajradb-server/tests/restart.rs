@@ -127,9 +127,7 @@ fn points_survive_a_kill_and_a_seal() {
             .collect();
         server.ok("POST", "/points", &Value::from(points).to_string());
     }
-    // Rejected: a point not after the tag's current one, and a tag not in the catalog.
-    let late = json!([{"tag": DOOR, "t": 5, "v": 1.0}]).to_string();
-    assert_eq!(server.send("POST", "/points", &late).0, 400);
+    // Rejected: a tag not in the catalog.
     let unknown = json!([{"tag": "nope", "t": 5, "v": 1.0}]).to_string();
     assert_eq!(server.send("POST", "/points", &unknown).0, 400);
     assert_eq!(server.send("GET", "/snapshot?tag=nope", "").0, 404);
@@ -145,13 +143,10 @@ fn points_survive_a_kill_and_a_seal() {
     let archive = std::fs::read_dir(dir.join("archive")).unwrap().count();
     assert_eq!(archive, 2, "one data file and its summary");
     let server = Server::start(&dir);
-    // The current value survives the seal, as stored (within the bound), and still only
-    // later points are taken.
+    // The current value survives the seal, as stored (within the bound).
     let current: Value = serde_json::from_str(&server.queries(DOOR)[4]).unwrap();
     assert_eq!(current["t"], 1999);
     assert!((current["v"].as_f64().unwrap() - reading(1999)).abs() <= DEV + 1e-9);
-    let late = json!([{"tag": DOOR, "t": 1999, "v": 1.0}]).to_string();
-    assert_eq!(server.send("POST", "/points", &late).0, 400);
     // The lossless tag reads back the same, now from the archive.
     assert_eq!(server.queries(EXACT), before[1]);
     let recorded: Vec<Value> = serde_json::from_str(&server.queries(EXACT)[0]).unwrap();
@@ -159,7 +154,12 @@ fn points_survive_a_kill_and_a_seal() {
     for (t, p) in recorded.iter().enumerate() {
         assert_eq!(p["v"].as_f64().unwrap(), t as f64 * 0.01);
     }
-    // The swinging door tag, sealed, is within its error bound at every reading.
+    // A late point, older than sealed ones, is taken and merged in, and survives a seal.
+    let late = json!([{"tag": DOOR, "t": 500, "v": 42.0}]).to_string();
+    server.ok("POST", "/points", &late);
+    server.stop();
+    let server = Server::start(&dir);
+    // The swinging door tag is within its error bound at every reading, the late one exact.
     let path = format!(
         "/interpolated?tag={}&start=0&end=1999&interval=1",
         DOOR.replace('/', "%2F")
@@ -168,7 +168,11 @@ fn points_survive_a_kill_and_a_seal() {
     assert_eq!(values.len(), 2000);
     for (t, p) in values.iter().enumerate() {
         let v = p["v"].as_f64().unwrap();
-        assert!((v - reading(t as i64)).abs() <= DEV + 1e-9, "t {t}: {v}");
+        if t == 500 {
+            assert_eq!(v, 42.0);
+        } else {
+            assert!((v - reading(t as i64)).abs() <= DEV + 1e-9, "t {t}: {v}");
+        }
     }
     let tags: Vec<Value> = serde_json::from_str(&server.ok("GET", "/tags", "")).unwrap();
     assert_eq!(tags.len(), 2);

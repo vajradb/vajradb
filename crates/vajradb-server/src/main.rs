@@ -320,13 +320,8 @@ fn series(db: &Db, tag: &str) -> Answer<Series> {
     let settings =
         settings.ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("no tag {tag:?}")))?;
     let store = db.store.lock().unwrap();
-    Series::of(
-        &store.archive,
-        &store.snapshot,
-        tag,
-        settings.codec == Codec::Deadband,
-    )
-    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+    Series::of(&store.archive, &store.snapshot, tag, settings.codec)
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
 async fn current(State(db): State<Arc<Db>>, Query(q): Query<TagQuery>) -> Answer<Json<Out>> {

@@ -62,7 +62,8 @@ curl -X POST localhost:8650/points -H 'Content-Type: application/json' -d '[
 - `t` is a whole number in any unit (seconds, milliseconds, ...); use the same unit for every tag.
 - `q` is the [quality code](quality.md), 0 (Good) if left out.
 - The answer, `204 No Content`, comes once the batch is on disk.
-- Each reading must be later than its tag's last one (late data is planned). If any reading in a batch is rejected (unknown tag, not later, a value that is not a number), the whole batch is rejected with `400` and a message, and nothing is stored.
+- Readings may come in any order. One not later than its tag's last reading is **late**: it is stored exactly (not compressed) and merged in when the tag is read, older than sealed readings or not. A late reading at a time that already has one replaces it; of two at one time, the last written wins.
+- If any reading in a batch is rejected (unknown tag, a value that is not a number), the whole batch is rejected with `400` and a message, and nothing is stored.
 - JSON cannot express NaN or infinity, so such values cannot be sent over this API.
 
 ## Queries
@@ -86,5 +87,6 @@ How values are read:
 - **Between stored points** a value is interpolated linearly, or held from the earlier point for a `deadband` tag. Every value read this way is within the tag's `dev` of the reading at that time, except in the newest stretch, from the last point the codec has fixed to the current value, which is still open until the next seal.
 - **Quality.** A value read between two points has the worse of their qualities (for a held value, the earlier point's). Where that is Bad, `v` is `null` and the time counts in no average. Outside the stored points both `v` and `q` are `null`.
 - **Recorded and plot** return points as stored: for a Bad stretch of a tag that is not lossless, that is the stretch's first point with value 0.
+- **Late readings** read back exactly. For a tag that is not lossless, each also brings two points one time unit either side, holding the values read there before it arrived, so that no other reading moves.
 - **Snapshot** is the last reading received. After a restart, for a tag whose readings have all been sealed, it is the last point as stored: within `dev` of the reading.
 - A query returns at most 1,000,000 values.

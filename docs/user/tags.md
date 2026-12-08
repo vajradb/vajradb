@@ -4,7 +4,7 @@
 
 A tag is one measured or computed quantity: a temperature, a flow, a valve position, a setpoint. VajraDB stores one series per tag: each reading's timestamp, value and [quality](quality.md).
 
-Timestamps are whole numbers in whatever unit you choose (seconds, milliseconds). Within a tag they must strictly increase; late and out-of-order readings are rejected for now and will be merged in later.
+Timestamps are whole numbers in whatever unit you choose (seconds, milliseconds). Readings may arrive late or out of order, for example when a connector catches up after an outage: VajraDB stores them exactly and merges them in when the tag is read, without moving the values around them (see [Running the server](server.md)). A reading at a time that already has one replaces it.
 
 ## The error bound
 

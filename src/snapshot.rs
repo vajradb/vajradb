@@ -11,6 +11,10 @@
 //! the log only once the archive has stored them. A crash between the two replays the log, so
 //! the archive must accept a block it already has.
 //!
+//! A point not after its tag's current value is late: it is logged like any other, kept
+//! exactly and apart, and sealed into a block of its own, which readers merge in
+//! ([`crate::query::Series::of`]).
+//!
 //! Every point carries a [`Quality`]. A tag's codec runs separately on each stretch of equal
 //! quality, so no segment crosses a change and the bound holds within every stretch. Of a Bad
 //! stretch, a tag that is not lossless stores only the first point and a point at each change
@@ -44,12 +48,15 @@ pub fn is_bad(q: Quality) -> bool {
 
 /// A sealed block: one tag's stored points, on the grid `step` (0 for lossless), and the
 /// quality of each. `hold` says how the points are read: each value held until the next
-/// ([`crate::codec::hold`], step tags) or linear interpolation between them.
+/// ([`crate::codec::hold`], step tags) or linear interpolation between them. A `late` block
+/// holds the tag's late points since the last seal, exactly (`step` 0), one per timestamp
+/// (the last written), in time order.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Block {
     pub tag: String,
     pub step: f64,
     pub hold: bool,
+    pub late: bool,
     pub points: Vec<Point>,
     pub quality: Vec<Quality>,
 }
@@ -114,6 +121,8 @@ struct Tag {
     kept_quality: Vec<Quality>,
     /// The last point written, sealed or not.
     current: (Point, Quality),
+    /// Late points since the last seal, as written.
+    late: Vec<(Point, Quality)>,
 }
 
 /// Looks up a tag's settings in the catalog.
@@ -159,21 +168,13 @@ impl Snapshot {
         Ok(snapshot)
     }
 
-    /// Writes a batch of points, each with its quality, and returns once it is on disk.
-    /// Nothing is written if any point's tag is not in the catalog, or a point is not after
-    /// its tag's current value (late data is not handled yet) or is not finite, unless its
-    /// tag is lossless or the point is Bad.
+    /// Writes a batch of points, each with its quality, and returns once it is on disk. A
+    /// point not after its tag's current value is late (see the module docs). Nothing is
+    /// written if any point's tag is not in the catalog, or a value is not finite, unless
+    /// its tag is lossless or the point is Bad.
     pub fn write(&mut self, points: &[(&str, Point, Quality)]) -> Result<()> {
-        let mut last: HashMap<&str, i64> = HashMap::new();
         let mut payload = Vec::new();
         for &(tag, (t, v), q) in points {
-            let prev = last
-                .get(tag)
-                .copied()
-                .or_else(|| self.tags.get(tag).map(|g| g.current.0.0));
-            if prev.is_some_and(|prev| t <= prev) {
-                return Err(format!("{tag}: timestamp {t} is not after {}", prev.unwrap()).into());
-            }
             let codec = self.settings_of(tag)?.codec;
             if !v.is_finite() && !is_bad(q) && codec != Codec::Lossless {
                 return Err(format!("{tag}: value {v} at {t} is not finite").into());
@@ -184,7 +185,6 @@ impl Snapshot {
             payload.extend(t.to_le_bytes());
             payload.extend(v.to_le_bytes());
             payload.extend(q.to_le_bytes());
-            last.insert(tag, t);
         }
         let len = u32::try_from(payload.len()).map_err(|_| "batch too large")?;
         let mut rec = Vec::with_capacity(12 + payload.len());
@@ -217,6 +217,7 @@ impl Snapshot {
                 kept: Vec::new(),
                 kept_quality: Vec::new(),
                 current: last,
+                late: Vec::new(),
             },
         );
         Ok(())
@@ -242,6 +243,11 @@ impl Snapshot {
         (points, quality)
     }
 
+    /// `tag`'s late points since the last seal, in the order written.
+    pub fn late(&self, tag: &str) -> Vec<(Point, Quality)> {
+        self.tags.get(tag).map_or_else(Vec::new, |g| g.late.clone())
+    }
+
     /// Ends every tag's block and passes the blocks to `archive`. Only if it returns `Ok` is
     /// the log emptied and each tag's codec started afresh; otherwise nothing changes.
     pub fn seal(&mut self, archive: impl FnOnce(Vec<Block>) -> Result<()>) -> Result<()> {
@@ -260,12 +266,27 @@ impl Snapshot {
                     tag: tag.clone(),
                     step,
                     hold: g.settings.codec == Codec::Deadband,
+                    late: false,
                     points,
                     quality,
                 });
             }
+            if !g.late.is_empty() {
+                // One point per timestamp, the last written: newest first, then a stable sort.
+                let mut late: Vec<_> = g.late.iter().rev().copied().collect();
+                late.sort_by_key(|(p, _)| p.0);
+                late.dedup_by_key(|(p, _)| p.0);
+                blocks.push(Block {
+                    tag: tag.clone(),
+                    step: 0.0,
+                    hold: g.settings.codec == Codec::Deadband,
+                    late: true,
+                    points: late.iter().map(|x| x.0).collect(),
+                    quality: late.iter().map(|x| x.1).collect(),
+                });
+            }
         }
-        blocks.sort_by(|a, b| a.tag.cmp(&b.tag));
+        blocks.sort_by(|a, b| (&a.tag, a.late).cmp(&(&b.tag, b.late)));
         archive(blocks)?;
         self.wal.set_len(0)?;
         self.wal.sync_all()?;
@@ -274,6 +295,7 @@ impl Snapshot {
             g.state = State::new(g.settings, g.quality);
             g.kept.clear();
             g.kept_quality.clear();
+            g.late.clear();
         }
         Ok(())
     }
@@ -287,6 +309,7 @@ impl Snapshot {
 
     fn apply(&mut self, tag: &str, p: Point, q: Quality) -> Result<()> {
         let settings = self.settings_of(tag)?;
+        let late = self.tags.get(tag).is_some_and(|g| p.0 <= g.current.0.0);
         let g = self.tags.entry(tag.to_string()).or_insert_with(|| Tag {
             settings,
             state: State::new(settings, q),
@@ -294,7 +317,21 @@ impl Snapshot {
             kept: Vec::new(),
             kept_quality: Vec::new(),
             current: (p, q),
+            late: Vec::new(),
         });
+        if late {
+            // Late. Of a Bad reading only the status is kept, as in a Bad stretch.
+            let v = if is_bad(q) && settings.codec != Codec::Lossless {
+                0.0
+            } else {
+                p.1
+            };
+            g.late.push(((p.0, v), q));
+            if p.0 == g.current.0.0 {
+                g.current = ((p.0, v), q);
+            }
+            return Ok(());
+        }
         if q != g.quality {
             // A quality change ends the stretch: finish its codec and start afresh.
             std::mem::replace(&mut g.state, State::new(settings, q)).finish(&mut g.kept);
@@ -610,17 +647,56 @@ mod tests {
         let mut s = Snapshot::open(&dir, settings).unwrap();
         s.resume("a", ((10, 1.0), GOOD)).unwrap();
         assert_eq!(s.current("a"), Some(((10, 1.0), GOOD)));
-        assert!(s.write(&[("a", (10, 2.0), GOOD)]).is_err()); // not after the sealed point
+        s.write(&[("a", (10, 2.0), GOOD)]).unwrap(); // late: not after the sealed point
+        assert_eq!(s.late("a"), [((10, 2.0), GOOD)]);
         s.write(&[("a", (11, 2.0), GOOD)]).unwrap();
         s.resume("a", ((10, 1.0), GOOD)).unwrap(); // a later point wins
         assert_eq!(s.current("a"), Some(((11, 2.0), GOOD)));
         // Nothing new to seal for a tag that was only resumed.
         s.resume("b", ((5, 1.0), GOOD)).unwrap();
         s.seal(|blocks| {
-            assert_eq!(blocks.iter().map(|b| &b.tag[..]).collect::<Vec<_>>(), ["a"]);
+            let tags: Vec<_> = blocks.iter().map(|b| (&b.tag[..], b.late)).collect();
+            assert_eq!(tags, [("a", false), ("a", true)]);
             Ok(())
         })
         .unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn keeps_late_points_apart_and_seals_the_last_per_time() {
+        let dir = temp_dir("late");
+        let mut s = Snapshot::open(&dir, settings).unwrap();
+        for t in 10..20 {
+            s.write(&[("door", (t, 1.0), GOOD)]).unwrap();
+        }
+        let before = s.unsealed("door");
+        s.write(&[("door", (12, 7.0), GOOD), ("door", (3, 5.0), GOOD)])
+            .unwrap();
+        s.write(&[
+            ("door", (12, 8.0), GOOD),
+            ("door", (15, f64::NAN), 0x8000_0000),
+        ])
+        .unwrap();
+        s.write(&[("door", (19, 9.0), GOOD)]).unwrap(); // at the current time
+        assert_eq!(
+            s.unsealed("door").0[..before.0.len() - 1],
+            before.0[..before.0.len() - 1]
+        );
+        assert_eq!(s.current("door"), Some(((19, 9.0), GOOD)));
+        drop(s);
+        let mut s = Snapshot::open(&dir, settings).unwrap(); // replayed from the log
+        assert_eq!(s.late("door").len(), 5);
+        s.seal(|blocks| {
+            let late = blocks.iter().find(|b| b.late).unwrap();
+            assert_eq!(late.step, 0.0);
+            // Time order, the last written at 12, and a Bad value stored as 0.
+            assert_eq!(late.points, [(3, 5.0), (12, 8.0), (15, 0.0), (19, 9.0)]);
+            assert_eq!(late.quality, [GOOD, GOOD, 0x8000_0000, GOOD]);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(s.late("door"), []);
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -658,21 +734,17 @@ mod tests {
         let dir = temp_dir("reject");
         let mut s = Snapshot::open(&dir, settings).unwrap();
         s.write(&[("door", (5, 1.0), GOOD)]).unwrap();
-        let late = s.write(&[("exact", (1, 1.0), GOOD), ("door", (5, 2.0), GOOD)]);
-        assert!(
-            late.unwrap_err()
-                .to_string()
-                .starts_with("door: timestamp 5")
-        );
-        let nan = s.write(&[("door", (6, f64::NAN), GOOD)]);
-        assert!(nan.is_err());
+        let nan = s.write(&[("exact", (1, 1.0), GOOD), ("door", (6, f64::NAN), GOOD)]);
+        assert!(nan.unwrap_err().to_string().starts_with("door: value NaN"));
         s.write(&[("exact", (6, f64::NAN), GOOD)]).unwrap(); // lossless keeps anything
         assert_eq!(s.current("exact").map(|c| c.0.0), Some(6));
+        assert_eq!(s.unsealed("exact").0.len(), 1);
         // The rejected batches left no trace, in memory or in the log.
         drop(s);
         let s = Snapshot::open(&dir, settings).unwrap();
         assert_eq!(s.unsealed("door").0, vec![(5, 1.0)]);
         assert_eq!(s.unsealed("exact").0.len(), 1);
+        assert_eq!(s.late("exact"), []);
         fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -8,6 +8,8 @@ data/
   snapshot/wal                      recent readings, not yet sealed
   archive/<hash>.vortex             one file per seal, all tags
   archive/<hash>.summary.vortex     per-tag summaries of that file
+  archive/<seq>.late.vortex         late readings of one seal, all tags, with
+  archive/<seq>.late.summary.vortex   their summaries
 ```
 
 ## The write-ahead log
@@ -31,6 +33,8 @@ To keep files small, values are stored as whole numbers and decoded with the tag
 - Otherwise the tag is lossless: if `decimals` is 0 or more, the value is `v / 10^decimals`; if it is -1, `v` holds the raw bits of a 64-bit float.
 
 The summary file also gives, per tag, the first and last reading, the minimum and maximum, and the time-weighted integral with the time it covers.
+
+Readings that arrived late are in the `.late` files, with the same columns, stored exactly (step 0), and numbered in the order written. VajraDB merges them in when it reads a tag.
 
 Files are never modified after they are written, which makes backup a matter of copying them.
 

@@ -22,6 +22,11 @@
 //! renamed, the summary last: a file counts only once its summary exists, and writing the
 //! same blocks again (as the snapshot does after a crash mid-seal) finds them already there.
 //!
+//! Late blocks ([`Block::late`]) go to a file of their own per seal, named by a sequence
+//! number rather than a hash, `<seq>.late.<ext>` with its summary, so their order is known:
+//! of two late points at one time the later written wins. A late file written twice after a
+//! crash mid-seal holds the same points twice, which reads the same.
+//!
 //! Each file's extension names its format, and files are read by it, so one archive can hold
 //! several formats: changing the format for new seals leaves old files readable.
 
@@ -73,6 +78,10 @@ pub struct Archive {
     format: Format,
     /// Per tag: (data file name, summary), in time order.
     index: HashMap<String, Vec<(String, Summary)>>,
+    /// Per tag: (late file name, summary), in the order written.
+    late: HashMap<String, Vec<(String, Summary)>>,
+    /// The sequence number of the next late file.
+    next_late: u64,
 }
 
 impl Archive {
@@ -85,11 +94,13 @@ impl Archive {
             dir: dir.to_path_buf(),
             format,
             index: HashMap::new(),
+            late: HashMap::new(),
+            next_late: 0,
         };
         let mut names: Vec<String> = fs::read_dir(dir)?
             .map(|e| Ok(e?.file_name().to_string_lossy().into_owned()))
             .collect::<Result<_>>()?;
-        names.sort();
+        names.sort(); // late files, with fixed-width numbers, in the order written
         for name in &names {
             let Some((f, stem)) = Format::of(name) else {
                 if name.ends_with(".tmp") {
@@ -100,6 +111,10 @@ impl Archive {
             let ext = f.extension();
             if let Some(stem) = stem.strip_suffix(".summary") {
                 let summaries = read_summaries(f.read(fs::read(dir.join(name))?)?)?;
+                if let Some(seq) = stem.strip_suffix(".late") {
+                    let seq = u64::from_str_radix(seq, 16).map_err(|_| "bad late file name")?;
+                    archive.next_late = archive.next_late.max(seq + 1);
+                }
                 archive.add(&format!("{stem}.{ext}"), summaries);
             } else if !names.contains(&format!("{stem}.summary.{ext}")) {
                 fs::remove_file(dir.join(name))?;
@@ -108,9 +123,16 @@ impl Archive {
         Ok(archive)
     }
 
-    /// Stores the blocks of one seal as a data file and its summary, and returns once both
-    /// are on disk. Writing blocks the archive already has does nothing.
+    /// Stores the blocks of one seal as a data file and its summary, and the late blocks as
+    /// a late file and its summary, and returns once all are on disk. Writing blocks the
+    /// archive already has does nothing, except that late blocks are stored again.
     pub fn write(&mut self, blocks: Vec<Block>) -> Result<()> {
+        let (late, blocks): (Vec<Block>, Vec<Block>) = blocks.into_iter().partition(|b| b.late);
+        if !late.is_empty() {
+            let name = format!("{:016x}.late", self.next_late);
+            self.store(&name, &late)?;
+            self.next_late += 1;
+        }
         if blocks.is_empty() {
             return Ok(());
         }
@@ -122,11 +144,19 @@ impl Archive {
         {
             return Ok(()); // already stored, in whatever format was current then
         }
+        self.store(&name, &blocks)
+    }
+
+    /// Writes `blocks` as data file `name` and its summary, and indexes them.
+    fn store(&mut self, name: &str, blocks: &[Block]) -> Result<()> {
         let (f, ext) = (self.format, self.format.extension());
         let data_name = format!("{name}.{ext}");
-        let (data, summaries) = encode(&blocks);
+        let (data, summaries) = encode(blocks);
         self.put(&data_name, &f.write(&data)?)?;
-        self.put(&stored(f), &f.write(&summary_batch(&summaries))?)?;
+        self.put(
+            &format!("{name}.summary.{ext}"),
+            &f.write(&summary_batch(&summaries))?,
+        )?;
         // The renames are durable once the directory is synced. Windows can't open a
         // directory as a file; NTFS journals renames itself.
         #[cfg(unix)]
@@ -142,11 +172,24 @@ impl Archive {
             .map_or_else(Vec::new, |f| f.iter().map(|(_, s)| s).collect())
     }
 
-    /// Every stored point of `tag`, in time order, and the quality of each.
-    // ponytail: reads each whole data file; read only the tag's rows once files get large.
+    /// Every stored point of `tag` that was not late, in time order, and the quality of each.
     pub fn read(&self, tag: &str) -> Result<(Vec<Point>, Vec<Quality>)> {
+        self.read_files(self.index.get(tag))
+    }
+
+    /// `tag`'s late blocks in the order written, each in time order, and the quality of
+    /// each point.
+    pub fn read_late(&self, tag: &str) -> Result<(Vec<Point>, Vec<Quality>)> {
+        self.read_files(self.late.get(tag))
+    }
+
+    // ponytail: reads each whole data file; read only the tag's rows once files get large.
+    fn read_files(
+        &self,
+        files: Option<&Vec<(String, Summary)>>,
+    ) -> Result<(Vec<Point>, Vec<Quality>)> {
         let (mut points, mut quality) = (Vec::new(), Vec::new());
-        for (file, s) in self.index.get(tag).into_iter().flatten() {
+        for (file, s) in files.into_iter().flatten() {
             let (f, _) = Format::of(file).ok_or("archive file of unknown format")?;
             let batch = f.read(fs::read(self.dir.join(file))?)?;
             let batch = batch.slice(s.offset, s.count);
@@ -160,10 +203,17 @@ impl Archive {
     }
 
     fn add(&mut self, file: &str, summaries: Vec<Summary>) {
+        let late = file.contains(".late.");
         for s in summaries {
-            let files = self.index.entry(s.tag.clone()).or_default();
-            files.push((file.to_string(), s));
-            files.sort_by_key(|(_, s)| s.first.0.0);
+            if late {
+                // Opened in name order, written in sequence: both in the order written.
+                let files = self.late.entry(s.tag.clone()).or_default();
+                files.push((file.to_string(), s));
+            } else {
+                let files = self.index.entry(s.tag.clone()).or_default();
+                files.push((file.to_string(), s));
+                files.sort_by_key(|(_, s)| s.first.0.0);
+            }
         }
     }
 

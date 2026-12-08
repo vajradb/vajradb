@@ -6,8 +6,15 @@
 //! first for a step tag ([`Series::hold`]). An interval between two points has the worse of
 //! their qualities (with `hold`, the first point's); a Bad interval has no value and counts
 //! in no aggregate.
+//!
+//! Late points are merged in as they are read. A late point replaces any stored point at its
+//! time, and is read back exactly. For a tag that is not lossless, merging a point into a
+//! segment would bend the segment and move the values read around it, possibly beyond the
+//! tag's bound, so the old values one time unit either side are stored with it: every other
+//! time reads as before (up to floating-point rounding).
 
 use crate::archive::Archive;
+use crate::catalog::Codec;
 use crate::codec::{self, Point};
 use crate::file::Result;
 use crate::snapshot::{Quality, Snapshot, is_bad};
@@ -25,12 +32,12 @@ pub struct Series {
 }
 
 impl Series {
-    /// `tag`'s history: its sealed points, then its unsealed ones. The newest stretch, from
-    /// the last point made final to the current value, is still open, so the error bound
-    /// holds there only once it is sealed.
+    /// `tag`'s history, stored with `codec`: its sealed points, then its unsealed ones, with
+    /// its late points merged in. The newest stretch, from the last point made final to the
+    /// current value, is still open, so the error bound holds there only once it is sealed.
     // ponytail: reads the tag's whole history; read only the files overlapping the range
     // (their summaries give first and last) once histories get long.
-    pub fn of(archive: &Archive, snapshot: &Snapshot, tag: &str, hold: bool) -> Result<Series> {
+    pub fn of(archive: &Archive, snapshot: &Snapshot, tag: &str, codec: Codec) -> Result<Series> {
         let (mut points, mut quality) = archive.read(tag)?;
         let sealed = points.last().map(|p| p.0);
         let (p, q) = snapshot.unsealed(tag);
@@ -41,11 +48,54 @@ impl Series {
                 quality.push(q);
             }
         }
-        Ok(Series {
+        let mut series = Series {
             points,
             quality,
-            hold,
-        })
+            hold: codec == Codec::Deadband,
+        };
+        let (p, q) = archive.read_late(tag)?;
+        let mut late: Vec<_> = p.into_iter().zip(q).collect();
+        late.extend(snapshot.late(tag));
+        series.merge(late, codec != Codec::Lossless);
+        Ok(series)
+    }
+
+    /// Merges in `late` points, in the order written, so that the last at each time wins;
+    /// with `bracket`, keeps every other time's value (see the module docs).
+    pub fn merge(&mut self, late: Vec<(Point, Quality)>, bracket: bool) {
+        if late.is_empty() {
+            return;
+        }
+        // One point per time, the last written: newest first, then a stable sort.
+        let mut late: Vec<_> = late.into_iter().rev().collect();
+        late.sort_by_key(|(p, _)| p.0);
+        late.dedup_by_key(|(p, _)| p.0);
+        let is_late = |t: i64| late.binary_search_by_key(&t, |(p, _)| p.0).is_ok();
+        let is_stored = |t: i64| self.points.binary_search_by_key(&t, |p| p.0).is_ok();
+        let mut merged: Vec<(Point, Quality)> = Vec::new();
+        if bracket {
+            for &((t, _), _) in &late {
+                for s in [t.checked_sub(1), t.checked_add(1)].into_iter().flatten() {
+                    if !is_late(s)
+                        && !is_stored(s)
+                        && let Some((v, q)) = self.at(s)
+                    {
+                        merged.push(((s, v.unwrap_or(0.0)), q)); // a Bad value is 0, as stored
+                    }
+                }
+            }
+        }
+        merged.extend(
+            self.points
+                .iter()
+                .zip(&self.quality)
+                .filter(|(p, _)| !is_late(p.0))
+                .map(|(&p, &q)| (p, q)),
+        );
+        merged.extend(&late);
+        merged.sort_by_key(|(p, _)| p.0);
+        merged.dedup_by_key(|(p, _)| p.0); // two late points two apart share a bracket
+        (self.points, self.quality) = merged.into_iter().unzip();
     }
 
     /// The stored points from `start` to `end`, both included, with their qualities.
@@ -226,6 +276,99 @@ mod tests {
         };
         let p: Vec<i64> = spike.plot(0, 99, 2).iter().map(|x| x.0.0).collect();
         assert_eq!(p, [0, 49, 50, 57, 99]);
+    }
+
+    fn settings(tag: &str) -> Option<crate::catalog::Settings> {
+        let codec = match tag {
+            "door" => Codec::SwingingDoor,
+            "pla" => Codec::Pla,
+            "band" => Codec::Deadband,
+            _ => Codec::Lossless,
+        };
+        Some(crate::catalog::Settings {
+            codec,
+            dev: DEV,
+            step: 0.1,
+        })
+    }
+
+    const DEV: f64 = 0.5;
+
+    fn reading(t: i64) -> f64 {
+        50.0 + 10.0 * (t as f64 / 40.0).sin() + 0.2 * ((t * 7919) % 11) as f64 / 11.0
+    }
+
+    /// Times that arrive late: every seventh, and an outage from 1500 to 1600.
+    fn is_late(t: i64) -> bool {
+        t % 7 == 3 || (1500..1600).contains(&t)
+    }
+
+    /// A late point that is Bad.
+    const BAD_AT: i64 = 2403;
+
+    #[test]
+    fn late_points_merge_in_order_within_the_bound() {
+        use crate::file::Format;
+        let dir = std::env::temp_dir().join(format!("vajradb-query-late-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let open = || {
+            let s = Snapshot::open(&dir.join("snapshot"), settings).unwrap();
+            let a = Archive::open(&dir.join("archive"), Format::Vortex).unwrap();
+            (s, a)
+        };
+        let (mut snapshot, mut archive) = open();
+        let tags = ["door", "pla", "band", "exact"];
+        let write = |s: &mut Snapshot, times: &[i64], wrong: bool| {
+            for &t in times {
+                let v = reading(t) + if wrong { 100.0 } else { 0.0 };
+                let q = if t == BAD_AT && !wrong { BAD } else { GOOD };
+                s.write(&tags.map(|tag| (tag, (t, v), q))).unwrap();
+            }
+        };
+        // Late times in a scrambled order.
+        let mut late: Vec<i64> = (0..3000).filter(|&t| is_late(t)).collect();
+        late.sort_by_key(|t| (t * 7919) % 10007);
+        let (old, new): (Vec<i64>, Vec<i64>) = late.iter().partition(|&&t| t < 2000);
+        let on_time: Vec<i64> = (0..3000).filter(|&t| !is_late(t)).collect();
+        let seal = |s: &mut Snapshot, a: &mut Archive| s.seal(|b| a.write(b)).unwrap();
+
+        write(&mut snapshot, &on_time[..on_time.len() / 2], false);
+        seal(&mut snapshot, &mut archive);
+        // Older than sealed points, and inside the open stretch: wrong values first.
+        write(&mut snapshot, &on_time[on_time.len() / 2..], false);
+        write(&mut snapshot, &old, true);
+        write(&mut snapshot, &new, true);
+        seal(&mut snapshot, &mut archive);
+        // Then the right values: a later late file, then the snapshot, win.
+        write(&mut snapshot, &old, false);
+        seal(&mut snapshot, &mut archive);
+        write(&mut snapshot, &new, true);
+        write(&mut snapshot, &new, false);
+        drop((snapshot, archive));
+
+        let (snapshot, archive) = open(); // a restart
+        for tag in tags {
+            let s = Series::of(&archive, &snapshot, tag, settings(tag).unwrap().codec).unwrap();
+            assert!(
+                s.points.windows(2).all(|w| w[0].0 < w[1].0),
+                "{tag}: in order"
+            );
+            for t in 0..3000 {
+                let (v, q) = s.at(t).unwrap();
+                if t == BAD_AT {
+                    assert_eq!((v, q), (None, BAD), "{tag}");
+                } else if is_late(t) {
+                    assert_eq!(v, Some(reading(t)), "{tag} at {t}: late points are exact");
+                } else {
+                    let err = (v.unwrap() - reading(t)).abs();
+                    assert!(err <= DEV + 1e-9, "{tag} at {t}: off by {err}");
+                }
+            }
+            if tag == "exact" {
+                assert_eq!(s.points.len(), 3000, "lossless: no points added");
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
