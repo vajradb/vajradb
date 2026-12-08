@@ -229,8 +229,10 @@ async fn serve(c: Config) -> Result<(), Box<dyn Error + Send + Sync>> {
     }
     let handle = axum_server::Handle::new();
     let stop = handle.clone();
+    // Registered before "listening on" is printed, so a stop right after it still seals.
+    let stopped = shutdown();
     tokio::spawn(async move {
-        shutdown().await;
+        stopped.await;
         stop.graceful_shutdown(Some(DRAIN));
     });
     println!("listening on {addr}");
@@ -253,19 +255,26 @@ async fn serve(c: Config) -> Result<(), Box<dyn Error + Send + Sync>> {
     Ok(())
 }
 
-/// Resolves on Ctrl-C, or SIGTERM (how systemd stops a service).
-async fn shutdown() {
+/// Resolves on Ctrl-C, or SIGTERM (how systemd stops a service). The handlers are installed
+/// when this is called, not when the future is first polled, so no signal after the call is
+/// missed. Panics if they cannot be installed.
+fn shutdown() -> impl Future<Output = ()> {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
         let mut term = signal(SignalKind::terminate()).expect("SIGTERM handler");
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = term.recv() => {}
+        let mut int = signal(SignalKind::interrupt()).expect("SIGINT handler");
+        async move {
+            tokio::select! {
+                _ = int.recv() => {}
+                _ = term.recv() => {}
+            }
         }
     }
     #[cfg(not(unix))]
-    let _ = tokio::signal::ctrl_c().await;
+    async {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 /// Makes aws-lc-rs rustls's crypto provider. It is the only one built in; installing it also
