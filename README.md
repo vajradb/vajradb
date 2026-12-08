@@ -4,7 +4,7 @@
 
 An open-source time-series historian for industrial data: sensors, PLCs and plant systems.
 
-> **Status**: early. The compression codecs, the file layer, the catalog, the write-ahead log and the archive exist; the server and the collectors do not yet. Nothing here is ready to store real data.
+> **Status**: early. The compression codecs, the storage engine (catalog, write-ahead log, archive) and the historian server with its HTTP query API exist; the collectors do not yet. Nothing here is ready to store real data.
 
 ## Goals
 
@@ -17,7 +17,7 @@ An open-source time-series historian for industrial data: sensors, PLCs and plan
 
 ## Layout
 
-One crate today, `vajradb`. It becomes a workspace with separate binaries (server, collectors, command-line tool) when the server arrives; see Deployment in the design.
+A Cargo workspace: the `vajradb` library at the root and the binaries under `crates/`. Today that is `vajradb-server`, the historian; collectors and a command-line tool follow as their own binaries (see Deployment in the design).
 
 | Module | What it does |
 |---|---|
@@ -26,12 +26,14 @@ One crate today, `vajradb`. It becomes a workspace with separate binaries (serve
 | `catalog` | The tags and their settings (codec, error bound, step), in a text file that survives restarts |
 | `snapshot` | Each tag's current value and unsealed points with their quality, behind a write-ahead log that survives a crash, compressed as they arrive and sealed into blocks for the archive |
 | `archive` | Sealed blocks in immutable Vortex files, one per seal, with per-tag summaries (min, max, first, last, time-weighted integral) for aggregates |
+| `query` | The historian queries over a tag's sealed and unsealed points: recorded, interpolated, plot values, time-weighted aggregates |
+| `crates/vajradb-server` | The historian server: HTTP ingest and queries over the catalog, snapshot and archive, sealing periodically and on shutdown |
 
 ## Docs
 
 The docs are an [mdBook](https://rust-lang.github.io/mdBook/) built from `docs/` (`mdbook serve` to read them locally).
 
-- [User guide](docs/introduction.md): getting started, tags and compression, quality codes, data on disk
+- [User guide](docs/introduction.md): getting started, running the server, tags and compression, quality codes, data on disk
 - [Design](docs/design.md): data model, storage, queries, deployment, internal subsystems and scope
 - [Compression](docs/compression.md): the codecs and their error bound, numbers on public datasets, lossless storage, quality codes and open questions
 
@@ -39,6 +41,7 @@ The docs are an [mdBook](https://rust-lang.github.io/mdBook/) built from `docs/`
 
 ```sh
 cargo test
+cargo run --release -p vajradb-server            # the historian, on 127.0.0.1:8650
 cargo run --release --example ratio              # synthetic signal
 cargo run --release --example ratio -- data.csv  # your own series: `timestamp,value` or `value` per line
 scripts/public-datasets.sh                       # the public datasets in docs/compression.md

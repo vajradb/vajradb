@@ -1,6 +1,6 @@
 # Getting started
 
-VajraDB has no server or installer yet. You can build it, run its tests, and measure how small it stores your own data.
+VajraDB has no installer or release yet. You can build it, run the historian server, and measure how small it stores your own data.
 
 ## Build
 
@@ -11,6 +11,14 @@ git clone https://github.com/vajradb/vajradb
 cd vajradb
 cargo test
 ```
+
+## Run the server
+
+```sh
+cargo run --release -p vajradb-server
+```
+
+See [Running the server](server.md) for adding tags, writing readings and querying them.
 
 ## Measure compression on your data
 

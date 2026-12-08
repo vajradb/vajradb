@@ -1,0 +1,90 @@
+# Running the server
+
+`vajradb-server` is the historian: it takes readings over HTTP, makes each batch durable before it answers, seals readings into archive files periodically, and answers the historian queries over HTTP with JSON.
+
+## Start it
+
+```sh
+cargo run --release -p vajradb-server -- --dir data
+```
+
+| Option | Default | |
+|---|---|---|
+| `--dir` | `data` | Data directory (see [Data on disk](data-on-disk.md)) |
+| `--listen` | `127.0.0.1:8650` | Address and port to serve HTTP on |
+| `--seal-every` | `600` | Seconds between seals |
+| `--format` | `vortex` | File format for new archive files: `vortex` or `parquet` |
+
+It prints `listening on ADDRESS` once it is ready. Ctrl-C or SIGTERM stops it: it finishes the requests in flight, seals, and exits. If it is killed or the machine loses power instead, it replays its write-ahead log on the next start, so no acknowledged reading is lost.
+
+The HTTP API has no authentication or TLS yet, so the default address only accepts connections from the same machine.
+
+### As a systemd service
+
+```ini
+[Unit]
+Description=VajraDB historian
+After=network.target
+
+[Service]
+ExecStart=/usr/local/bin/vajradb-server --dir /var/lib/vajradb
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Running as a Windows service is planned.
+
+## Tags
+
+A tag must be in the catalog before readings for it are accepted. See [Tags and compression](tags.md) for choosing the codec, `dev` and `step`.
+
+```sh
+curl -X PUT localhost:8650/tags -H 'Content-Type: application/json' \
+  -d '{"tag": "plant/area1/TI-101", "codec": "swinging_door", "dev": 0.5, "step": 0.1}'
+curl localhost:8650/tags
+```
+
+`codec` is one of `swinging_door`, `pla`, `deadband` or `lossless` (which needs no `dev` or `step`). Putting a tag that exists changes its settings; readings already received keep the old settings until the next seal.
+
+## Writing readings
+
+`POST /points` takes a batch of readings, of one tag or many:
+
+```sh
+curl -X POST localhost:8650/points -H 'Content-Type: application/json' -d '[
+  {"tag": "plant/area1/TI-101", "t": 1000, "v": 21.37},
+  {"tag": "plant/area1/TI-101", "t": 1001, "v": 21.40, "q": 1073741824}
+]'
+```
+
+- `t` is a whole number in any unit (seconds, milliseconds, ...); use the same unit for every tag.
+- `q` is the [quality code](quality.md), 0 (Good) if left out.
+- The answer, `204 No Content`, comes once the batch is on disk.
+- Each reading must be later than its tag's last one (late data is planned). If any reading in a batch is rejected (unknown tag, not later, a value that is not a number), the whole batch is rejected with `400` and a message, and nothing is stored.
+- JSON cannot express NaN or infinity, so such values cannot be sent over this API.
+
+## Queries
+
+Every query takes the tag as `tag`, URL-encoded (`/` is `%2F`), and a time range `start` to `end`, both included. Points come back as `{"t": ..., "v": ..., "q": ...}`.
+
+| Query | Parameters | Answer |
+|---|---|---|
+| `GET /snapshot` | `tag` | The tag's current value |
+| `GET /recorded` | `tag`, `start`, `end` | The stored points in the range |
+| `GET /interpolated` | `tag`, `start`, `end`, `interval` | The value at `start`, `start + interval`, ... up to `end` |
+| `GET /plot` | `tag`, `start`, `end`, `intervals` | The range cut into `intervals` parts (one per pixel, say); per part, the first and last point and the points with the smallest and largest value |
+| `GET /time-weighted` | `tag`, `start`, `end` | `average`, `integral` (value × time unit) and `duration`: the time covered |
+
+```sh
+curl 'localhost:8650/interpolated?tag=plant%2Farea1%2FTI-101&start=1000&end=2000&interval=60'
+```
+
+How values are read:
+
+- **Between stored points** a value is interpolated linearly, or held from the earlier point for a `deadband` tag. Every value read this way is within the tag's `dev` of the reading at that time, except in the newest stretch, from the last point the codec has fixed to the current value, which is still open until the next seal.
+- **Quality.** A value read between two points has the worse of their qualities (for a held value, the earlier point's). Where that is Bad, `v` is `null` and the time counts in no average. Outside the stored points both `v` and `q` are `null`.
+- **Recorded and plot** return points as stored: for a Bad stretch of a tag that is not lossless, that is the stretch's first point with value 0.
+- **Snapshot** is the last reading received. After a restart, for a tag whose readings have all been sealed, it is the last point as stored: within `dev` of the reading.
+- A query returns at most 1,000,000 values.

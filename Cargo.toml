@@ -14,3 +14,8 @@ bytes = "1.12.2"
 parquet = { version = "60.2", default-features = false, features = ["arrow", "zstd"] }
 twox-hash = { version = "2", default-features = false, features = ["xxhash64"] }
 vortex = { version = "0.96", default-features = false, features = ["files", "zstd"] }
+
+[workspace]
+members = ["crates/*"]
+# `cargo build` and `cargo test` at the root cover every crate, not only the library.
+default-members = [".", "crates/*"]

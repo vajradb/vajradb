@@ -62,6 +62,8 @@ Results are reported as **bytes per point at a stated error bound**, on public b
 - **Time-weighted** averages and totals.
 - **Snapshot**: the latest value of each tag.
 
+They live in the core library (`query`), so the server, the command-line tool and Flight SQL share them. A query reads the tag's archive and unsealed points as one series; between points the value is interpolated, or held for step tags, and an interval takes the worse quality of its two ends (for a held value, the first's), so a Bad interval has no value and counts in no aggregate. After a restart, a tag whose points are all sealed takes its last sealed point as its current value, so the snapshot survives a seal (within `dev`) and a point older than sealed ones is still refused.
+
 SQL may come through DataFusion, with these as custom functions.
 
 ## Around the core
@@ -85,9 +87,10 @@ VajraDB ships as separate binaries over one shared core library, each doing one 
 - **One binary per protocol**, not one collector with protocols switched on by features: simpler to deploy and to reason about.
 - **Services, not apps.** The server and collectors run unattended as systemd or Windows services, on Linux and Windows, x86 and ARM, as single static executables with nothing else to install.
 - **Query interfaces, in order:** an HTTP/JSON API for the historian queries above (enough for trends and Grafana), then SQL over Arrow Flight SQL through DataFusion for Python, BI tools and JDBC/ODBC clients. Sealed files stay readable by DuckDB, Polars and DataFusion without the server.
+- **HTTP, not GraphQL or WebSockets.** Ingest and the historian queries are each one request and one answer, which plain HTTP/JSON (axum, on the tokio runtime Flight SQL needs anyway) serves and every client speaks. GraphQL's field selection buys nothing for fixed-shape answers of numeric arrays and adds a schema layer; ad-hoc queries go to SQL instead. Live subscriptions (`updates`) are the one case for a push channel, and will use WebSockets or server-sent events. JSON is parsed with exact float rounding, so lossless tags keep every bit.
 - **Embedded use later.** Because the core is a library, an in-process mode (a Rust crate, then Python bindings) can follow; it does not lead, since a historian's first job is to keep collecting unattended.
 - **Not planned:** Postgres wire compatibility, clustering and replication, a GUI. Any of them can come later on the same core.
-- **When:** the repository becomes a Cargo workspace when the server is built, so no crate exists before it has code. Until then everything lives in the `vajradb` crate.
+- **When:** a crate exists only once it has code. The repository is a Cargo workspace: the `vajradb` library at the root and the binaries under `crates/`, today `vajradb-server`.
 
 ## Internals
 

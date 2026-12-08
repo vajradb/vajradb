@@ -199,6 +199,29 @@ impl Snapshot {
         Ok(())
     }
 
+    /// Gives `tag` its last sealed point, `last`, as current value unless the log has a later
+    /// one. Call it after [`Snapshot::open`] for every tag in the archive: the log is emptied
+    /// at each seal, and without this a restart would forget the current value and accept a
+    /// point older than ones already sealed. Errors if the tag is not in the catalog.
+    pub fn resume(&mut self, tag: &str, last: (Point, Quality)) -> Result<()> {
+        if self.tags.contains_key(tag) {
+            return Ok(()); // the log has points after the last seal
+        }
+        let settings = self.settings_of(tag)?;
+        self.tags.insert(
+            tag.to_string(),
+            Tag {
+                settings,
+                state: State::new(settings, last.1),
+                quality: last.1,
+                kept: Vec::new(),
+                kept_quality: Vec::new(),
+                current: last,
+            },
+        );
+        Ok(())
+    }
+
     /// The last point written for `tag`, sealed or not, and its quality.
     pub fn current(&self, tag: &str) -> Option<(Point, Quality)> {
         self.tags.get(tag).map(|g| g.current)
@@ -578,6 +601,26 @@ mod tests {
         assert_eq!(get("line", 1).points, pla(&raw[250..], 2.0, 0.1));
         assert_eq!(get("step", 0).points, deadband(&raw[..250], 1.0, 0.1));
         assert!(get("step", 0).hold && !get("line", 0).hold);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn resumes_from_the_last_sealed_point() {
+        let dir = temp_dir("resume");
+        let mut s = Snapshot::open(&dir, settings).unwrap();
+        s.resume("a", ((10, 1.0), GOOD)).unwrap();
+        assert_eq!(s.current("a"), Some(((10, 1.0), GOOD)));
+        assert!(s.write(&[("a", (10, 2.0), GOOD)]).is_err()); // not after the sealed point
+        s.write(&[("a", (11, 2.0), GOOD)]).unwrap();
+        s.resume("a", ((10, 1.0), GOOD)).unwrap(); // a later point wins
+        assert_eq!(s.current("a"), Some(((11, 2.0), GOOD)));
+        // Nothing new to seal for a tag that was only resumed.
+        s.resume("b", ((5, 1.0), GOOD)).unwrap();
+        s.seal(|blocks| {
+            assert_eq!(blocks.iter().map(|b| &b.tag[..]).collect::<Vec<_>>(), ["a"]);
+            Ok(())
+        })
+        .unwrap();
         fs::remove_dir_all(&dir).unwrap();
     }
 

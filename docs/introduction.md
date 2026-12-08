@@ -6,7 +6,7 @@ Each tag says how far a stored value may stray from what the sensor reported. Va
 
 ## Status
 
-VajraDB is early. What exists today is a Rust library:
+VajraDB is early. What exists today is a Rust library and the historian server built on it:
 
 | Part | State |
 |---|---|
@@ -14,7 +14,7 @@ VajraDB is early. What exists today is a Rust library:
 | Write-ahead log, crash recovery, quality codes | Built |
 | Archive files with per-tag summaries | Built |
 | Catalog of tags and their settings | Built |
-| Historian server with an HTTP query API | Planned |
+| Historian server with an HTTP query API | Built |
 | MQTT and OPC UA collectors | Planned |
 | SQL over Arrow Flight SQL, command-line tool | Planned |
 
@@ -23,6 +23,7 @@ Nothing here is ready to store real plant data yet. This guide describes what wo
 ## Where to go next
 
 - [Getting started](user/getting-started.md): build VajraDB and measure compression on your own data.
+- [Running the server](user/server.md): start the historian, write readings and query them over HTTP.
 - [Tags and compression](user/tags.md): how the error bound works and which codec to use.
 - [Quality codes](user/quality.md): how good, uncertain and bad readings are stored.
 - [Data on disk](user/data-on-disk.md): the files VajraDB writes and how to read them with other tools.

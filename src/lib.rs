@@ -4,4 +4,5 @@ pub mod archive;
 pub mod catalog;
 pub mod codec;
 pub mod file;
+pub mod query;
 pub mod snapshot;

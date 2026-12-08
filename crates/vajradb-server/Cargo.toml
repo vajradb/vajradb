@@ -1,0 +1,15 @@
+[package]
+name = "vajradb-server"
+description = "The VajraDB historian server: ingest, write-ahead log, sealing and an HTTP query API"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/vajradb/vajradb"
+
+[dependencies]
+axum = "0.8"
+serde = { version = "1", features = ["derive"] }
+# Exact float parsing, which axum's JSON parsing uses too: a lossless tag keeps every bit.
+serde_json = { version = "1", features = ["float_roundtrip"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "time"] }
+vajradb = { path = "../.." }
