@@ -1082,3 +1082,94 @@ fn exports_name_their_unit_and_import_converts_from_it() {
     );
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn import_reads_files_in_batches_and_writes_nothing_if_a_late_line_is_bad() {
+    let dir = temp_dir("batches");
+    let path = |name: &str| dir.join(name).to_str().unwrap().to_string();
+    let (d, d2) = (path("data"), path("data2"));
+    let points: Vec<_> = (0..100).map(|t| (t, reading(t))).collect();
+    let file = csv(&dir, "TI-1.csv", &points);
+    let want: Vec<_> = (points.iter())
+        .map(|&(t, v)| ("TI-1".to_string(), t, v.to_bits(), 0))
+        .collect();
+
+    // A CSV series in batches of 7, 15 of them: every reading is there.
+    ok(&[
+        "import", "--dir", &d, "--codec", "lossless", "--batch", "7", &file,
+    ]);
+    ok(&["export", "--dir", &d, &path("all.csv")]);
+    ok(&["export", "--dir", &d, &path("all.parquet")]);
+    assert_eq!(read_csv(&dir.join("all.csv")), want);
+    // Exported files too, CSV and Parquet.
+    for export in ["all.csv", "all.parquet"] {
+        let _ = std::fs::remove_dir_all(&d2);
+        ok(&[
+            "import",
+            "--dir",
+            &d2,
+            "--codec",
+            "lossless",
+            "--batch",
+            "7",
+            &path(export),
+        ]);
+        ok(&["export", "--dir", &d2, &path("back.csv")]);
+        assert_eq!(read_csv(&dir.join("back.csv")), want, "{export}");
+    }
+
+    // A bad line, or a time that cannot be converted, in the last batch: refused, naming it,
+    // and nothing of the file is written, though earlier batches were read.
+    let more: Vec<_> = (100..200).map(|t| (t, reading(t))).collect();
+    let bad_line = csv(&dir, "bad-line.csv", &more);
+    let mut text = std::fs::read_to_string(&bad_line).unwrap();
+    text += "x,1\n";
+    std::fs::write(&bad_line, text).unwrap();
+    let in_us: Vec<_> = more.iter().map(|&(t, v)| (t * 1000, v)).collect();
+    let mut bad_time = in_us.clone();
+    bad_time.push((200_000 + 1, 1.0)); // not a whole millisecond
+    let bad_time = csv(&dir, "bad-time.csv", &bad_time);
+    let bad = [
+        (&bad_line, "ms", "bad-line.csv: line 102: expected"),
+        (&bad_time, "us", "bad-time.csv: line 102: time 200001 us"),
+    ];
+    for (file, unit, why) in bad {
+        let (success, text) = cli(&[
+            "import", "--dir", &d, "--tag", "TI-1", "--unit", unit, "--batch", "7", file,
+        ]);
+        assert!(!success && text.contains(why), "{text}");
+    }
+    ok(&["export", "--dir", &d, &path("after.csv")]);
+    assert_eq!(read_csv(&dir.join("after.csv")), want);
+
+    // Through a server, the same: in batches, and nothing sent for a bad file.
+    let server = Server::start(Path::new(&d));
+    let url = server.url();
+    for (file, unit, why) in bad {
+        let (success, text) = cli(&[
+            "import", "--server", &url, "--tag", "TI-1", "--unit", unit, "--batch", "7", file,
+        ]);
+        assert!(!success && text.contains(why), "{text}");
+    }
+    let (success, text) = cli(&[
+        "import", "--server", &url, "--tag", "TI-2", "--codec", "lossless", &bad_line,
+    ]);
+    assert!(!success && text.contains("line 102"), "{text}");
+    assert!(!server.send("GET", "/tags", "").contains("TI-2")); // not even defined
+    let recorded = |tag: &str| {
+        let answer = server.send(
+            "GET",
+            &format!("/recorded?tag={tag}&start=0&end=200000"),
+            "",
+        );
+        serde_json::from_str::<Vec<Value>>(&answer).unwrap().len()
+    };
+    assert_eq!(recorded("TI-1"), 100);
+    let good = csv(&dir, "good.csv", &in_us);
+    ok(&[
+        "import", "--server", &url, "--tag", "TI-1", "--unit", "us", "--batch", "7", &good,
+    ]);
+    assert_eq!(recorded("TI-1"), 200);
+    server.stop();
+    std::fs::remove_dir_all(&dir).unwrap();
+}

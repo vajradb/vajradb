@@ -114,23 +114,11 @@ pub fn points_from_csv(text: &str) -> Result<(Vec<Point>, Vec<u32>)> {
         if line.trim().is_empty() {
             continue;
         }
-        let fields: Vec<&str> = line.split([',', ';', '\t']).map(str::trim).collect();
-        let point = |t: &str, v: &str| t.parse::<i64>().ok().zip(v.parse::<f64>().ok());
-        let parsed = match fields[..] {
-            [v] => v.parse::<f64>().ok().map(|v| ((points.len() as i64, v), 0)),
-            [t, v] => point(t, v).map(|p| (p, 0)),
-            [t, v, q] => point(t, v).zip(match q.strip_prefix("0x") {
-                Some(hex) => u32::from_str_radix(hex, 16).ok(),
-                None => q.parse::<u32>().ok(),
-            }),
-            _ => None,
-        };
-        let Some((p, q)) = parsed.filter(|(p, _)| p.1.is_finite()) else {
+        let Some((p, q)) = point_from_csv(line, points.len() as i64) else {
             if i == 0 {
                 continue; // header
             }
-            let e = "expected `timestamp,value[,quality]` or `value`";
-            return Err(format!("line {}: {e}", i + 1).into());
+            return Err(format!("line {}: {CSV_EXPECTED}", i + 1).into());
         };
         if points.last().is_some_and(|last| p.0 <= last.0) {
             return Err(format!("line {}: timestamps must strictly increase", i + 1).into());
@@ -139,6 +127,27 @@ pub fn points_from_csv(text: &str) -> Result<(Vec<Point>, Vec<u32>)> {
         quality.push(q);
     }
     Ok((points, quality))
+}
+
+/// What a line of a CSV series must hold, for error messages.
+pub const CSV_EXPECTED: &str = "expected `timestamp,value[,quality]` or `value`";
+
+/// One line of a CSV series as [`points_from_csv`] reads it, `index` being the timestamp a
+/// line holding just a value gets: its point and quality, or `None` if it does not parse or
+/// its value is not finite. Does not check that timestamps increase.
+pub fn point_from_csv(line: &str, index: i64) -> Option<(Point, u32)> {
+    let fields: Vec<&str> = line.split([',', ';', '\t']).map(str::trim).collect();
+    let point = |t: &str, v: &str| t.parse::<i64>().ok().zip(v.parse::<f64>().ok());
+    let parsed = match fields[..] {
+        [v] => v.parse::<f64>().ok().map(|v| ((index, v), 0)),
+        [t, v] => point(t, v).map(|p| (p, 0)),
+        [t, v, q] => point(t, v).zip(match q.strip_prefix("0x") {
+            Some(hex) => u32::from_str_radix(hex, 16).ok(),
+            None => q.parse::<u32>().ok(),
+        }),
+        _ => None,
+    };
+    parsed.filter(|(p, _)| p.1.is_finite())
 }
 
 pub(crate) fn column<'a, A: 'static>(batch: &'a RecordBatch, name: &str) -> Result<&'a A> {
@@ -258,6 +267,19 @@ fn read_parquet_rows(path: &Path, offset: usize, count: usize) -> Result<RecordB
     let schema = reader.schema();
     let batches = reader.collect::<std::result::Result<Vec<_>, _>>()?;
     Ok(arrow_select::concat::concat_batches(&schema, &batches)?)
+}
+
+/// The rows of any Parquet file, in record batches of at most `rows` rows (at least 1), read
+/// as they are needed: memory holds a batch and the pages it comes from, not the file. The
+/// reader's schema is the file's, as Arrow reads it (from the embedded Arrow schema when the
+/// file has one).
+pub fn read_parquet_batches(
+    file: std::fs::File,
+    rows: usize,
+) -> Result<impl RecordBatchReader + Send> {
+    Ok(ParquetRecordBatchReaderBuilder::try_new(file)?
+        .with_batch_size(rows.max(1))
+        .build()?)
 }
 
 /// The batch as a Vortex file, with Vortex's compact preset (Pco for numbers, zstd for binary):
@@ -462,6 +484,21 @@ mod tests {
             }
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_parquet_file_reads_back_in_batches() {
+        let points: Vec<Point> = (0..100).map(|t| (t, t as f64 * 0.1)).collect();
+        let path =
+            std::env::temp_dir().join(format!("vajradb-batches-{}.parquet", std::process::id()));
+        std::fs::write(&path, write_parquet(&to_batch(&points, 0.0)).unwrap()).unwrap();
+        let reader = read_parquet_batches(std::fs::File::open(&path).unwrap(), 30).unwrap();
+        let batches: Vec<_> = reader.map(|b| b.unwrap()).collect();
+        std::fs::remove_file(&path).unwrap();
+        let sizes: Vec<_> = batches.iter().map(|b| b.num_rows()).collect();
+        assert_eq!(sizes, [30, 30, 30, 10]);
+        let back = batches.iter().flat_map(|b| from_batch(b, 0.0).unwrap());
+        assert_eq!(back.collect::<Vec<_>>(), points);
     }
 
     #[test]

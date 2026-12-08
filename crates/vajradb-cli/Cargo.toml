@@ -8,6 +8,7 @@ repository.workspace = true
 
 [dependencies]
 arrow-array.workspace = true
+arrow-schema.workspace = true
 serde.workspace = true
 aws-lc-rs.workspace = true
 ureq = { workspace = true, features = ["rustls"] }

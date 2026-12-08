@@ -5685,6 +5685,7 @@ name = "vajradb-cli"
 version = "0.1.0"
 dependencies = [
  "arrow-array",
+ "arrow-schema",
  "aws-lc-rs",
  "rcgen",
  "serde",

@@ -39,10 +39,12 @@ vajradb-cli import --server http://new:8650 --codec lossless all.csv
 | `--dev` | 0 | The error bound |
 | `--step` | the largest power of ten no bigger than `dev / 4` | The grid step (see [Tags and compression](tags.md)) |
 | `--max-gap` | 0 (none) | The maximum time between stored points, in the file's time unit (see [Tags and compression](tags.md)) |
-| `--batch` | 10000 | Readings per request |
+| `--batch` | 10000 | Readings per request, and per batch read from a file |
 | `--unit` | the unit an exported file names, else the server's or directory's | The unit of the file's times: `s`, `ms`, `us` or `ns`. Times (and `--max-gap`) are converted to the server's or existing directory's unit exactly; a time that would lose precision (`1500` us into milliseconds) or not fit in 64 bits (seconds past the year 2262 into nanoseconds) is refused with its file and line, never rounded, and nothing of that import is written. A new directory (`--dir`) is created in it, or without it in the unit the first exported file names, else in milliseconds (see [Time unit](server.md#time-unit)) |
 
 Each batch is acknowledged once it is in the server's write-ahead log, as for any write. Readings older than the tag's current value are stored as late readings.
+
+Import reads each file twice, a batch (`--batch` readings) at a time, so memory holds a batch, not the file: first it checks every file given, every line and time, and sends or writes nothing; then it reads them again and sends or writes them. So a bad line, a tag's time that does not increase, or a time that cannot be converted, anywhere in any of the files, is refused with its file and line before anything is written, as when files were read whole; the price is reading each file twice. If the server fails partway through the second pass, the batches sent before it are stored. Offline (`--dir`), the directory is sealed every million readings as well as at the end, so its unsealed readings, which it holds in memory, stay bounded too.
 
 ### Into a data directory, offline
 

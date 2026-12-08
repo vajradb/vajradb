@@ -11,10 +11,8 @@ Every notable change to VajraDB is listed here. The format follows [Keep a Chang
 ### Changed
 
 - **Smaller release binaries**: the server is about 119 MB instead of 170 MB, built with link-time optimisation across all crates.
-
-### Changed
-
 - **Faster reads of one tag**: a query reads only the tag's rows from each archive file, not the whole file with every tag in it; with 1,000 tags per seal, a tag's block reads about 50 times faster from Vortex and 600 times from Parquet.
+- `vajradb-cli import` reads each file, CSV or Parquet, in batches of `--batch` readings, twice: once to check every line and time, then to write, so memory holds a batch rather than the file, and a bad line anywhere is still refused before anything is written. Offline (`--dir`), it seals every million readings.
 
 ## [0.1.0] - 2026-12-08
 
