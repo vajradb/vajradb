@@ -89,38 +89,57 @@ fn recorded(addr: &str, tag: &str) -> Vec<(i64, f64, u32)> {
         .collect()
 }
 
+/// Starts an embedded broker with `config(port)` on a free port, and returns the port once it
+/// accepts connections. A port found free can be taken by another test before the broker
+/// binds it, and the broker's thread then dies without a word, so this retries on a new port
+/// rather than leave a test waiting for a broker that is not there.
+fn start_broker(config: impl Fn(u16) -> serde_json::Value) -> u16 {
+    for _ in 0..10 {
+        let port = free_port();
+        let c: rumqttd::Config = serde_json::from_value(config(port)).unwrap();
+        let thread = std::thread::spawn(move || {
+            if let Err(e) = rumqttd::Broker::new(c).start() {
+                eprintln!("embedded broker on port {port}: {e}");
+            }
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !thread.is_finished() && Instant::now() < deadline {
+            if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                return port;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    panic!("no embedded broker started in 10 tries");
+}
+
 /// An embedded broker on a free port.
 fn broker() -> u16 {
-    let port = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let connections = json!({
-        "connection_timeout_ms": 60000,
-        "max_payload_size": 1048576,
-        "max_inflight_count": 100,
-        "dynamic_filters": true
-    });
-    let config = json!({
-        "id": 0,
-        "router": {
-            "max_connections": 100,
-            "max_outgoing_packet_count": 200,
-            "max_segment_size": 104857600,
-            "max_segment_count": 10
-        },
-        "v4": {"1": {
-            "name": "v4-1",
-            "listen": format!("127.0.0.1:{port}"),
-            "next_connection_delay_ms": 1,
+    start_broker(|port| {
+        let connections = json!({
+            "connection_timeout_ms": 60000,
+            "max_payload_size": 1048576,
+            "max_inflight_count": 100,
+            "dynamic_filters": true
+        });
+        let config = json!({
+            "id": 0,
+            "router": {
+                "max_connections": 100,
+                "max_outgoing_packet_count": 200,
+                "max_segment_size": 104857600,
+                "max_segment_count": 10
+            },
+            "v4": {"1": {
+                "name": "v4-1",
+                "listen": format!("127.0.0.1:{port}"),
+                "next_connection_delay_ms": 1,
+                "connections": connections
+            }},
             "connections": connections
-        }},
-        "connections": connections
-    });
-    let config: rumqttd::Config = serde_json::from_value(config).unwrap();
-    std::thread::spawn(move || rumqttd::Broker::new(config).start().unwrap());
-    port
+        });
+        config
+    })
 }
 
 fn metric(name: Option<&str>, alias: u64, timestamp: u64, datatype: u32, value: Sv) -> Metric {
@@ -519,33 +538,33 @@ fn a_tls_broker_with_a_login_and_an_https_server_with_tokens() {
     let (server_cert, server_key) = certificate(&dir, "server");
 
     // The broker: TLS, a client certificate signed by `client` (here, itself), and a login.
-    let port = free_port();
-    let connections = json!({
-        "connection_timeout_ms": 60000,
-        "max_payload_size": 1048576,
-        "max_inflight_count": 100,
-        "dynamic_filters": true,
-        "auth": {"historian": "broker-pass", "publisher": "pub-pass"}
-    });
-    let config = json!({
-        "id": 0,
-        "router": {
-            "max_connections": 100,
-            "max_outgoing_packet_count": 200,
-            "max_segment_size": 104857600,
-            "max_segment_count": 10
-        },
-        "v4": {"1": {
-            "name": "v4-tls",
-            "listen": format!("127.0.0.1:{port}"),
-            "next_connection_delay_ms": 1,
-            "tls": {"capath": client_cert, "certpath": broker_cert, "keypath": broker_key},
+    let port = start_broker(|port| {
+        let connections = json!({
+            "connection_timeout_ms": 60000,
+            "max_payload_size": 1048576,
+            "max_inflight_count": 100,
+            "dynamic_filters": true,
+            "auth": {"historian": "broker-pass", "publisher": "pub-pass"}
+        });
+        let config = json!({
+            "id": 0,
+            "router": {
+                "max_connections": 100,
+                "max_outgoing_packet_count": 200,
+                "max_segment_size": 104857600,
+                "max_segment_count": 10
+            },
+            "v4": {"1": {
+                "name": "v4-tls",
+                "listen": format!("127.0.0.1:{port}"),
+                "next_connection_delay_ms": 1,
+                "tls": {"capath": client_cert, "certpath": broker_cert, "keypath": broker_key},
+                "connections": connections
+            }},
             "connections": connections
-        }},
-        "connections": connections
+        });
+        config
     });
-    let config: rumqttd::Config = serde_json::from_value(config).unwrap();
-    std::thread::spawn(move || rumqttd::Broker::new(config).start().unwrap());
 
     // The server: HTTPS, and a token per role the test needs.
     let (write, admin) = ("w".repeat(64), "a".repeat(64));
