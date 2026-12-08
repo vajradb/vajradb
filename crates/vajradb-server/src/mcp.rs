@@ -542,13 +542,12 @@ fn range(
                 .intervals
                 .filter(|i| (1..=(MAX_LIMIT / 4) as i64).contains(i))
                 .ok_or_else(|| bad(format!("intervals must be from 1 to {}", MAX_LIMIT / 4)))?;
-            let points = api::series(db, &a.tag, start, end)?.plot(start, end, intervals as usize);
+            let points = api::plot_of(db, &a.tag, start, end, intervals as usize)?;
             let points: Vec<Value> = points.into_iter().map(point).collect();
             Ok(json!({"points": points}))
         }
         _ => {
-            let (integral, duration) =
-                api::series(db, &a.tag, start, end)?.time_weighted(start, end);
+            let (integral, duration) = api::time_weighted_of(db, &a.tag, start, end)?;
             let average = (duration > 0).then(|| integral / duration as f64);
             Ok(json!({"average": average, "integral": integral, "duration": duration}))
         }

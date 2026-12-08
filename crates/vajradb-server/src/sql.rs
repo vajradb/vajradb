@@ -767,7 +767,11 @@ fn query(
             }
             table(
                 points_schema(unit),
-                stored(unit, &series(db)?.plot(start, end, x as usize)).into(),
+                stored(
+                    unit,
+                    &api::plot_of(db, tag, start, end, x as usize).map_err(|e| fail(e.1))?,
+                )
+                .into(),
             )
         }
         Kind::Interpolated => {
@@ -794,7 +798,8 @@ fn query(
             )
         }
         Kind::TimeWeighted => {
-            let (integral, duration) = series(db)?.time_weighted(start, end);
+            let (integral, duration) =
+                api::time_weighted_of(db, tag, start, end).map_err(|e| fail(e.1))?;
             let average = (duration > 0).then(|| integral / duration as f64);
             table(
                 time_weighted_schema(),

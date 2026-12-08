@@ -207,6 +207,27 @@ pub(crate) fn series(db: &Db, tag: &str, start: i64, end: i64) -> Answer<Series>
     })
 }
 
+/// [`query::plot`] of `tag`: answered from the archive's summaries where they can be, so the
+/// HTTP API, SQL and MCP give the same answers.
+pub(crate) fn plot_of(
+    db: &Db,
+    tag: &str,
+    start: i64,
+    end: i64,
+    intervals: usize,
+) -> Answer<Vec<(Point, Quality)>> {
+    read(db, tag, |a, s, codec| {
+        query::plot(a, s, tag, codec, start, end, intervals)
+    })
+}
+
+/// [`query::time_weighted`] of `tag`, as [`plot_of`]: the integral and the duration it covers.
+pub(crate) fn time_weighted_of(db: &Db, tag: &str, start: i64, end: i64) -> Answer<(f64, i64)> {
+    read(db, tag, |a, s, codec| {
+        query::time_weighted(a, s, tag, codec, start, end)
+    })
+}
+
 /// `read` on the archive, the snapshot and `tag`'s codec; 404 if the catalog doesn't have it.
 fn read<T>(
     db: &Db,
@@ -326,9 +347,7 @@ async fn plot(State(db): State<Arc<Db>>, Query(q): Query<RangeQuery>) -> Answer<
         .ok_or_else(|| bad_request(format!("intervals must be from 1 to {}", MAX_VALUES / 4)))?;
     blocking(db, move |db| {
         let (start, end) = (q.start, q.end);
-        let plot = read(db, &q.tag, |a, s, codec| {
-            query::plot(a, s, &q.tag, codec, start, end, intervals as usize)
-        })?;
+        let plot = plot_of(db, &q.tag, start, end, intervals as usize)?;
         Ok(Json(plot.into_iter().map(Out::stored).collect()))
     })
     .await
@@ -348,9 +367,7 @@ async fn time_weighted(
     Query(q): Query<RangeQuery>,
 ) -> Answer<Json<TimeWeighted>> {
     blocking(db, move |db| {
-        let (integral, duration) = read(db, &q.tag, |a, s, codec| {
-            query::time_weighted(a, s, &q.tag, codec, q.start, q.end)
-        })?;
+        let (integral, duration) = time_weighted_of(db, &q.tag, q.start, q.end)?;
         Ok(Json(TimeWeighted {
             average: (duration > 0).then(|| integral / duration as f64),
             integral,
