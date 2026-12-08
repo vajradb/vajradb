@@ -34,6 +34,7 @@ const USAGE: &str = "usage:
                      (FILE: a CSV series, or a file export wrote, CSV or .parquet;
                      Parquet with the same columns from other tools too)
   vajradb-cli export [--server URL | --dir DIR] [--tag TAG] [--page N] OUT
+  vajradb-cli compact --dir DIR [--format vortex|parquet]
   vajradb-cli inspect FILE
   vajradb-cli bench [FILE]
   vajradb-cli token --role read|write|admin [--name NAME] OUT
@@ -53,7 +54,7 @@ const USAGE: &str = "usage:
             none)
   --batch   points per write (default 10000)
   --page    export: about how many points to read and write at a time (default 100000)
-  --format  file format of the archive files import --dir writes (default: vortex)
+  --format  file format of the archive files import --dir or compact writes (default: vortex)
   --unit    import: the unit of the file's times, s, ms, us or ns (default: the unit an
             exported file names, else the server's or the directory's); they are converted to
             the server's or directory's unit, and a time that would lose precision or overflow
@@ -108,6 +109,7 @@ fn main() -> ExitCode {
             ],
             export,
         ),
+        "compact" => run(&["--dir", "--format"], compact),
         "token" => run(&["--role", "--name"], token),
         "inspect" => run(&[], |a| match &a.files[..] {
             [file] => inspect(file),
@@ -787,6 +789,36 @@ impl Dir {
             snapshot,
         })
     }
+}
+
+/// Compacts a stopped data directory: seals what its snapshot holds, as the server does on
+/// stopping, then folds every late file into the archive's data files ([`Archive::compact`]),
+/// and says how many it folded in.
+fn compact(a: Args) -> Result<()> {
+    let Some(dir) = a.get("--dir").map(Path::new) else {
+        return Err(format!("compact needs --dir\n{USAGE}").into());
+    };
+    if let Some(f) = a.files.first() {
+        return Err(format!("compact takes no file: {f:?}\n{USAGE}").into());
+    }
+    if !dir.join("catalog.tsv").exists() && !dir.join("time_unit").exists() {
+        return Err(format!("{}: no such data directory", dir.display()).into());
+    }
+    let format = match a.get("--format") {
+        None => Format::Vortex,
+        Some(f) => Format::ALL
+            .into_iter()
+            .find(|x| x.extension() == f)
+            .ok_or(format!("--format: no format {f:?}"))?,
+    };
+    let mut d = Dir::open(dir, format, None, |_| Ok(()))?;
+    // Sealed first, so the snapshot holds no late points and answers stay bit for bit.
+    d.snapshot.seal(|blocks| d.archive.write(blocks))?;
+    let late = d.archive.late_files();
+    d.archive
+        .compact(|tag| d.catalog.get(tag).map(|s| s.codec))?;
+    println!("folded {late} late files into the archive");
+    Ok(())
 }
 
 /// Makes a token: 32 random bytes in hex, written to a new file readable by its owner only;

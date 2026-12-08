@@ -1,6 +1,6 @@
 # The command-line tool
 
-`vajradb-cli` does admin and offline work: importing CSV series, exporting tags as plain files, looking inside archive files, and measuring compression.
+`vajradb-cli` does admin and offline work: importing CSV series, exporting tags as plain files, compacting a stopped data directory, looking inside archive files, and measuring compression.
 
 ```sh
 cargo run --release -p vajradb-cli -- COMMAND [OPTIONS]
@@ -79,6 +79,14 @@ The file's extension picks the format: `.parquet` (zstd-compressed) or `.csv` (w
 Any tool that reads Parquet or CSV can then use the data without knowing the archive's encoding (see [Data on disk](data-on-disk.md)). With `--dir` it reads the directory as the server would, so the file is the same either way; it refuses a directory a running server holds, so export through that server instead.
 
 Export reads each tag in pages of about 100,000 points (`--page N` to change it) and writes each page to the file as it goes, so a long history needs memory for a page, not for the whole export. From a server, a page is one `GET /recorded` answer with that many points as its `limit` (at most 1,000,000), the next one starting where the server says; from a stopped directory (`--dir`), the same query is read from the directory, opening only the archive files the page's time range needs. Either way, however the tag's density changes, no page holds more than that many points. Readings written to a running server during an export are in the file if their page is read after they arrive. If the export fails, the partial file is removed.
+
+## compact
+
+```sh
+vajradb-cli compact --dir data
+```
+
+Folds the late readings of a stopped data directory into its archive's data files and removes the late files (see [Data on disk](data-on-disk.md)), as the server does after a seal once 16 late files have piled up: after an offline import of late readings, say, or whenever you want reads to stop merging them. It first seals what the directory's snapshot holds, as the server does when it stops, then prints how many late files it folded in. Every query answers as before. Like an offline import, it takes the directory's lock and refuses a directory a running server holds, and it refuses a path that is not a data directory. `--format vortex|parquet` picks the file format of the data files it rewrites (Vortex by default; old and new files can differ).
 
 ## inspect
 

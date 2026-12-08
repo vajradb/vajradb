@@ -10,6 +10,8 @@ Every notable change to VajraDB is listed here. The format follows [Keep a Chang
 - **MCP for AI agents**: `vajradb-server` serves the Model Context Protocol at `/mcp` on its HTTP address, behind the same tokens and TLS, so Claude Code and other MCP clients can list tags and run the snapshot, recorded, interpolated, plot, time-weighted and SQL queries, read-only, in pages of a row limit (docs/user/mcp.md).
 - `vajradb-cli import` reads Parquet written by other tools: `tag` as any Arrow text type (Utf8, LargeUtf8, Utf8View or dictionary-encoded), `t` as a timestamp in any unit or Int64, and Snappy-compressed files (the default of pyarrow, pandas, DuckDB and Spark).
 
+- `vajradb-cli compact --dir DIR` compacts a stopped data directory on demand, after an offline import of late readings say, and prints how many late files it folded in; it refuses a directory a running server holds.
+
 ### Changed
 
 - **Faster plot and time-weighted queries over long ranges**: `/plot` and `/time-weighted` answer each archive block that lies inside the range (for plot, inside one interval) and has no late readings near it from its summary instead of reading its points, with the same answers (a time-weighted integral can differ in the last bits, the sum being taken in another order). Summary files gain the times of each block's minimum and maximum; files written by 0.1 are still read.

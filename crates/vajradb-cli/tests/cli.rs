@@ -1,6 +1,7 @@
 //! Runs `vajradb-cli` against the server binary: imports CSV series, reads them back through
 //! the server, exports every tag and checks the export bit for bit; imports into and exports
-//! from a data directory offline, refused while a server holds it; inspects archive files; runs the benchmark on a CSV; makes tokens and
+//! from a data directory offline, refused while a server holds it; compacts one offline;
+//! inspects archive files; runs the benchmark on a CSV; makes tokens and
 //! imports and exports through a server that requires them, over HTTPS.
 //!
 //! Needs `vajradb-server` built next to `vajradb-cli`, as `cargo test` at the workspace root
@@ -1296,5 +1297,136 @@ fn import_reads_parquet_written_by_other_tools() {
         !success && text.contains("numbers.parquet: expected the columns"),
         "{text}"
     );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Every query the server answers for `tag` over a few ranges: recorded, interpolated and
+/// plot as JSON text, so they compare bit for bit, and each time-weighted answer as numbers.
+fn every_query(server: &Server, tag: &str) -> (String, Vec<(f64, i64)>) {
+    let (mut text, mut weighted) = (String::new(), Vec::new());
+    for (start, end) in [
+        (0, 2999),
+        (-100, 5000),
+        (10, 990),
+        (1003, 1500),
+        (2500, 2600),
+    ] {
+        let range = format!("tag={tag}&start={start}&end={end}");
+        for query in [
+            "recorded?",
+            "interpolated?interval=7&",
+            "plot?intervals=13&",
+        ] {
+            text += &server.send("GET", &format!("/{query}{range}"), "");
+        }
+        let w: Value =
+            serde_json::from_str(&server.send("GET", &format!("/time-weighted?{range}"), ""))
+                .unwrap();
+        weighted.push((
+            w["integral"].as_f64().unwrap(),
+            w["duration"].as_i64().unwrap(),
+        ));
+    }
+    (text, weighted)
+}
+
+/// Time-weighted answers the same, up to the last bits of an integral summed in another order
+/// (from summaries once the late points are folded in).
+fn same_weighted(a: &[(f64, i64)], b: &[(f64, i64)]) {
+    assert_eq!(a.len(), b.len());
+    for (x, y) in a.iter().zip(b) {
+        assert_eq!(x.1, y.1);
+        assert!(
+            (x.0 - y.0).abs() <= 1e-12 * y.0.abs().max(1.0),
+            "{x:?} vs {y:?}"
+        );
+    }
+}
+
+#[test]
+fn compact_folds_an_offline_import_s_late_files_in() {
+    let dir = temp_dir("compact");
+    let data = dir.join("data");
+    let d = data.to_str().unwrap();
+    // On time, every seventh reading left out; then those, late, in four imports (four late
+    // files), the first block's wrong at first and right in a later import.
+    let on_time: Vec<_> = (0..3000)
+        .filter(|t| t % 7 != 3)
+        .map(|t| (t, reading(t)))
+        .collect();
+    let file = csv(&dir, "TI-1.csv", &on_time);
+    ok(&[
+        "import",
+        "--dir",
+        d,
+        "--codec",
+        "swinging_door",
+        "--dev",
+        "0.5",
+        &file,
+    ]);
+    let late = |from: i64, to: i64, off: f64| -> Vec<(i64, f64)> {
+        (from..to)
+            .filter(|t| t % 7 == 3)
+            .map(|t| (t, reading(t) + off))
+            .collect()
+    };
+    for (k, points) in [
+        late(0, 1000, 100.0),
+        late(1000, 2000, 0.0),
+        late(0, 1000, 0.0),
+        late(2000, 3000, 0.0),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let file = csv(&dir, &format!("late{k}.csv"), points);
+        ok(&["import", "--dir", d, "--tag", "TI-1", &file]);
+    }
+    let late_files = || {
+        std::fs::read_dir(data.join("archive"))
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .contains(".late.")
+            })
+            .count()
+    };
+    assert_eq!(late_files(), 8, "four late files and their summaries");
+
+    let server = Server::start(&data);
+    let before = every_query(&server, "TI-1");
+    // While the server holds the directory, compact refuses it.
+    let (success, text) = cli(&["compact", "--dir", d]);
+    assert!(!success && text.contains("another process"), "{text}");
+    server.stop();
+
+    let text = ok(&["compact", "--dir", d]);
+    assert!(text.contains("folded 4 late files"), "{text}");
+    assert_eq!(late_files(), 0);
+    assert!(!data.join("archive/compaction").exists());
+    let server = Server::start(&data);
+    let after = every_query(&server, "TI-1");
+    assert_eq!(after.0, before.0);
+    same_weighted(&after.1, &before.1);
+    // The late readings read back exactly, the first import's wrong values replaced.
+    let at: Value =
+        serde_json::from_str(&server.send("GET", "/recorded?tag=TI-1&start=3&end=3", "")).unwrap();
+    assert_eq!(at[0]["v"].as_f64(), Some(reading(3)));
+    server.stop();
+
+    let text = ok(&["compact", "--dir", d]);
+    assert!(text.contains("folded 0 late files"), "{text}");
+    let (success, text) = cli(&["compact", "--dir", dir.join("none").to_str().unwrap()]);
+    assert!(
+        !success && text.contains("no such data directory"),
+        "{text}"
+    );
+    assert!(!dir.join("none").exists());
+    let (success, text) = cli(&["compact"]);
+    assert!(!success && text.contains("needs --dir"), "{text}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
