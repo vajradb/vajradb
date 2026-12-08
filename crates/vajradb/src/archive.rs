@@ -514,13 +514,21 @@ impl Archive {
         self.sync_dir()
     }
 
-    // ponytail: reads each whole data file; read only the tag's rows once files get large.
+    /// The points of the blocks `files` names, reading only each block's rows (its summary's
+    /// row range) from its data file.
     fn read_files(&self, files: &[(String, Summary)]) -> Result<(Vec<Point>, Vec<Quality>)> {
         let (mut points, mut quality) = (Vec::new(), Vec::new());
         for (file, s) in files {
             let (f, _) = Format::of(file).ok_or("archive file of unknown format")?;
-            let batch = f.read(fs::read(self.dir.join(file))?)?;
-            let batch = batch.slice(s.offset, s.count);
+            let batch = f.read_rows(&self.dir.join(file), s.offset, s.count)?;
+            if batch.num_rows() != s.count {
+                return Err(format!(
+                    "{file}: {} rows where its summary has {}",
+                    batch.num_rows(),
+                    s.count
+                )
+                .into());
+            }
             let t = column::<Int64Array>(&batch, "t")?.values();
             let k = column::<Int64Array>(&batch, "v")?.values();
             let q = column::<UInt32Array>(&batch, "q")?.values();
@@ -1209,6 +1217,56 @@ mod tests {
         let q = vec![GOOD; 3];
         let exact = runs_of("x", true, 0.0, vec![(0, 0.1), (1, 0.2), (2, 0.3)], q);
         assert_eq!((exact.len(), exact[0].step, exact[0].hold), (1, 0.0, true));
+    }
+
+    /// Reading one tag's block from seals of many tags, whole files then the tag's rows only
+    /// (`cargo test --release reading_a_tag_reads_its_rows -- --ignored --nocapture`).
+    #[test]
+    #[ignore]
+    fn reading_a_tag_reads_its_rows() {
+        for format in Format::ALL {
+            let dir = temp_dir(&format!("rows-{format:?}"));
+            let mut archive = Archive::open(&dir, format).unwrap();
+            // 20 seals of 1,000 tags, 3,600 lossless points each.
+            for seal in 0..20i64 {
+                let blocks = (0..1000)
+                    .map(|k| {
+                        let times = seal * 3600..(seal + 1) * 3600;
+                        let points: Vec<Point> =
+                            times.map(|t| (t, value("exact", t + k))).collect();
+                        Block {
+                            tag: format!("tag{k:04}"),
+                            step: 0.0,
+                            hold: false,
+                            late: false,
+                            quality: vec![GOOD; points.len()],
+                            points,
+                            raw: None,
+                        }
+                    })
+                    .collect();
+                archive.write(blocks).unwrap();
+            }
+            let files = archive.index["tag0500"].clone();
+            let time = |read: &dyn Fn(&str, &Summary) -> usize| {
+                let started = std::time::Instant::now();
+                let n: usize = files.iter().map(|(f, s)| read(f, s)).sum();
+                assert_eq!(n, 20 * 3600);
+                started.elapsed() / 20
+            };
+            let whole = time(&|f, s| {
+                let batch = format.read(fs::read(dir.join(f)).unwrap()).unwrap();
+                batch.slice(s.offset, s.count).num_rows()
+            });
+            let rows = time(&|f, s| {
+                let batch = format.read_rows(&dir.join(f), s.offset, s.count).unwrap();
+                batch.num_rows()
+            });
+            eprintln!(
+                "{format:?}: one tag of 1,000 from a file: whole file {whole:?}, its rows {rows:?}"
+            );
+            fs::remove_dir_all(&dir).unwrap();
+        }
     }
 
     #[test]

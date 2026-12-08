@@ -12,6 +12,10 @@ Every notable change to VajraDB is listed here. The format follows [Keep a Chang
 
 - **Smaller release binaries**: the server is about 119 MB instead of 170 MB, built with link-time optimisation across all crates.
 
+### Changed
+
+- **Faster reads of one tag**: a query reads only the tag's rows from each archive file, not the whole file with every tag in it; with 1,000 tags per seal, a tag's block reads about 50 times faster from Vortex and 600 times from Parquet.
+
 ## [0.1.0] - 2026-12-08
 
 The first release. Linux x86_64 and aarch64.

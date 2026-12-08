@@ -10,14 +10,19 @@
 //!
 //! The step is not stored in the file: it is a per-tag setting, passed back in on read.
 
+use std::fs::File;
 use std::io::Write;
+use std::path::Path;
 use std::sync::Arc;
 
 use arrow_array::{Array, Float64Array, Int64Array, RecordBatch, RecordBatchReader, StructArray};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use parquet::arrow::ArrowWriter;
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::arrow::arrow_reader::{
+    ArrowReaderOptions, ParquetRecordBatchReaderBuilder, RowSelection, RowSelector,
+};
 use parquet::basic::{Compression, ZstdLevel};
+use parquet::file::metadata::PageIndexPolicy;
 use parquet::file::properties::WriterProperties;
 use vortex::VortexSessionDefault;
 use vortex::array::VortexSessionExecute;
@@ -185,6 +190,17 @@ impl Format {
             Format::Parquet => read_parquet(bytes),
         }
     }
+
+    /// Rows `offset..offset + count` of the file at `path`, every column, as `read` would
+    /// give them sliced; `count` past the end gives the rows there are. Only the parts of
+    /// the file that hold those rows are read and decoded, as far as the format allows:
+    /// Vortex's chunks, Parquet's pages (through its page index).
+    pub fn read_rows(self, path: &Path, offset: usize, count: usize) -> Result<RecordBatch> {
+        match self {
+            Format::Vortex => read_vortex_rows(path, offset, count),
+            Format::Parquet => read_parquet_rows(path, offset, count),
+        }
+    }
 }
 
 /// The batch as a Parquet file, compressed with zstd.
@@ -230,6 +246,20 @@ pub fn read_parquet(bytes: Vec<u8>) -> Result<RecordBatch> {
     Ok(arrow_select::concat::concat_batches(&schema, &batches)?)
 }
 
+/// Rows `offset..offset + count` of a Parquet file made by [`write_parquet`].
+fn read_parquet_rows(path: &Path, offset: usize, count: usize) -> Result<RecordBatch> {
+    let options = ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Optional);
+    let builder =
+        ParquetRecordBatchReaderBuilder::try_new_with_options(File::open(path)?, options)?;
+    let rows = builder.metadata().file_metadata().num_rows() as usize;
+    let (offset, count) = (offset.min(rows), count.min(rows - offset.min(rows)));
+    let selection = RowSelection::from(vec![RowSelector::skip(offset), RowSelector::select(count)]);
+    let reader = builder.with_row_selection(selection).build()?;
+    let schema = reader.schema();
+    let batches = reader.collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(arrow_select::concat::concat_batches(&schema, &batches)?)
+}
+
 /// The batch as a Vortex file, with Vortex's compact preset (Pco for numbers, zstd for binary):
 /// several times smaller than the default preset on VajraDB's data, at some cost in decode speed.
 pub fn write_vortex(batch: &RecordBatch) -> Result<Vec<u8>> {
@@ -260,6 +290,27 @@ pub fn read_vortex(bytes: Vec<u8>) -> Result<RecordBatch> {
         .open_options()
         .open_buffer(bytes)?
         .scan()?
+        .into_array_iter(&runtime)?
+        .read_all()?;
+    let arrow = array.execute_arrow(None, &mut session.create_execution_ctx())?;
+    let st = arrow
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .ok_or("Vortex file is not a table")?;
+    Ok(RecordBatch::from(st.clone()))
+}
+
+/// Rows `offset..offset + count` of a Vortex file made by [`write_vortex`].
+fn read_vortex_rows(path: &Path, offset: usize, count: usize) -> Result<RecordBatch> {
+    let runtime = SingleThreadRuntime::default();
+    let session = vortex_session(&runtime);
+    let file = runtime.block_on(session.open_options().open_path(path))?;
+    let rows = file.row_count();
+    let start = (offset as u64).min(rows);
+    let end = start.saturating_add(count as u64).min(rows);
+    let array = file
+        .scan()?
+        .with_row_range(start..end)
         .into_array_iter(&runtime)?
         .read_all()?;
     let arrow = array.execute_arrow(None, &mut session.create_execution_ctx())?;
@@ -383,6 +434,34 @@ mod tests {
         w.write(&to_batch(&points[60..], 0.0)).unwrap();
         let back = read_parquet(w.finish().unwrap()).unwrap();
         assert_eq!(from_batch(&back, 0.0).unwrap(), points);
+    }
+
+    #[test]
+    fn reads_a_row_range_as_the_whole_file_sliced() {
+        let dir = std::env::temp_dir().join(format!("vajradb-file-rows-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let points: Vec<Point> = (0..300_000).map(|t| (t, (t % 977) as f64 * 0.5)).collect();
+        let batch = to_batch(&points, 0.5);
+        for format in Format::ALL {
+            let path = dir.join(format!("rows.{}", format.extension()));
+            std::fs::write(&path, format.write(&batch).unwrap()).unwrap();
+            for (offset, count) in [
+                (0, 1),
+                (0, 300_000),
+                (123_456, 70_000),
+                (299_990, 50),
+                (300_000, 5),
+            ] {
+                let rows = format.read_rows(&path, offset, count).unwrap();
+                let end = (offset + count).min(300_000);
+                assert_eq!(
+                    from_batch(&rows, 0.5).unwrap(),
+                    points[offset..end],
+                    "{format:?} {offset}+{count}"
+                );
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
