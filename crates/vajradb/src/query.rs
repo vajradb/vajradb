@@ -13,7 +13,7 @@
 //! tag's bound, so the old values one time unit either side are stored with it: every other
 //! time reads as before (up to floating-point rounding).
 
-use crate::archive::Archive;
+use crate::archive::{Archive, Summary};
 use crate::catalog::Codec;
 use crate::codec::{self, Point};
 use crate::file::Result;
@@ -53,8 +53,49 @@ impl Series {
         start: i64,
         end: i64,
     ) -> Result<Series> {
+        Ok(Self::of_with(archive, snapshot, tag, codec, start, end, None)?.0)
+    }
+
+    /// [`Series::of`], but with `summarized`, each archive block that it accepts, and that no late
+    /// point comes within one time unit of, is not read: it stands as the points
+    /// [`Archive::read_around_with`] gives for it, and its summary is returned. The series
+    /// is then right only outside those blocks, and only at the points standing for them.
+    fn of_with(
+        archive: &Archive,
+        snapshot: &Snapshot,
+        tag: &str,
+        codec: Codec,
+        start: i64,
+        end: i64,
+        summarized: Option<&dyn Fn(&Summary) -> bool>,
+    ) -> Result<(Series, Vec<Summary>)> {
         let end = end.max(start);
-        let (mut points, mut quality) = archive.read_around(tag, start, end)?;
+        let hold = codec == Codec::Deadband;
+        let snapshot_late = snapshot.late(tag);
+        // A late point within a block, or a bracket one unit outside it, changes its points.
+        // Blocks taken from summaries lie inside the range, so the late points near them do.
+        // ponytail: the late files overlapping the range are read twice, here and for the
+        // merge below; compaction empties them.
+        let mut near = Vec::new();
+        if summarized.is_some() {
+            let (lo, hi) = (start.saturating_sub(1), end.saturating_add(1));
+            near = archive
+                .read_late(tag, lo, hi)?
+                .0
+                .iter()
+                .map(|p| p.0)
+                .collect();
+        }
+        near.extend(snapshot_late.iter().map(|(p, _)| p.0));
+        near.sort_unstable();
+        let untouched = |s: &Summary| {
+            let (lo, hi) = (s.first.0.0.saturating_sub(1), s.last.0.0.saturating_add(1));
+            let i = near.partition_point(|&t| t < lo);
+            near.get(i).is_none_or(|&t| t > hi)
+        };
+        let (mut points, mut quality, spans) = archive.read_around_with(tag, start, end, &|s| {
+            summarized.is_some_and(|f| s.hold == hold && f(s) && untouched(s))
+        })?;
         let sealed = archive.summaries(tag).last().map(|s| s.last.0.0);
         let (p, q) = snapshot.unsealed(tag);
         for (p, q) in p.into_iter().zip(q) {
@@ -67,7 +108,7 @@ impl Series {
         let mut series = Series {
             points,
             quality,
-            hold: codec == Codec::Deadband,
+            hold,
         };
         // The stored points nearest outside the range, `a` before and `b` after, are kept or
         // replaced by a late point at their time, so the merged history has a point at each:
@@ -84,7 +125,7 @@ impl Series {
         let hi = b.map_or(i64::MAX, |b| b.saturating_add(1));
         let (p, q) = archive.read_late(tag, lo, hi)?;
         let mut late: Vec<_> = p.into_iter().zip(q).collect();
-        late.extend(snapshot.late(tag));
+        late.extend(snapshot_late);
         late.retain(|(p, _)| (lo..=hi).contains(&p.0));
         series.merge(late, codec != Codec::Lossless);
         // Beyond `a` and `b` the stored points read may be missing some, so the merge may
@@ -96,7 +137,7 @@ impl Series {
         series.quality.truncate(j);
         series.points.drain(..i);
         series.quality.drain(..i);
-        Ok(series)
+        Ok((series, spans))
     }
 
     /// Merges in `late` points, in the order written, so that the last at each time wins;
@@ -214,6 +255,12 @@ impl Series {
     /// covered by stored points and not Bad, and that time. Their quotient is the
     /// time-weighted average.
     pub fn time_weighted(&self, start: i64, end: i64) -> (f64, i64) {
+        self.time_weighted_with(start, end, &[])
+    }
+
+    /// [`Series::time_weighted`], with the blocks `spans` (in time order, each from `start`
+    /// to `end`) taken from their summaries rather than from the points standing for them.
+    fn time_weighted_with(&self, start: i64, end: i64, spans: &[Summary]) -> (f64, i64) {
         let (mut integral, mut duration) = (0.0, 0);
         let first = self
             .points
@@ -223,6 +270,14 @@ impl Series {
             let (a, z) = (self.points[i], self.points[i + 1]);
             if a.0 >= end {
                 break;
+            }
+            let span = spans.partition_point(|s| s.first.0.0 <= a.0).checked_sub(1);
+            if let Some(s) = span.map(|k| &spans[k]).filter(|s| z.0 <= s.last.0.0) {
+                if a.0 == s.first.0.0 {
+                    integral += s.integral;
+                    duration += s.duration;
+                }
+                continue;
             }
             let (lo, hi) = (a.0.max(start), z.0.min(end));
             if lo >= hi || is_bad(self.between(i)) {
@@ -256,6 +311,56 @@ impl Series {
             self.quality[i].max(self.quality[i + 1]) // the higher severity bits are the worse
         }
     }
+}
+
+/// [`Series::plot`] of `tag`'s history from `start` to `end` ([`Series::of`]), the same
+/// answer, but each archive block (a seal's, or a run of a compacted file's) that lies wholly
+/// inside one plot interval and that no late point comes within one time unit of is answered
+/// from its summary rather than read: its first and last points and those holding its min
+/// and max are all a plot keeps of it. Blocks whose summaries lack the min's and max's times
+/// (written by 0.1) are read.
+///
+/// # Panics
+/// If `intervals` is 0.
+pub fn plot(
+    archive: &Archive,
+    snapshot: &Snapshot,
+    tag: &str,
+    codec: Codec,
+    start: i64,
+    end: i64,
+    intervals: usize,
+) -> Result<Vec<(Point, Quality)>> {
+    assert!(intervals > 0, "intervals must be positive");
+    let width = end as i128 - start as i128 + 1;
+    let part = |t: i64| (t as i128 - start as i128) * intervals as i128 / width;
+    let inside = |s: &Summary| {
+        s.extremes.is_some()
+            && start <= s.first.0.0
+            && s.last.0.0 <= end
+            && part(s.first.0.0) == part(s.last.0.0)
+    };
+    let (series, _) = Series::of_with(archive, snapshot, tag, codec, start, end, Some(&inside))?;
+    Ok(series.plot(start, end, intervals))
+}
+
+/// [`Series::time_weighted`] of `tag`'s history from `start` to `end` ([`Series::of`]),
+/// with each archive block that lies wholly inside the range and that no late point comes
+/// within one time unit of taken from its summary's integral rather than read. The duration
+/// is the same; the integral is the same sum taken in another order, so it can differ from
+/// [`Series::time_weighted`]'s in the last bits (see docs/design.md, Queries).
+pub fn time_weighted(
+    archive: &Archive,
+    snapshot: &Snapshot,
+    tag: &str,
+    codec: Codec,
+    start: i64,
+    end: i64,
+) -> Result<(f64, i64)> {
+    let inside = |s: &Summary| start <= s.first.0.0 && s.last.0.0 <= end;
+    let (series, spans) =
+        Series::of_with(archive, snapshot, tag, codec, start, end, Some(&inside))?;
+    Ok(series.time_weighted_with(start, end, &spans))
 }
 
 #[cfg(test)]
@@ -793,6 +898,116 @@ mod tests {
         eprintln!(
             "one-hour read with {late} late files: {before:?}; after compaction ({took:?}): {after:?}"
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Checks `plot` and `time_weighted` against the decoding path's answers over many
+    /// ranges and interval counts; returns how many blocks they took from summaries.
+    fn summaries_answer_as_points(archive: &Archive, snapshot: &Snapshot) -> usize {
+        let mut summarized = 0;
+        let mut ranges = ranges();
+        ranges.extend([(0, 11_999), (-5000, 20_000), (1000, 8999), (2000, 2699)]);
+        for tag in RANGE_TAGS {
+            let codec = settings(tag).unwrap().codec;
+            for (k, &(start, end)) in ranges.iter().enumerate() {
+                let s = Series::of(archive, snapshot, tag, codec, start, end).unwrap();
+                let at = format!("{tag} {start}..={end}");
+                for intervals in [1, 12, 1 + k * 37 % 997] {
+                    assert_eq!(
+                        format!(
+                            "{:?}",
+                            plot(archive, snapshot, tag, codec, start, end, intervals)
+                        ),
+                        format!("{:?}", Ok::<_, ()>(s.plot(start, end, intervals))),
+                        "{at} in {intervals}"
+                    );
+                }
+                let (integral, duration) =
+                    time_weighted(archive, snapshot, tag, codec, start, end).unwrap();
+                let (expected, expected_duration) = s.time_weighted(start, end);
+                assert_eq!(duration, expected_duration, "{at}");
+                assert!(
+                    (integral - expected).abs() <= TOLERANCE * expected.abs().max(1.0),
+                    "{at}: {integral} vs {expected}"
+                );
+                let inside = |b: &Summary| start <= b.first.0.0 && b.last.0.0 <= end;
+                let (_, spans) =
+                    Series::of_with(archive, snapshot, tag, codec, start, end, Some(&inside))
+                        .unwrap();
+                summarized += spans.len();
+            }
+        }
+        summarized
+    }
+
+    /// How far a time-weighted integral from summaries may be from the decoding path's,
+    /// relative to it: the same terms summed in another order.
+    const TOLERANCE: f64 = 1e-12;
+
+    #[test]
+    fn summaries_answer_plot_and_time_weighted_as_points() {
+        for format in crate::file::Format::ALL {
+            let dir = std::env::temp_dir().join(format!(
+                "vajradb-query-summaries-{format:?}-{}",
+                std::process::id()
+            ));
+            fill_for_compaction(&dir, format, 12);
+            let (snapshot, mut archive) = open_in(&dir, format);
+            // Late points near most blocks: only the newest are taken from summaries.
+            let before = summaries_answer_as_points(&archive, &snapshot);
+            assert!(before > 0, "{format:?}");
+            // Compacted, runs and all: no late points left, so every block inside counts.
+            archive.compact(codec_of).unwrap();
+            let after = summaries_answer_as_points(&archive, &snapshot);
+            assert!(after > before * 3, "{format:?}: {before} then {after}");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    /// Plot and time-weighted over a long range, reading every point and from summaries
+    /// (`cargo test --release summaries_speed_up_long_ranges -- --ignored --nocapture`).
+    #[test]
+    #[ignore]
+    fn summaries_speed_up_long_ranges() {
+        use crate::file::Format;
+        let dir = std::env::temp_dir().join(format!("vajradb-query-long-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (mut snapshot, mut archive) = open_in(&dir, Format::Vortex);
+        // 200 seals of 3,600 points: 200 hours at one point a second.
+        for k in 0..200i64 {
+            for t in k * 3600..(k + 1) * 3600 {
+                write_all(&mut snapshot, t, GOOD);
+            }
+            snapshot.seal(|b| archive.write(b)).unwrap();
+        }
+        let end = 200 * 3600 - 1;
+        let codec = Codec::SwingingDoor;
+        let time = |f: &dyn Fn() -> String| {
+            let started = std::time::Instant::now();
+            let answer = f();
+            for _ in 0..4 {
+                f();
+            }
+            (started.elapsed() / 5, answer)
+        };
+        let s = || Series::of(&archive, &snapshot, "door", codec, 0, end).unwrap();
+        let (points, a) = time(&|| format!("{:?}", s().plot(0, end, 100)));
+        let (summaries, b) = time(&|| {
+            format!(
+                "{:?}",
+                plot(&archive, &snapshot, "door", codec, 0, end, 100)
+            )
+        });
+        assert_eq!(format!("Ok({a})"), b);
+        eprintln!("plot of 200 hours in 100 intervals: points {points:?}, summaries {summaries:?}");
+        let (points, _) = time(&|| format!("{:?}", s().time_weighted(0, end)));
+        let (summaries, _) = time(&|| {
+            format!(
+                "{:?}",
+                time_weighted(&archive, &snapshot, "door", codec, 0, end)
+            )
+        });
+        eprintln!("time-weighted over 200 hours: points {points:?}, summaries {summaries:?}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

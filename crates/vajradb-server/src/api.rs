@@ -10,10 +10,11 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
+use vajradb::archive::Archive;
 use vajradb::catalog::{Codec, Settings};
 use vajradb::codec::Point;
-use vajradb::query::Series;
-use vajradb::snapshot::Quality;
+use vajradb::query::{self, Series};
+use vajradb::snapshot::{Quality, Snapshot};
 
 use crate::Db;
 use crate::auth::{self, Tokens};
@@ -186,19 +187,23 @@ struct RangeQuery {
 /// `tag`'s history around `start..=end` (see [`Series::of`]); 404 if the catalog doesn't
 /// have it.
 pub(crate) fn series(db: &Db, tag: &str, start: i64, end: i64) -> Answer<Series> {
+    read(db, tag, |a, s, codec| {
+        Series::of(a, s, tag, codec, start, end)
+    })
+}
+
+/// `read` on the archive, the snapshot and `tag`'s codec; 404 if the catalog doesn't have it.
+fn read<T>(
+    db: &Db,
+    tag: &str,
+    read: impl FnOnce(&Archive, &Snapshot, Codec) -> vajradb::file::Result<T>,
+) -> Answer<T> {
     let settings = db.catalog.read().unwrap().get(tag);
     let settings =
         settings.ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("no tag {tag:?}")))?;
     let store = db.store.lock().unwrap();
-    Series::of(
-        &store.archive,
-        &store.snapshot,
-        tag,
-        settings.codec,
-        start,
-        end,
-    )
-    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+    read(&store.archive, &store.snapshot, settings.codec)
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
 async fn current(State(db): State<Arc<Db>>, Query(q): Query<TagQuery>) -> Answer<Json<Out>> {
@@ -305,13 +310,11 @@ async fn plot(State(db): State<Arc<Db>>, Query(q): Query<RangeQuery>) -> Answer<
         .filter(|i| (1..=MAX_VALUES / 4).contains(i))
         .ok_or_else(|| bad_request(format!("intervals must be from 1 to {}", MAX_VALUES / 4)))?;
     blocking(db, move |db| {
-        let s = series(db, &q.tag, q.start, q.end)?;
-        Ok(Json(
-            s.plot(q.start, q.end, intervals as usize)
-                .into_iter()
-                .map(Out::stored)
-                .collect(),
-        ))
+        let (start, end) = (q.start, q.end);
+        let plot = read(db, &q.tag, |a, s, codec| {
+            query::plot(a, s, &q.tag, codec, start, end, intervals as usize)
+        })?;
+        Ok(Json(plot.into_iter().map(Out::stored).collect()))
     })
     .await
 }
@@ -330,8 +333,9 @@ async fn time_weighted(
     Query(q): Query<RangeQuery>,
 ) -> Answer<Json<TimeWeighted>> {
     blocking(db, move |db| {
-        let (integral, duration) =
-            series(db, &q.tag, q.start, q.end)?.time_weighted(q.start, q.end);
+        let (integral, duration) = read(db, &q.tag, |a, s, codec| {
+            query::time_weighted(a, s, &q.tag, codec, q.start, q.end)
+        })?;
         Ok(Json(TimeWeighted {
             average: (duration > 0).then(|| integral / duration as f64),
             integral,

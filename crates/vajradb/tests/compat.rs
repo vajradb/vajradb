@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use vajradb::archive::Archive;
 use vajradb::catalog::{Catalog, Codec, Settings, Unit};
 use vajradb::file::Format;
-use vajradb::query::Series;
+use vajradb::query::{self, Series};
 use vajradb::snapshot::{GOOD, Quality, Snapshot, is_bad};
 
 const BAD: Quality = 0x8000_0000;
@@ -220,6 +220,23 @@ fn a_0_1_data_directory_opens() {
             );
             for (_, t, v, _) in of_tag(&lates) {
                 assert_eq!(series.at(t), Some((Some(v), GOOD)), "{tag}: late at {t}");
+            }
+            // Plot and time-weighted from 0.1's summaries (without the times of min and
+            // max: plot reads those blocks) answer as the points do.
+            for (start, end) in [(0, 2490), (5, 1995), (1000, 1990), (i64::MIN, i64::MAX)] {
+                let codec = settings.codec;
+                for intervals in [1, 7, 100] {
+                    let plot = query::plot(&archive, &snapshot, tag, codec, start, end, intervals);
+                    assert_eq!(plot.unwrap(), series.plot(start, end, intervals), "{tag}");
+                }
+                let (i, d) =
+                    query::time_weighted(&archive, &snapshot, tag, codec, start, end).unwrap();
+                let (expected, duration) = series.time_weighted(start, end);
+                assert_eq!(d, duration, "{tag}");
+                assert!(
+                    (i - expected).abs() <= 1e-12 * expected.abs().max(1.0),
+                    "{tag}"
+                );
             }
             let (_, t, v, q) = *of_tag(&all).last().unwrap();
             assert_eq!(

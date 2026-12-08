@@ -85,9 +85,13 @@ pub struct Summary {
     pub count: usize,
     pub first: (Point, Quality),
     pub last: (Point, Quality),
-    /// Over points that are not Bad; NaN if there are none.
+    /// Over points that are not Bad, ordered by [`f64::total_cmp`]; NaN if there are none.
     pub min: f64,
     pub max: f64,
+    /// Where a plot finds `min` and `max`: the time and quality of the first point holding
+    /// `min` and of the last holding `max`, as [`Series::plot`] picks them; the inner `None`
+    /// if every point is Bad. The outer `None` in summaries written by 0.1, which lack them.
+    pub extremes: Option<Option<[(i64, Quality); 2]>>,
     /// The time-weighted integral of the stored signal, read as `hold` says, over the
     /// intervals that are not Bad, and the time those intervals cover. An interval between
     /// two points takes the worse of their qualities (with `hold`, the first point's).
@@ -246,13 +250,51 @@ impl Archive {
         start: i64,
         end: i64,
     ) -> Result<(Vec<Point>, Vec<Quality>)> {
+        let (points, quality, _) = self.read_around_with(tag, start, end, &|_| false)?;
+        Ok((points, quality))
+    }
+
+    /// [`Archive::read_around`], but each block that `summarized` accepts is not read: it
+    /// stands as its first and last points and the points holding its min and max (those
+    /// its summary knows, [`Summary::extremes`]), and its summary is returned, in time order.
+    pub fn read_around_with(
+        &self,
+        tag: &str,
+        start: i64,
+        end: i64,
+        summarized: &dyn Fn(&Summary) -> bool,
+    ) -> Result<(Vec<Point>, Vec<Quality>, Vec<Summary>)> {
         let files = self.index.get(tag).map_or(&[][..], |f| &f[..]);
         // A tag's blocks follow one another in time: seals are in order, late points apart.
         let a = files
             .partition_point(|(_, s)| s.last.0.0 < start)
             .saturating_sub(1);
         let b = (files.partition_point(|(_, s)| s.first.0.0 <= end) + 1).min(files.len());
-        self.read_files(files.get(a..b).unwrap_or_default())
+        let (mut points, mut quality, mut spans) = (Vec::new(), Vec::new(), Vec::new());
+        let mut read = Vec::new(); // consecutive blocks to read, read together
+        for block in files.get(a..b).unwrap_or_default() {
+            let s = &block.1;
+            if !summarized(s) {
+                read.push(block.clone());
+                continue;
+            }
+            let (p, q) = self.read_files(&std::mem::take(&mut read))?;
+            points.extend(p);
+            quality.extend(q);
+            let mut stand = vec![s.first, s.last];
+            if let Some(Some([(tn, qn), (tx, qx)])) = s.extremes {
+                stand.extend([((tn, s.min), qn), ((tx, s.max), qx)]);
+            }
+            stand.sort_by_key(|(p, _)| p.0);
+            stand.dedup_by_key(|(p, _)| p.0);
+            points.extend(stand.iter().map(|(p, _)| *p));
+            quality.extend(stand.iter().map(|(_, q)| *q));
+            spans.push(s.clone());
+        }
+        let (p, q) = self.read_files(&read)?;
+        points.extend(p);
+        quality.extend(q);
+        Ok((points, quality, spans))
     }
 
     /// `tag`'s late blocks that hold a point from `start` to `end`, in the order written, each
@@ -687,13 +729,15 @@ fn decode(s: &Summary, k: i64) -> f64 {
 /// The summary of `b`, for values as they will read back (snapped to the grid already).
 fn summarize(b: &Block, decimals: i64) -> Summary {
     let n = b.points.len();
+    // As `Series::plot` picks them: the first smallest and the last largest.
     let good = || {
         b.points
             .iter()
             .zip(&b.quality)
             .filter(|(_, q)| !is_bad(**q))
-            .map(|(p, _)| p.1)
     };
+    let min = good().min_by(|x, y| x.0.1.total_cmp(&y.0.1));
+    let max = good().max_by(|x, y| x.0.1.total_cmp(&y.0.1));
     let (mut integral, mut duration) = (0.0, 0);
     for i in 1..n {
         let (a, z) = (b.points[i - 1], b.points[i]);
@@ -709,7 +753,6 @@ fn summarize(b: &Block, decimals: i64) -> Summary {
         integral += dt as f64 * if b.hold { a.1 } else { (a.1 + z.1) / 2.0 };
         duration += dt;
     }
-    let none = good().next().is_none();
     Summary {
         tag: b.tag.clone(),
         step: b.step,
@@ -719,16 +762,9 @@ fn summarize(b: &Block, decimals: i64) -> Summary {
         count: n,
         first: (b.points[0], b.quality[0]),
         last: (b.points[n - 1], b.quality[n - 1]),
-        min: if none {
-            f64::NAN
-        } else {
-            good().fold(f64::INFINITY, f64::min)
-        },
-        max: if none {
-            f64::NAN
-        } else {
-            good().fold(f64::NEG_INFINITY, f64::max)
-        },
+        min: min.map_or(f64::NAN, |p| p.0.1),
+        max: max.map_or(f64::NAN, |p| p.0.1),
+        extremes: Some(min.zip(max).map(|(n, x)| [(n.0.0, *n.1), (x.0.0, *x.1)])),
         integral,
         duration,
     }
@@ -741,6 +777,12 @@ fn summary_batch(summaries: &[Summary]) -> RecordBatch {
         |g: fn(&Summary) -> i64| Arc::new(Int64Array::from_iter_values(summaries.iter().map(g)));
     let u =
         |g: fn(&Summary) -> u32| Arc::new(UInt32Array::from_iter_values(summaries.iter().map(g)));
+    // Null where every point is Bad.
+    let at = |k: usize| {
+        summaries
+            .iter()
+            .map(move |s| s.extremes.flatten().map(|e| e[k]))
+    };
     RecordBatch::try_from_iter([
         (
             "tag",
@@ -768,6 +810,22 @@ fn summary_batch(summaries: &[Summary]) -> RecordBatch {
         ("max", f(|s| s.max)),
         ("integral", f(|s| s.integral)),
         ("duration", i(|s| s.duration)),
+        (
+            "min_t",
+            Arc::new(Int64Array::from_iter(at(0).map(|e| e.map(|e| e.0)))),
+        ),
+        (
+            "min_q",
+            Arc::new(UInt32Array::from_iter(at(0).map(|e| e.map(|e| e.1)))),
+        ),
+        (
+            "max_t",
+            Arc::new(Int64Array::from_iter(at(1).map(|e| e.map(|e| e.0)))),
+        ),
+        (
+            "max_q",
+            Arc::new(UInt32Array::from_iter(at(1).map(|e| e.map(|e| e.1)))),
+        ),
     ])
     .expect("columns match")
 }
@@ -792,6 +850,15 @@ fn read_summaries(b: RecordBatch) -> Result<Vec<Summary>> {
     let (first_t, first_v, first_q) = (i("first_t")?, f("first_v")?, u("first_q")?);
     let (last_t, last_v, last_q) = (i("last_t")?, f("last_v")?, u("last_q")?);
     let (min, max, integral, duration) = (f("min")?, f("max")?, f("integral")?, i("duration")?);
+    // Missing from summaries written by 0.1.
+    let at = |t: &str, q: &str| -> Option<(&Int64Array, &UInt32Array)> {
+        Some((column(&b, t).ok()?, column(&b, q).ok()?))
+    };
+    let (min_at, max_at) = (at("min_t", "min_q"), at("max_t", "max_q"));
+    let extremes = |r: usize| {
+        let ((nt, nq), (xt, xq)) = min_at.zip(max_at)?;
+        Some((!nt.is_null(r)).then(|| [(nt.value(r), nq.value(r)), (xt.value(r), xq.value(r))]))
+    };
     Ok((0..b.num_rows())
         .map(|r| Summary {
             tag: tag[r].clone(),
@@ -806,6 +873,7 @@ fn read_summaries(b: RecordBatch) -> Result<Vec<Summary>> {
             max: max[r],
             integral: integral[r],
             duration: duration[r],
+            extremes: extremes(r),
         })
         .collect())
 }
@@ -954,6 +1022,14 @@ mod tests {
                     good.iter().copied().fold(f64::NEG_INFINITY, f64::max),
                     "{tag}"
                 );
+                // Where a plot finds them: the first smallest, the last largest.
+                let at = |want: f64, last: bool| {
+                    let mut hits = (0..s.count).filter(|&i| !is_bad(q[i]) && p[i].1 == want);
+                    let i = if last { hits.next_back() } else { hits.next() }.unwrap();
+                    (p[i].0, q[i])
+                };
+                let extremes = (!good.is_empty()).then(|| [at(s.min, false), at(s.max, true)]);
+                assert_eq!(s.extremes, Some(extremes), "{tag}");
                 // The integral, one time unit at a time with the readers, skipping units whose
                 // reading would be Bad.
                 let (mut integral, mut duration) = (0.0, 0);

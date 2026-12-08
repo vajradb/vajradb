@@ -43,7 +43,7 @@ To keep files small, values are stored as whole numbers and decoded with the tag
 - If `step` is above 0, the value is `v × step`.
 - Otherwise the block holds the readings exactly: if `decimals` is 0 or more, the value is `v / 10^decimals`; if it is -1, `v` holds the raw bits of a 64-bit float. That is every block of a lossless tag, and any block of a compressed tag that was smaller stored exactly.
 
-The summary file also gives, per tag, the first and last reading, the minimum and maximum, and the time-weighted integral with the time it covers.
+The summary file also gives, per tag, the first and last reading, the minimum and maximum with the time and quality of the readings holding them (`min_t`, `min_q`, `max_t`, `max_q`; summary files written by 0.1 lack these), and the time-weighted integral with the time it covers. Plot and time-weighted queries over a long range answer from these instead of reading every point.
 
 Readings that arrived late are in the `.late` files, with the same columns, stored exactly (step 0), and numbered in the order written. VajraDB merges them in when it reads a tag.
 
