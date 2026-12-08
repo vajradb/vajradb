@@ -9,7 +9,7 @@ Windows is planned, with the server and connectors as Windows services.
 Each release has, per target, a `vajradb-VERSION-TARGET.tar.gz` holding the four programs, and its SHA-256 checksum in a `.sha256` file. The targets are `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu` (64-bit ARM, such as a Raspberry Pi 4 or 5 or most edge gateways). They need glibc 2.35 or newer: Ubuntu 22.04, Debian 12, Fedora 36 or newer. On an older system (RHEL 9 and its rebuilds have 2.34), use the [container image](#container-image) or [build from source](#from-source).
 
 ```sh
-VERSION=0.1.0
+VERSION=0.1.1
 TARGET=$(uname -m)-unknown-linux-gnu
 curl -LO https://github.com/vajradb/vajradb/releases/download/v$VERSION/vajradb-$VERSION-$TARGET.tar.gz
 curl -LO https://github.com/vajradb/vajradb/releases/download/v$VERSION/vajradb-$VERSION-$TARGET.tar.gz.sha256
@@ -104,7 +104,7 @@ These run without authentication, on `127.0.0.1` only. Before the server listens
 Each release publishes the server as `ghcr.io/vajradb/vajradb`, for x86_64 and aarch64, tagged with the version and `latest`:
 
 ```sh
-docker run -d --name vajradb -p 127.0.0.1:8650:8650 -v vajradb-data:/data ghcr.io/vajradb/vajradb:0.1.0
+docker run -d --name vajradb -p 127.0.0.1:8650:8650 -v vajradb-data:/data ghcr.io/vajradb/vajradb:0.1.1
 ```
 
 See [In a container](server.md#in-a-container) for tokens and TLS in a container. The connectors have no image yet; run them from the release archive.
@@ -116,7 +116,7 @@ You need a recent stable Rust toolchain ([rustup.rs](https://rustup.rs)), a C co
 ```sh
 git clone https://github.com/vajradb/vajradb
 cd vajradb
-git checkout v0.1.0     # a release; leave it out for the latest code
+git checkout v0.1.1     # a release; leave it out for the latest code
 cargo build --release
 sudo install -m 755 target/release/vajradb-{server,mqtt,opcua,cli} /usr/local/bin/
 ```

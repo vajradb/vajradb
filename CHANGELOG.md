@@ -4,9 +4,9 @@ Every notable change to VajraDB is listed here. The format follows [Keep a Chang
 
 ## [Unreleased]
 
-## [0.1.1-rc.1] - 2026-12-08
+## [0.1.1] - 2026-12-08
 
-A release candidate for 0.1.1.
+Compaction, plot and time-weighted queries from summaries, MCP for AI agents, OPC UA browsing and node-list reloads, and streaming imports, including Parquet from other tools.
 
 ### Added
 
@@ -45,6 +45,6 @@ The first release. Linux x86_64 and aarch64.
 - **Releases**: binaries for Linux x86_64 and aarch64 with SHA-256 checksums, and a container image of the server, `ghcr.io/vajradb/vajradb`.
 - **Docs**: a user guide and the design and compression notes, at <https://vajradb.github.io/vajradb/>.
 
-[Unreleased]: https://github.com/vajradb/vajradb/compare/v0.1.1-rc.1...main
-[0.1.1-rc.1]: https://github.com/vajradb/vajradb/compare/v0.1.0...v0.1.1-rc.1
+[Unreleased]: https://github.com/vajradb/vajradb/compare/v0.1.1...main
+[0.1.1]: https://github.com/vajradb/vajradb/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/vajradb/vajradb/releases/tag/v0.1.0
