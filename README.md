@@ -38,6 +38,16 @@ The docs are an [mdBook](https://rust-lang.github.io/mdBook/) built from `docs/`
 - [Design](docs/design.md): data model, storage, queries, deployment, internal subsystems and scope
 - [Compression](docs/compression.md): the codecs and their error bound, numbers on public datasets, lossless storage, quality codes and open questions
 
+## Install
+
+From 0.1.0, each [release](https://github.com/vajradb/vajradb/releases) has the four binaries for Linux x86_64 and aarch64, with SHA-256 checksums, and the server as a container image (see [Running the server](docs/user/server.md#in-a-container)):
+
+```sh
+docker run -p 127.0.0.1:8650:8650 -v vajradb-data:/data ghcr.io/vajradb/vajradb
+```
+
+Or build from source, below.
+
 ## Build
 
 ```sh

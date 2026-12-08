@@ -40,6 +40,25 @@ WantedBy=multi-user.target
 
 Running as a Windows service is planned.
 
+### In a container
+
+Each release publishes an image of the server for x86_64 and aarch64, `ghcr.io/vajradb/vajradb` (tagged with the version, and `latest`). It runs as a non-root user (uid 65532) with its data directory in a volume at `/data`:
+
+```sh
+docker run -d --name vajradb -p 127.0.0.1:8650:8650 -v vajradb-data:/data ghcr.io/vajradb/vajradb
+curl localhost:8650/tags
+```
+
+Inside the container the server listens on `0.0.0.0:8650`, every address, since a published port arrives from outside the container. Without `--tokens` that means anyone who can reach the published port can read and write everything, so the example publishes it on `127.0.0.1` only. To publish it on a network other machines share, give it [tokens and a certificate](#authentication-and-tls): options after the image name are added to the defaults (`--dir /data --listen 0.0.0.0:8650`).
+
+```sh
+docker run -d --name vajradb -p 8650:8650 -v vajradb-data:/data -v /etc/vajradb:/etc/vajradb:ro \
+  ghcr.io/vajradb/vajradb --tokens /etc/vajradb/tokens \
+  --tls-cert /etc/vajradb/cert.pem --tls-key /etc/vajradb/key.pem
+```
+
+The files must be readable by uid 65532. `docker stop` sends SIGTERM, so the server seals before it exits; give it time to (`docker stop -t 60`) if a seal takes long. To build the image yourself, `docker build -t vajradb .` in the repository.
+
 ## Authentication and TLS
 
 With `--tokens`, every request needs a bearer token, and each token has a role that says what it may do. With `--tls-cert` and `--tls-key`, the server speaks HTTPS only, so tokens and data are encrypted on the network. Use both whenever the server listens beyond `127.0.0.1`.
