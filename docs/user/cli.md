@@ -23,7 +23,14 @@ vajradb-cli import --tag plant/area1/TI-101 --codec swinging_door --dev 0.5 TI-1
 vajradb-cli import TI-101.csv TI-102.csv     # tags named after the files, already defined
 ```
 
-Each file is one tag's series, in the same formats as the benchmark reads: `timestamp,value` per line (integer timestamps, strictly increasing) or just `value` (timestamps 0, 1, 2, ...); a header line is skipped, and commas, semicolons or tabs separate the fields. Readings get Good quality.
+Each file is one tag's series, in the same formats as the benchmark reads: `timestamp,value` per line (integer timestamps, strictly increasing) or just `value` (timestamps 0, 1, 2, ...); a header line is skipped, and commas, semicolons or tabs separate the fields. A third column, `timestamp,value,quality`, gives each reading's [quality code](quality.md), an OPC UA status code in decimal (`2147483648`) or hex (`0x80000000`); without it, readings get Good quality.
+
+A file that `export` wrote as CSV imports back as it is: its header line `tag,t,value,quality` marks it, and each row goes to the tag it names (so `--tag` is not taken), with its quality. Into lossless tags, the readings, Bad ones included, come back bit for bit:
+
+```sh
+vajradb-cli export --server http://old:8650 all.csv
+vajradb-cli import --server http://new:8650 --codec lossless all.csv
+```
 
 | Option | Default | |
 |---|---|---|

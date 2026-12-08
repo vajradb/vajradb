@@ -537,3 +537,78 @@ fn tokens_it_makes_open_an_https_server() {
     server.stop();
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn an_export_imports_back_with_its_qualities_bit_for_bit() {
+    let dir = temp_dir("quality");
+    // Good, Uncertain, Bad and a Good subcode, by turns; values with no short decimal form.
+    let codes = [0, 0x4000_0000u32, 0x8000_0000, 0x0094_0000];
+    let rows: Vec<(i64, f64, u32)> = (0..400)
+        .map(|t| (t * 3, (t as f64 * 0.1).sin() * 1e3, codes[t as usize % 4]))
+        .collect();
+    let mut text = String::from("time,value,quality\n");
+    for (i, (t, v, q)) in rows.iter().enumerate() {
+        // The quality in decimal or hex: both read the same.
+        let q = if i % 2 == 0 {
+            q.to_string()
+        } else {
+            format!("0x{q:x}")
+        };
+        text += &format!("{t},{v:?},{q}\n");
+    }
+    let file = dir.join("flow.csv");
+    std::fs::write(&file, text).unwrap();
+
+    let server = Server::start(&dir.join("a"));
+    let url = server.url();
+    for tag in [DOOR, EXACT] {
+        let f = file.to_str().unwrap();
+        ok(&[
+            "import", "--server", &url, "--tag", tag, "--codec", "lossless", f,
+        ]);
+    }
+    server.stop(); // seals
+    let server = Server::start(&dir.join("a"));
+    let a = dir.join("a.csv");
+    ok(&["export", "--server", &server.url(), a.to_str().unwrap()]);
+    server.stop();
+    let exported = read_csv(&a);
+    assert_eq!(exported.len(), 2 * rows.len());
+    for (tag, part) in [(DOOR, &exported[..400]), (EXACT, &exported[400..])] {
+        for (got, want) in part.iter().zip(&rows) {
+            assert_eq!((got.0.as_str(), got.1, got.3), (tag, want.0, want.2));
+            assert_eq!(got.2, want.1.to_bits(), "t {}", want.0);
+        }
+    }
+
+    // Back in, offline and through a server, and out again: the same file, byte for byte.
+    let b = dir.join("b");
+    let a_csv = a.to_str().unwrap();
+    ok(&[
+        "import",
+        "--dir",
+        b.to_str().unwrap(),
+        "--codec",
+        "lossless",
+        a_csv,
+    ]);
+    let b_csv = dir.join("b.csv");
+    ok(&[
+        "export",
+        "--dir",
+        b.to_str().unwrap(),
+        b_csv.to_str().unwrap(),
+    ]);
+    assert_eq!(std::fs::read(&b_csv).unwrap(), std::fs::read(&a).unwrap());
+    let server = Server::start(&dir.join("c"));
+    let url = server.url();
+    ok(&["import", "--server", &url, "--codec", "lossless", a_csv]);
+    let c_csv = dir.join("c.csv");
+    ok(&["export", "--server", &url, c_csv.to_str().unwrap()]);
+    assert_eq!(std::fs::read(&c_csv).unwrap(), std::fs::read(&a).unwrap());
+    // A file that names its tags takes no --tag.
+    let (success, text) = cli(&["import", "--server", &url, "--tag", "x", a_csv]);
+    assert!(!success && text.contains("names its tags"), "{text}");
+    server.stop();
+    std::fs::remove_dir_all(&dir).unwrap();
+}

@@ -95,34 +95,44 @@ pub fn from_batch(batch: &RecordBatch, step: f64) -> Result<Vec<Point>> {
     Ok(t.values().iter().copied().zip(v).collect())
 }
 
-/// Points from CSV text, one per line: `timestamp,value` with integer timestamps that strictly
-/// increase, or just `value`, which gets timestamps 0, 1, 2, ... Fields are separated by a
-/// comma, semicolon or tab. A first line that doesn't parse is a header and is skipped; blank
-/// lines are skipped. Any other bad line is an error naming its line number.
-pub fn points_from_csv(text: &str) -> Result<Vec<Point>> {
+/// Points from CSV text and the quality of each, one per line: `timestamp,value` with integer
+/// timestamps that strictly increase, optionally followed by `,quality` (an OPC UA status code,
+/// in decimal or `0x` hex; Good, 0, when absent), or just `value`, which gets timestamps 0, 1,
+/// 2, ... Fields are separated by a comma, semicolon or tab. A first line that doesn't parse
+/// is a header and is skipped; blank lines are skipped. Any other bad line is an error naming
+/// its line number.
+pub fn points_from_csv(text: &str) -> Result<(Vec<Point>, Vec<u32>)> {
     let mut points: Vec<Point> = Vec::new();
+    let mut quality = Vec::new();
     for (i, line) in text.lines().enumerate() {
         if line.trim().is_empty() {
             continue;
         }
         let fields: Vec<&str> = line.split([',', ';', '\t']).map(str::trim).collect();
+        let point = |t: &str, v: &str| t.parse::<i64>().ok().zip(v.parse::<f64>().ok());
         let parsed = match fields[..] {
-            [v] => v.parse::<f64>().ok().map(|v| (points.len() as i64, v)),
-            [t, v] => t.parse::<i64>().ok().zip(v.parse::<f64>().ok()),
+            [v] => v.parse::<f64>().ok().map(|v| ((points.len() as i64, v), 0)),
+            [t, v] => point(t, v).map(|p| (p, 0)),
+            [t, v, q] => point(t, v).zip(match q.strip_prefix("0x") {
+                Some(hex) => u32::from_str_radix(hex, 16).ok(),
+                None => q.parse::<u32>().ok(),
+            }),
             _ => None,
         };
-        let Some(p) = parsed.filter(|p| p.1.is_finite()) else {
+        let Some((p, q)) = parsed.filter(|(p, _)| p.1.is_finite()) else {
             if i == 0 {
                 continue; // header
             }
-            return Err(format!("line {}: expected `timestamp,value` or `value`", i + 1).into());
+            let e = "expected `timestamp,value[,quality]` or `value`";
+            return Err(format!("line {}: {e}", i + 1).into());
         };
         if points.last().is_some_and(|last| p.0 <= last.0) {
             return Err(format!("line {}: timestamps must strictly increase", i + 1).into());
         }
         points.push(p);
+        quality.push(q);
     }
-    Ok(points)
+    Ok((points, quality))
 }
 
 pub(crate) fn column<'a, A: 'static>(batch: &'a RecordBatch, name: &str) -> Result<&'a A> {
@@ -312,17 +322,28 @@ mod tests {
         let two = "time,value\n0,1.5\n\n10;2.5\n20\t-3e2\n";
         assert_eq!(
             points_from_csv(two).unwrap(),
-            vec![(0, 1.5), (10, 2.5), (20, -300.0)]
+            (vec![(0, 1.5), (10, 2.5), (20, -300.0)], vec![0, 0, 0])
         );
         assert_eq!(
             points_from_csv("4.0\n5.5\n").unwrap(),
-            vec![(0, 4.0), (1, 5.5)]
+            (vec![(0, 4.0), (1, 5.5)], vec![0, 0])
+        );
+        // With a quality column, decimal or hex.
+        let three = "t,value,quality\n0,1.5,0\n1;0.0;2147483648\n2\t2.5\t0x40940000\n";
+        assert_eq!(
+            points_from_csv(three).unwrap(),
+            (
+                vec![(0, 1.5), (1, 0.0), (2, 2.5)],
+                vec![0, 0x8000_0000, 0x4094_0000]
+            )
         );
         for (bad, line) in [
-            ("0,1\n0,2\n", "line 2"),   // repeated timestamp
-            ("0,1\nx,2\n", "line 2"),   // not a number after the header
-            ("0,1\n1,NaN\n", "line 2"), // not finite
-            ("0,1\n1,2,3\n", "line 2"), // too many fields
+            ("0,1\n0,2\n", "line 2"),     // repeated timestamp
+            ("0,1\nx,2\n", "line 2"),     // not a number after the header
+            ("0,1\n1,NaN\n", "line 2"),   // not finite
+            ("0,1\n1,2,-3\n", "line 2"),  // not a quality code
+            ("0,1\n1,2,0x\n", "line 2"),  // not a quality code
+            ("0,1\n1,2,3,4\n", "line 2"), // too many fields
         ] {
             let err = points_from_csv(bad).unwrap_err().to_string();
             assert!(err.starts_with(line), "{bad:?}: {err}");

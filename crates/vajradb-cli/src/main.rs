@@ -183,7 +183,14 @@ struct In<'a> {
     tag: &'a str,
     t: i64,
     v: f64,
+    q: Quality,
 }
+
+/// A tag's readings to import: its name, points and their qualities.
+type Readings = (String, Vec<Point>, Vec<Quality>);
+
+/// The header line of an exported CSV file, which is also what marks one for import.
+const EXPORT_HEADER: &str = "tag,t,value,quality";
 
 /// Tag settings as `PUT /tags` takes them and `GET /tags` gives them.
 #[derive(Serialize, Deserialize)]
@@ -232,8 +239,21 @@ fn import(a: Args) -> Result<()> {
         }
     };
     let batch = a.num("--batch", 10_000usize)?.max(1);
-    let mut series = Vec::new();
+    let mut series: Vec<Readings> = Vec::new();
     for file in &a.files {
+        let text = fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
+        if text.lines().next().map(str::trim) == Some(EXPORT_HEADER) {
+            if a.get("--tag").is_some() {
+                return Err(format!("{file}: --tag: the file names its tags").into());
+            }
+            for (tag, points, quality) in
+                tagged_from_csv(&text).map_err(|e| format!("{file}: {e}"))?
+            {
+                check_tag(&tag)?;
+                series.push((tag, points, quality));
+            }
+            continue;
+        }
         let tag = match a.get("--tag") {
             Some(tag) => tag.to_string(),
             None => Path::new(file)
@@ -243,9 +263,8 @@ fn import(a: Args) -> Result<()> {
                 .into_owned(),
         };
         check_tag(&tag)?;
-        let text = fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
-        let points = points_from_csv(&text).map_err(|e| format!("{file}: {e}"))?;
-        series.push((tag, points));
+        let (points, quality) = points_from_csv(&text).map_err(|e| format!("{file}: {e}"))?;
+        series.push((tag, points, quality));
     }
     if let Some(dir) = a.offline()? {
         let format = match a.get("--format") {
@@ -261,7 +280,7 @@ fn import(a: Args) -> Result<()> {
         return Err("--format is only for --dir".into());
     }
     let server = a.server()?;
-    for (tag, points) in &series {
+    for (tag, points, quality) in &series {
         if let Some(s) = settings {
             let body = TagSettings {
                 tag: tag.clone(),
@@ -272,8 +291,12 @@ fn import(a: Args) -> Result<()> {
             };
             server.send("PUT", "/tags", &serde_json::to_vec(&body)?)?;
         }
-        for chunk in points.chunks(batch) {
-            let body: Vec<In> = chunk.iter().map(|&(t, v)| In { tag, t, v }).collect();
+        for (chunk, q) in points.chunks(batch).zip(quality.chunks(batch)) {
+            let body: Vec<In> = chunk
+                .iter()
+                .zip(q)
+                .map(|(&(t, v), &q)| In { tag, t, v, q })
+                .collect();
             server.send("POST", "/points", &serde_json::to_vec(&body)?)?;
         }
         println!("{tag}: {} points", points.len());
@@ -288,14 +311,18 @@ fn import_offline(
     dir: &Path,
     settings: Option<Settings>,
     format: Format,
-    series: &[(String, Vec<Point>)],
+    series: &[Readings],
     batch: usize,
 ) -> Result<()> {
-    let tags: Vec<&str> = series.iter().map(|(t, _)| t.as_str()).collect();
+    let tags: Vec<&str> = series.iter().map(|(t, _, _)| t.as_str()).collect();
     let mut d = Dir::open(dir, format, &tags, settings)?;
-    for (tag, points) in series {
-        for chunk in points.chunks(batch) {
-            let chunk: Vec<_> = chunk.iter().map(|&p| (tag.as_str(), p, 0)).collect();
+    for (tag, points, quality) in series {
+        for (chunk, q) in points.chunks(batch).zip(quality.chunks(batch)) {
+            let chunk: Vec<_> = chunk
+                .iter()
+                .zip(q)
+                .map(|(&p, &q)| (tag.as_str(), p, q))
+                .collect();
             d.snapshot.write(&chunk)?;
         }
         println!("{tag}: {} points", points.len());
@@ -418,7 +445,7 @@ fn export(a: Args) -> Result<()> {
         }
     }
     let bytes = if out.ends_with(".csv") {
-        let mut s = String::from("tag,t,value,quality\n");
+        let mut s = format!("{EXPORT_HEADER}\n");
         for i in 0..t.len() {
             // `{:?}` gives the shortest text that parses back to the same f64.
             s += &format!(
@@ -444,6 +471,66 @@ fn export(a: Args) -> Result<()> {
     fs::write(out, bytes).map_err(|e| format!("{out}: {e}"))?;
     println!("{out}: {} tags, {} points", tags.len(), t.len());
     Ok(())
+}
+
+/// The readings in CSV text as `export` writes it: the line [`EXPORT_HEADER`], then a
+/// `tag,t,value,quality` row per reading (the tag quoted if it holds a comma or quote, the
+/// quality a decimal status code), each tag's rows in strictly increasing time. One entry per
+/// tag, in the order they first appear. A bad line is an error naming its line number.
+fn tagged_from_csv(text: &str) -> Result<Vec<Readings>> {
+    let mut series: Vec<Readings> = Vec::new();
+    let mut index: HashMap<String, usize> = HashMap::new();
+    for (i, line) in text.lines().enumerate().skip(1) {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let bad = || format!("line {}: expected `{EXPORT_HEADER}`", i + 1);
+        let (tag, rest) = csv_tag(line).ok_or_else(bad)?;
+        let [t, v, q] = rest.split(',').collect::<Vec<_>>()[..] else {
+            return Err(bad().into());
+        };
+        let t: i64 = t.trim().parse().map_err(|_| bad())?;
+        let v: f64 = v.trim().parse().map_err(|_| bad())?;
+        let q: Quality = q.trim().parse().map_err(|_| bad())?;
+        if !v.is_finite() {
+            return Err(bad().into());
+        }
+        let k = *index.entry(tag.clone()).or_insert_with(|| {
+            series.push((tag, Vec::new(), Vec::new()));
+            series.len() - 1
+        });
+        let (_, points, quality) = &mut series[k];
+        if points.last().is_some_and(|last| t <= last.0) {
+            return Err(
+                format!("line {}: a tag's timestamps must strictly increase", i + 1).into(),
+            );
+        }
+        points.push((t, v));
+        quality.push(q);
+    }
+    Ok(series)
+}
+
+/// A CSV line's first field, unquoted (see [`csv_field`]), and the rest of the line after its
+/// comma; `None` if there is no comma after it or a quote is not closed.
+fn csv_tag(line: &str) -> Option<(String, &str)> {
+    let Some(quoted) = line.strip_prefix('"') else {
+        let (tag, rest) = line.split_once(',')?;
+        return Some((tag.to_string(), rest));
+    };
+    let mut tag = String::new();
+    let mut chars = quoted.char_indices();
+    while let Some((i, c)) = chars.next() {
+        if c != '"' {
+            tag.push(c);
+        } else if quoted[i + 1..].starts_with('"') {
+            tag.push('"'); // a doubled quote
+            chars.next();
+        } else {
+            return Some((tag, quoted[i + 1..].strip_prefix(',')?));
+        }
+    }
+    None
 }
 
 /// Where an export reads from: a running server, or a stopped data directory.
@@ -594,5 +681,34 @@ mod tests {
         assert_eq!(csv_field("plant/TI-1"), "plant/TI-1");
         assert_eq!(csv_field("a,b \"c\""), "\"a,b \"\"c\"\"\"");
         assert_eq!(http::encode("a/b c,d~"), "a%2Fb%20c%2Cd~");
+        for tag in ["plant/TI-1", "a,b \"c\"", "\"", ","] {
+            let line = format!("{},1,2.5,0", csv_field(tag));
+            assert_eq!(csv_tag(&line), Some((tag.to_string(), "1,2.5,0")));
+        }
+        assert_eq!(csv_tag("\"a,b"), None);
+        assert_eq!(csv_tag("\"a\"x,1"), None);
+    }
+
+    #[test]
+    fn exported_csv_reads_back_by_tag() {
+        let text =
+            "tag,t,value,quality\na,1,0.5,0\n\"b,c\",1,-0.0,2147483648\na,2,1e300,1073741824\n";
+        let got = tagged_from_csv(text).unwrap();
+        assert_eq!(
+            got,
+            vec![
+                ("a".into(), vec![(1, 0.5), (2, 1e300)], vec![0, 0x4000_0000]),
+                ("b,c".into(), vec![(1, -0.0)], vec![0x8000_0000]),
+            ]
+        );
+        for (bad, line) in [
+            ("tag,t,value,quality\na,1,0.5,0\na,1,0.6,0\n", "line 3"), // time repeated
+            ("tag,t,value,quality\na,1,0.5\n", "line 2"),              // no quality
+            ("tag,t,value,quality\na,1,NaN,0\n", "line 2"),            // not finite
+            ("tag,t,value,quality\n\"a,1,0.5,0\n", "line 2"),          // quote not closed
+        ] {
+            let err = tagged_from_csv(bad).unwrap_err().to_string();
+            assert!(err.starts_with(line), "{bad:?}: {err}");
+        }
     }
 }

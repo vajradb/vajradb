@@ -22,7 +22,7 @@ pub fn run(path: Option<&str>) -> Result<()> {
             vec![0.01, 0.05, 0.1, 0.2, 0.5, 1.0],
         ),
         Some(path) => {
-            let data = points_from_csv(&std::fs::read_to_string(path)?)?;
+            let (data, _) = points_from_csv(&std::fs::read_to_string(path)?)?;
             if data.is_empty() {
                 return Err("no points".into());
             }
