@@ -487,16 +487,14 @@ fn offline_import_makes_a_data_directory_the_server_reads() {
 }
 
 #[test]
-fn import_checks_the_time_unit_of_a_directory_and_a_server() {
+fn import_converts_times_to_the_unit_of_a_directory_and_a_server() {
     let dir = temp_dir("unit");
     let data = dir.join("data");
     let d = data.to_str().unwrap();
     // Times in seconds.
     let t0 = 1_700_000_000;
     let first = csv(&dir, "TI-1.csv", &[(t0, 1.0), (t0 + 1, 2.0)]);
-    let more = csv(&dir, "more.csv", &[(t0 + 2, 3.0)]);
-    let last = csv(&dir, "last.csv", &[(t0 + 3, 4.0)]);
-    // A new directory is created in the unit --unit gives; another unit is refused after.
+    // A new directory is created in the unit --unit gives.
     ok(&[
         "import", "--dir", d, "--unit", "s", "--codec", "lossless", &first,
     ]);
@@ -504,25 +502,91 @@ fn import_checks_the_time_unit_of_a_directory_and_a_server() {
         std::fs::read_to_string(data.join("time_unit")).unwrap(),
         "s\n"
     );
-    let (success, text) = cli(&["import", "--dir", d, "--unit", "ms", "--tag", "TI-1", &more]);
-    assert!(!success && text.contains("in s, not ms"), "{text}");
+    // Finer times into it: converted when whole seconds, else refused, naming the line, and
+    // nothing of the file is written.
+    let ms = csv(&dir, "ms.csv", &[(t0 * 1000 + 2000, 3.0)]);
+    let late = csv(
+        &dir,
+        "late.csv",
+        &[(t0 * 1000 + 3000, 9.0), (t0 * 1000 + 3500, 9.0)],
+    );
+    ok(&["import", "--dir", d, "--unit", "ms", "--tag", "TI-1", &ms]);
+    let (success, text) = cli(&["import", "--dir", d, "--unit", "ms", "--tag", "TI-1", &late]);
+    assert!(!success, "{text}");
+    assert!(
+        text.contains(&format!(
+            "late.csv: line 3: time {} ms is not a whole number of s",
+            t0 * 1000 + 3500
+        )),
+        "{text}"
+    );
 
-    // A server on it is in seconds: an import saying so goes in, one saying otherwise not.
+    // A server on it is in seconds: microseconds are converted, or refused.
     let server = Server::start(&data);
     let url = server.url();
+    let us = csv(&dir, "us.csv", &[(t0 * 1_000_000 + 3_000_000, 4.0)]);
+    let odd = csv(&dir, "odd.csv", &[(t0 * 1_000_000 + 4_000_001, 4.0)]);
     let (success, text) = cli(&[
-        "import", "--server", &url, "--unit", "us", "--tag", "TI-1", &more,
+        "import", "--server", &url, "--unit", "us", "--tag", "TI-1", &odd,
     ]);
-    assert!(!success && text.contains("in s, not us"), "{text}");
+    assert!(!success && text.contains("line 2: time"), "{text}");
+    assert!(text.contains("us is not a whole number of s"), "{text}");
     ok(&[
-        "import", "--server", &url, "--unit", "s", "--tag", "TI-1", &more,
+        "import", "--server", &url, "--unit", "us", "--tag", "TI-1", &us,
     ]);
+    let last = csv(&dir, "last.csv", &[(t0 + 4, 5.0)]);
     ok(&["import", "--server", &url, "--tag", "TI-1", &last]); // no --unit: as they are
     let out = dir.join("out.csv");
     ok(&["export", "--server", &url, out.to_str().unwrap()]);
     let times: Vec<i64> = read_csv(&out).iter().map(|r| r.1).collect();
-    assert_eq!(times, [t0, t0 + 1, t0 + 2, t0 + 3]);
+    assert_eq!(times, [t0, t0 + 1, t0 + 2, t0 + 3, t0 + 4]);
     server.stop();
+
+    // Coarser times into a finer directory: multiplied, with --max-gap; a time that does not
+    // fit is refused.
+    let ns = dir.join("ns");
+    let n = ns.to_str().unwrap();
+    ok(&[
+        "import", "--dir", n, "--unit", "ns", "--codec", "lossless", &last,
+    ]);
+    ok(&[
+        "import",
+        "--dir",
+        n,
+        "--unit",
+        "s",
+        "--tag",
+        "TI-2",
+        "--codec",
+        "swinging_door",
+        "--dev",
+        "1",
+        "--max-gap",
+        "60",
+        &first,
+    ]);
+    let catalog = std::fs::read_to_string(ns.join("catalog.tsv")).unwrap();
+    assert!(catalog.contains("TI-2\tswinging_door\t1\t"), "{catalog}");
+    assert!(catalog.contains("\t60000000000\n"), "{catalog}");
+    let huge = csv(&dir, "huge.csv", &[(t0 + 10, 1.0), (10_000_000_000, 1.0)]);
+    let (success, text) = cli(&["import", "--dir", n, "--unit", "s", "--tag", "TI-2", &huge]);
+    assert!(!success, "{text}");
+    assert!(
+        text.contains("huge.csv: line 3: time 10000000000 s does not fit in ns"),
+        "{text}"
+    );
+    let out = dir.join("ns.csv");
+    ok(&["export", "--dir", n, out.to_str().unwrap()]);
+    let rows: Vec<(String, i64)> = read_csv(&out).into_iter().map(|r| (r.0, r.1)).collect();
+    let ns_t = |t: i64| t * 1_000_000_000;
+    assert_eq!(
+        rows,
+        [
+            ("TI-2".to_string(), ns_t(t0)),
+            ("TI-2".to_string(), ns_t(t0 + 1)),
+            ("last".to_string(), t0 + 4), // no --unit: as it is
+        ]
+    );
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

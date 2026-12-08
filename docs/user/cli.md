@@ -40,7 +40,7 @@ vajradb-cli import --server http://new:8650 --codec lossless all.csv
 | `--step` | the largest power of ten no bigger than `dev / 4` | The grid step (see [Tags and compression](tags.md)) |
 | `--max-gap` | 0 (none) | The maximum time between stored points, in the file's time unit (see [Tags and compression](tags.md)) |
 | `--batch` | 10000 | Readings per request |
-| `--unit` | the server's or directory's | The unit of the file's times: `s`, `ms`, `us` or `ns`. A server or existing directory in another unit is refused, naming both; times are never converted. A new directory (`--dir`) is created in it (see [Time unit](server.md#time-unit)) |
+| `--unit` | the server's or directory's | The unit of the file's times: `s`, `ms`, `us` or `ns`. Times (and `--max-gap`) are converted to the server's or existing directory's unit exactly; a time that would lose precision (`1500` us into milliseconds) or not fit in 64 bits (seconds past the year 2262 into nanoseconds) is refused with its file and line, never rounded, and nothing of that import is written. A new directory (`--dir`) is created in it (see [Time unit](server.md#time-unit)) |
 
 Each batch is acknowledged once it is in the server's write-ahead log, as for any write. Readings older than the tag's current value are stored as late readings.
 

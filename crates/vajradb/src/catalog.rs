@@ -82,6 +82,19 @@ impl Unit {
             .find(|(_, n)| *n == name)
             .map(|(u, _)| *u)
     }
+
+    /// `t` in this unit as a time in `to`, exactly: `None` if it is not a whole number of
+    /// `to` (1500 microseconds in milliseconds) or does not fit in an `i64`. Never panics.
+    pub fn convert(self, t: i64, to: Unit) -> Option<i64> {
+        let digits = |u: Unit| 3 * Self::NAMES.iter().position(|(x, _)| *x == u).unwrap() as u32;
+        let (from, to) = (digits(self), digits(to));
+        if to >= from {
+            t.checked_mul(10i64.pow(to - from))
+        } else {
+            let f = 10i64.pow(from - to);
+            (t % f == 0).then_some(t / f)
+        }
+    }
 }
 
 /// A tag's storage settings. `dev`, `step` and `max_gap` are ignored for [`Codec::Lossless`].
@@ -276,6 +289,22 @@ mod tests {
             std::env::temp_dir().join(format!("vajradb-catalog-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn units_convert_exactly_or_not_at_all() {
+        use Unit::*;
+        assert_eq!(Seconds.convert(-2, Nanoseconds), Some(-2_000_000_000));
+        assert_eq!(Microseconds.convert(1_500_000, Seconds), None);
+        assert_eq!(Microseconds.convert(-3000, Milliseconds), Some(-3));
+        assert_eq!(Microseconds.convert(1500, Milliseconds), None);
+        assert_eq!(Milliseconds.convert(i64::MAX, Milliseconds), Some(i64::MAX));
+        assert_eq!(Seconds.convert(i64::MAX / 1000 + 1, Milliseconds), None);
+        assert_eq!(Nanoseconds.convert(i64::MIN, Seconds), None);
+        assert_eq!(
+            Nanoseconds.convert(-9_223_372_036_000_000_000, Seconds),
+            Some(-9_223_372_036)
+        );
     }
 
     #[test]

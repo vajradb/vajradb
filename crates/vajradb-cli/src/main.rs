@@ -50,8 +50,9 @@ const USAGE: &str = "usage:
   --page    export: about how many points to read and write at a time (default 100000)
   --format  file format of the archive files import --dir writes (default: vortex)
   --unit    import: the unit of the file's times, s, ms, us or ns (default: the server's or
-            the directory's); a new directory is created in it, and a server or directory in
-            another unit is refused
+            the directory's); they are converted to the server's or directory's unit, and a
+            time that would lose precision or overflow is refused; a new directory is created
+            in it
   OUT       export: ends in .csv or .parquet; token: the new file the token goes in
   --role    what the token may do: read, write (readings) or admin (tags too)
   --name    who or what the token is for, kept in the tokens file";
@@ -199,8 +200,59 @@ struct In<'a> {
     q: Quality,
 }
 
-/// A tag's readings to import: its name, points and their qualities.
-type Readings = (String, Vec<Point>, Vec<Quality>);
+/// A tag's readings to import, from a file: its name, points and their qualities, the line
+/// of the file each point is on, and the unit of their times if known.
+#[derive(Debug)]
+struct Readings {
+    tag: String,
+    points: Vec<Point>,
+    quality: Vec<Quality>,
+    lines: Vec<usize>,
+    file: String,
+    unit: Option<Unit>,
+}
+
+impl Readings {
+    /// Converts the times to `to`, exactly (see [`Unit::convert`]), if their unit is known,
+    /// and gives `settings` with `max_gap`, which is in the same unit, converted too. An error
+    /// naming the file and line of the first time that cannot be converted, and none is.
+    fn convert(&mut self, to: Unit, settings: Option<Settings>) -> Result<Option<Settings>> {
+        let Some(from) = self.unit.filter(|&u| u != to) else {
+            return Ok(settings);
+        };
+        // From a finer unit, a time is refused for a remainder; from a coarser, for overflow.
+        let why = match from.convert(1, to) {
+            None => format!(
+                "is not a whole number of {}; times are never rounded",
+                to.name()
+            ),
+            Some(_) => format!("does not fit in {}", to.name()),
+        };
+        let settings = match settings {
+            Some(s) => Some(Settings {
+                max_gap: from
+                    .convert(s.max_gap, to)
+                    .ok_or_else(|| format!("--max-gap {} {} {why}", s.max_gap, from.name()))?,
+                ..s
+            }),
+            None => None,
+        };
+        let times = (self.points.iter().enumerate())
+            .map(|(k, p)| from.convert(p.0, to).ok_or(k))
+            .collect::<std::result::Result<Vec<_>, _>>();
+        match times {
+            Ok(times) => {
+                (self.points.iter_mut().zip(times)).for_each(|(p, t)| p.0 = t);
+                self.unit = Some(to);
+                Ok(settings)
+            }
+            Err(k) => {
+                let (file, line, t) = (&self.file, self.lines[k], self.points[k].0);
+                Err(format!("{file}: line {line}: time {t} {} {why}", from.name()).into())
+            }
+        }
+    }
+}
 
 /// A page of an export: points and their qualities.
 type Page = Vec<(Point, Quality)>;
@@ -269,11 +321,13 @@ fn import(a: Args) -> Result<()> {
             if a.get("--tag").is_some() {
                 return Err(format!("{file}: --tag: the file names its tags").into());
             }
-            for (tag, points, quality) in
-                tagged_from_csv(&text).map_err(|e| format!("{file}: {e}"))?
-            {
-                check_tag(&tag)?;
-                series.push((tag, points, quality));
+            for r in tagged_from_csv(&text).map_err(|e| format!("{file}: {e}"))? {
+                check_tag(&r.tag)?;
+                series.push(Readings {
+                    file: file.clone(),
+                    unit,
+                    ..r
+                });
             }
             continue;
         }
@@ -287,7 +341,22 @@ fn import(a: Args) -> Result<()> {
         };
         check_tag(&tag)?;
         let (points, quality) = points_from_csv(&text).map_err(|e| format!("{file}: {e}"))?;
-        series.push((tag, points, quality));
+        // The line of each point: every line that is not blank, but a header.
+        let mut lines: Vec<usize> = (text.lines().enumerate())
+            .filter(|(_, l)| !l.trim().is_empty())
+            .map(|(i, _)| i + 1)
+            .collect();
+        if lines.len() > points.len() {
+            lines.remove(0);
+        }
+        series.push(Readings {
+            tag,
+            points,
+            quality,
+            lines,
+            file: file.clone(),
+            unit,
+        });
     }
     if let Some(dir) = a.offline()? {
         let format = match a.get("--format") {
@@ -297,25 +366,23 @@ fn import(a: Args) -> Result<()> {
                 .find(|x| x.extension() == f)
                 .ok_or(format!("--format: no format {f:?}"))?,
         };
-        return import_offline(dir, settings, format, unit, &series, batch);
+        return import_offline(dir, settings, format, unit, series, batch);
     }
     if a.get("--format").is_some() {
         return Err("--format is only for --dir".into());
     }
     let server = a.server()?;
-    if let Some(unit) = unit {
+    let mut tag_settings = vec![settings; series.len()];
+    if series.iter().any(|r| r.unit.is_some()) {
         let have = server.unit()?;
-        if have != unit.name() {
-            return Err(format!(
-                "the server's times are in {have}, not {} as --unit says; times are never \
-                 converted",
-                unit.name()
-            )
-            .into());
+        let to = Unit::from_name(&have).ok_or(format!("the server's time unit {have:?}"))?;
+        for (r, s) in series.iter_mut().zip(&mut tag_settings) {
+            *s = r.convert(to, settings)?;
         }
     }
-    for (tag, points, quality) in &series {
-        if let Some(s) = settings {
+    for (r, s) in series.iter().zip(tag_settings) {
+        let tag = &r.tag;
+        if let Some(s) = s {
             let body = TagSettings {
                 tag: tag.clone(),
                 codec: s.codec.name().to_string(),
@@ -325,7 +392,7 @@ fn import(a: Args) -> Result<()> {
             };
             server.send("PUT", "/tags", &serde_json::to_vec(&body)?)?;
         }
-        for (chunk, q) in points.chunks(batch).zip(quality.chunks(batch)) {
+        for (chunk, q) in r.points.chunks(batch).zip(r.quality.chunks(batch)) {
             let body: Vec<In> = chunk
                 .iter()
                 .zip(q)
@@ -333,35 +400,53 @@ fn import(a: Args) -> Result<()> {
                 .collect();
             server.send("POST", "/points", &serde_json::to_vec(&body)?)?;
         }
-        println!("{tag}: {} points", points.len());
+        println!("{tag}: {} points", r.points.len());
     }
     Ok(())
 }
 
 /// Writes `series` into the stopped data directory `dir`, creating it if needed (in `unit`,
 /// if given), as the server would store them, and seals it. With `settings`, defines (or
-/// redefines) each tag first; without, each tag must be in the catalog. With `unit`, an
-/// existing directory in another unit is refused.
+/// redefines) each tag first; without, each tag must be in the catalog. Times (and
+/// `max_gap`) are converted to the directory's unit first; if one cannot be, nothing is
+/// written.
 fn import_offline(
     dir: &Path,
     settings: Option<Settings>,
     format: Format,
     unit: Option<Unit>,
-    series: &[Readings],
+    mut series: Vec<Readings>,
     batch: usize,
 ) -> Result<()> {
-    let tags: Vec<&str> = series.iter().map(|(t, _, _)| t.as_str()).collect();
-    let mut d = Dir::open(dir, format, unit, &tags, settings)?;
-    for (tag, points, quality) in series {
-        for (chunk, q) in points.chunks(batch).zip(quality.chunks(batch)) {
+    let mut d = Dir::open(dir, format, unit, |catalog| {
+        let mut set = Vec::new();
+        for r in &mut series {
+            match r.convert(catalog.unit(), settings)? {
+                Some(s) => set.push((r.tag.clone(), s)),
+                None if catalog.get(&r.tag).is_none() => {
+                    let tag = &r.tag;
+                    return Err(
+                        format!("{tag}: not in the catalog; give --codec to define it").into(),
+                    );
+                }
+                None => {}
+            }
+        }
+        for (tag, s) in set {
+            catalog.set(&tag, s)?;
+        }
+        Ok(())
+    })?;
+    for r in &series {
+        for (chunk, q) in r.points.chunks(batch).zip(r.quality.chunks(batch)) {
             let chunk: Vec<_> = chunk
                 .iter()
                 .zip(q)
-                .map(|(&p, &q)| (tag.as_str(), p, q))
+                .map(|(&p, &q)| (r.tag.as_str(), p, q))
                 .collect();
             d.snapshot.write(&chunk)?;
         }
-        println!("{tag}: {} points", points.len());
+        println!("{}: {} points", r.tag, r.points.len());
     }
     let Dir {
         snapshot, archive, ..
@@ -378,29 +463,20 @@ struct Dir {
 }
 
 impl Dir {
-    /// Locks and opens `dir`, creating it if needed (in `unit`, if given: see
-    /// [`Catalog::open_in`]); new archive files are in `format`. With `settings`, sets each of
-    /// `tags` to them first; without, each must be in the catalog.
+    /// Locks and opens `dir`, creating it if needed, in `unit` if given (`unit` is ignored
+    /// for an existing directory); new archive files are in `format`. Calls `prepare` with
+    /// the catalog before opening the rest, to check or set tags.
     fn open(
         dir: &Path,
         format: Format,
         unit: Option<Unit>,
-        tags: &[&str],
-        settings: Option<Settings>,
+        prepare: impl FnOnce(&mut Catalog) -> Result<()>,
     ) -> Result<Dir> {
         let lock = vajradb::lock(dir)?;
-        let mut catalog = Catalog::open_in(dir, unit)?;
-        for tag in tags {
-            match settings {
-                Some(s) => catalog.set(tag, s)?,
-                None if catalog.get(tag).is_none() => {
-                    return Err(
-                        format!("{tag}: not in the catalog; give --codec to define it").into(),
-                    );
-                }
-                None => {}
-            }
-        }
+        // A directory is new until it has a catalog or a unit (see `Catalog::open_in`).
+        let new = !dir.join("catalog.tsv").exists() && !dir.join("time_unit").exists();
+        let mut catalog = Catalog::open_in(dir, unit.filter(|_| new))?;
+        prepare(&mut catalog)?;
         let archive = Archive::open(&dir.join("archive"), format)?;
         let known: HashMap<String, Settings> =
             catalog.tags().map(|(t, s)| (t.to_string(), s)).collect();
@@ -469,7 +545,7 @@ fn export(a: Args) -> Result<()> {
             if !dir.is_dir() {
                 return Err(format!("{}: no such data directory", dir.display()).into());
             }
-            Source::Dir(Dir::open(dir, Format::Vortex, None, &[], None)?)
+            Source::Dir(Dir::open(dir, Format::Vortex, None, |_| Ok(()))?)
         }
         None => Source::Server(a.server()?),
     };
@@ -574,7 +650,7 @@ fn rows(tag: &str, points: &[(Point, Quality)]) -> Result<RecordBatch> {
 /// The readings in CSV text as `export` writes it: the line [`EXPORT_HEADER`], then a
 /// `tag,t,value,quality` row per reading (the tag quoted if it holds a comma or quote, the
 /// quality a decimal status code), each tag's rows in strictly increasing time. One entry per
-/// tag, in the order they first appear. A bad line is an error naming its line number.
+/// tag, in the order they first appear, with the line of each reading (no file or unit). A bad line is an error naming its line number.
 fn tagged_from_csv(text: &str) -> Result<Vec<Readings>> {
     let mut series: Vec<Readings> = Vec::new();
     let mut index: HashMap<String, usize> = HashMap::new();
@@ -594,17 +670,25 @@ fn tagged_from_csv(text: &str) -> Result<Vec<Readings>> {
             return Err(bad().into());
         }
         let k = *index.entry(tag.clone()).or_insert_with(|| {
-            series.push((tag, Vec::new(), Vec::new()));
+            series.push(Readings {
+                tag,
+                points: Vec::new(),
+                quality: Vec::new(),
+                lines: Vec::new(),
+                file: String::new(),
+                unit: None,
+            });
             series.len() - 1
         });
-        let (_, points, quality) = &mut series[k];
-        if points.last().is_some_and(|last| t <= last.0) {
+        let r = &mut series[k];
+        if r.points.last().is_some_and(|last| t <= last.0) {
             return Err(
                 format!("line {}: a tag's timestamps must strictly increase", i + 1).into(),
             );
         }
-        points.push((t, v));
-        quality.push(q);
+        r.points.push((t, v));
+        r.quality.push(q);
+        r.lines.push(i + 1);
     }
     Ok(series)
 }
@@ -828,12 +912,21 @@ mod tests {
     fn exported_csv_reads_back_by_tag() {
         let text =
             "tag,t,value,quality\na,1,0.5,0\n\"b,c\",1,-0.0,2147483648\na,2,1e300,1073741824\n";
-        let got = tagged_from_csv(text).unwrap();
+        let got: Vec<_> = tagged_from_csv(text)
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.tag, r.points, r.quality, r.lines))
+            .collect();
         assert_eq!(
             got,
             vec![
-                ("a".into(), vec![(1, 0.5), (2, 1e300)], vec![0, 0x4000_0000]),
-                ("b,c".into(), vec![(1, -0.0)], vec![0x8000_0000]),
+                (
+                    "a".into(),
+                    vec![(1, 0.5), (2, 1e300)],
+                    vec![0, 0x4000_0000],
+                    vec![2, 4]
+                ),
+                ("b,c".into(), vec![(1, -0.0)], vec![0x8000_0000], vec![3]),
             ]
         );
         for (bad, line) in [
