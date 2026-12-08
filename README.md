@@ -4,20 +4,20 @@
 
 An open-source time-series historian for industrial data: sensors, PLCs and plant systems.
 
-> **Status**: early. The compression codecs, the storage engine (catalog, write-ahead log, archive) the historian server with its HTTP query API and an MQTT connector exist. Nothing here is ready to store real data.
+> **Status**: early. The compression codecs, the storage engine (catalog, write-ahead log, archive) the historian server with its HTTP query API, and MQTT and OPC UA connectors exist. Nothing here is ready to store real data.
 
 ## Goals
 
 - **Small on disk, with a guaranteed error.** Each tag sets how far a stored value may stray from what the sensor reported. Error-bounded compression (swinging door and optimal line segments today, mixed and merged segments next) drops what isn't needed, and an open columnar format packs what's left. Tags that need every reading are stored losslessly, bit for bit.
 - **Tag-centric storage.** One series per tag (timestamp, value, and quality as an OPC UA status code), written to a write-ahead log and sealed into immutable compressed files. Late and out-of-order data are merged in, not dropped.
 - **Queries plant engineers expect.** Recorded and interpolated values, plot values (min, max, first and last per pixel interval), time-weighted averages and totals, and snapshots, served from per-block summaries where possible.
-- **Connectors.** MQTT first (Unified Namespace topics and Sparkplug B), then OPC UA, with store-and-forward buffering at the edge, and later output tags that write values back to PLCs and controllers.
+- **Connectors.** MQTT (Unified Namespace topics and Sparkplug B) and OPC UA, with store-and-forward buffering at the edge, and later output tags that write values back to PLCs and controllers.
 - **Open formats.** Data is stored in Vortex or Parquet files that other tools can read, locally or on object storage.
 - **Separate binaries.** A historian server, one connector per protocol and a command-line tool, built on one shared library.
 
 ## Layout
 
-A Cargo workspace with every crate under `crates/`: the `vajradb` core library; `vajradb-server`, the historian server (HTTP ingest and queries, sealing periodically and on shutdown); `vajradb-connect`, the store-and-forward buffer and the client connectors use to send to the server; `vajradb-mqtt`, the MQTT connector (Unified Namespace topics and Sparkplug B); and `vajradb-cli`, the command-line tool (CSV import, export to plain Parquet or CSV, inspecting files, the compression benchmark, API tokens). The server can require tokens with roles and serve HTTPS; the connector speaks TLS and logs in to brokers. The OPC UA connector follows as its own crate (see Deployment in the design).
+A Cargo workspace with every crate under `crates/`: the `vajradb` core library; `vajradb-server`, the historian server (HTTP ingest and queries, sealing periodically and on shutdown); `vajradb-connect`, the store-and-forward buffer and the client connectors use to send to the server; `vajradb-mqtt`, the MQTT connector (Unified Namespace topics and Sparkplug B); `vajradb-opcua`, the OPC UA connector; and `vajradb-cli`, the command-line tool (CSV import, export to plain Parquet or CSV, inspecting files, the compression benchmark, API tokens). The server can require tokens with roles and serve HTTPS; the connector speaks TLS and logs in to brokers.
 
 The library's modules (`crates/vajradb/src`):
 
@@ -34,7 +34,7 @@ The library's modules (`crates/vajradb/src`):
 
 The docs are an [mdBook](https://rust-lang.github.io/mdBook/) built from `docs/` (`mdbook serve` to read them locally).
 
-- [User guide](docs/introduction.md): getting started, running the server, the MQTT connector, the command-line tool, tags and compression, quality codes, data on disk
+- [User guide](docs/introduction.md): getting started, running the server, the MQTT and OPC UA connectors, the command-line tool, tags and compression, quality codes, data on disk
 - [Design](docs/design.md): data model, storage, queries, deployment, internal subsystems and scope
 - [Compression](docs/compression.md): the codecs and their error bound, numbers on public datasets, lossless storage, quality codes and open questions
 
@@ -44,6 +44,7 @@ The docs are an [mdBook](https://rust-lang.github.io/mdBook/) built from `docs/`
 cargo test
 cargo run --release -p vajradb-server            # the historian, on 127.0.0.1:8650
 cargo run --release -p vajradb-mqtt                   # the MQTT connector: broker 127.0.0.1:1883 to that server
+cargo run --release -p vajradb-opcua -- --nodes nodes.tsv  # the OPC UA connector: opc.tcp://127.0.0.1:4840/ to that server
 cargo run --release -p vajradb-cli -- bench           # compression benchmark, synthetic signal
 cargo run --release -p vajradb-cli -- bench data.csv  # your own series: `timestamp,value` or `value` per line
 scripts/public-datasets.sh                            # the public datasets in docs/compression.md

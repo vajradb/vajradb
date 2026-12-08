@@ -1,0 +1,91 @@
+# OPC UA connector
+
+`vajradb-opcua` connects to an OPC UA server, subscribes to the nodes you list, and sends their values, with their status codes as [quality](quality.md), to a [VajraDB server](server.md). Run it next to the OPC UA server or the VajraDB server, as a service like the server itself.
+
+## Start it
+
+```sh
+cargo run --release -p vajradb-opcua -- --endpoint opc.tcp://plc1:4840/ --nodes nodes.tsv \
+  --server http://127.0.0.1:8650 --buffer /var/lib/vajradb-opcua
+```
+
+| Option | Default | |
+|---|---|---|
+| `--nodes` | (required) | The node list: which nodes to subscribe to and the tag of each (see [Nodes](#nodes)) |
+| `--endpoint` | `opc.tcp://127.0.0.1:4840/` | OPC UA server's endpoint URL |
+| `--server` | `http://127.0.0.1:8650` | VajraDB server to send readings to, `http://` or `https://` |
+| `--server-ca` | the public CAs | PEM file of the CA certificates to trust for an `https://` server |
+| `--token-file` | the `VAJRADB_TOKEN` variable | File holding the server's API token (`write` role), if the server [requires tokens](server.md#authentication-and-tls) |
+| `--sampling-ms` | `1000` | How often the OPC UA server samples each node, in milliseconds; the server may choose a slower rate |
+| `--publishing-ms` | `1000` | How often the OPC UA server sends the changes it has sampled, in milliseconds |
+| `--buffer` | `vajradb-opcua-buffer` | Directory of the on-disk buffer (see [Delivery](#delivery)); give each connector its own |
+| `--buffer-mb` | `1024` | Largest the buffer grows while the VajraDB server is unreachable, in megabytes |
+| `--batch-size` | `1000` | Readings in one request to the VajraDB server |
+| `--batch-ms` | `1000` | Longest a reading waits before it is sent, in milliseconds |
+
+It prints `subscribed to N of M nodes` once the OPC UA server has taken the subscription, and logs to standard error: each node the server refuses (an unknown node id, say), and each loss and return of the connection. On SIGTERM or Ctrl-C it stops cleanly and exits 0 (see [Delivery](#delivery)).
+
+To the VajraDB server it connects as the MQTT connector does: over HTTPS with a token when the server requires them (see [Authentication and TLS](server.md#authentication-and-tls)). To the OPC UA server it connects with security policy None and anonymous login: use it on the same machine as the OPC UA server or on a trusted network. Encrypted sessions (Sign, SignAndEncrypt, with certificates) and user name or certificate login are planned. It keeps the client stack's certificate folders (`pki/`) in the buffer directory; with security None they stay empty.
+
+### As a systemd service
+
+```ini
+[Unit]
+Description=VajraDB OPC UA connector
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/vajradb-opcua --endpoint opc.tcp://plc1:4840/ \
+  --nodes /etc/vajradb/nodes.tsv --server http://127.0.0.1:8650 --buffer /var/lib/vajradb-opcua
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+```
+
+`systemctl stop` sends SIGTERM; the connector stops within a second or so, with nothing it has taken lost, and systemd reports a clean stop. Running as a Windows service is planned.
+
+## Nodes
+
+The node list is a text file, one node per line: the node id, a tab, and the tag to store its values under. Blank lines and lines starting with `#` are skipped.
+
+```text
+# node id	tag
+ns=2;s=Boiler1.Temperature	plant/boiler1/TI-101
+ns=2;s=Boiler1.Running	plant/boiler1/running
+ns=3;i=1001	plant/line2/FI-7
+```
+
+Node ids are in the OPC UA text form: `ns=<namespace index>;s=<name>`, `;i=<number>`, `;g=<guid>` or `;b=<base64>`. A node or tag listed twice is an error, so the connector does not start. The list is read once, at start: restart the connector to change it.
+
+The connector never creates tags: a reading is stored only if its tag is in the server's [catalog](tags.md). Add the tags you want to keep, with their codec and error bound, before or while the connector runs; readings of other tags are skipped, as for the [MQTT connector](mqtt.md#tags).
+
+## Values, times and quality
+
+- **Values.** Booleans (stored as 1 and 0) and numbers of every OPC UA numeric type (`SByte` to `UInt64`, `Float`, `Double`) are stored. Anything else (strings, arrays, structures, an empty value, NaN) is skipped: each such node is logged once, and the skipped values are counted in the minute log line.
+- **Quality.** A value's status code is stored as its quality unchanged: OPC UA status codes are VajraDB's [quality codes](quality.md), so sub-codes such as `BadSensorFailure` and the info bits are kept. A Bad value (status `0x80000000` and up) has no value: it is stored as 0, whatever the OPC UA server sent with it.
+- **Time.** A reading's time is the value's source timestamp, else its server timestamp, else the time the connector received it, as **milliseconds since the Unix epoch**, the unit the MQTT connector uses. Every tag a server stores must use one unit (see [Running the server](server.md)).
+- **Changes, not samples.** OPC UA sends a node's value when it changes (value or status), not every sampling interval, so a steady value is stored once. The connector asks the OPC UA server to queue up to two publishing intervals' worth of samples per node, so a change between two publishes is not lost.
+
+## Connection
+
+If the OPC UA server cannot be reached at start, or the connection is lost, the connector retries, waiting from 1 second up to 30 seconds between tries, for as long as it runs. When it is back the subscription is moved to the new session, or created again if the OPC UA server lost it (after a restart, say), and the current value of every node comes again. While disconnected it stores nothing: no Bad readings, and no guessed values. A trend shows a gap in the readings. Values that changed during the outage are recovered only if the OPC UA server kept the subscription and its queue (a short outage); otherwise they are lost, since reading the OPC UA server's own history is not supported yet.
+
+## Delivery
+
+- **On disk first.** Every value the connector receives goes to the buffer on disk (`--buffer`), synced in groups, before it is sent.
+- **Sent in order.** A sender drains the buffer to the VajraDB server in batches, oldest first, and removes each batch once the server has stored it. When the server cannot be reached it retries, waiting up to 30 seconds between tries, while the buffer grows.
+- **When the buffer is full** (`--buffer-mb`), new readings are dropped, not old ones: the connector logs `BUFFER FULL` once, counts what it drops, and logs again when there is room.
+- **A clean stop** (SIGTERM, Ctrl-C) stops taking values, syncs the buffer, closes the OPC UA session and exits 0. What the VajraDB server has not taken stays in the buffer for the next start.
+- **At least once** to the VajraDB server, as for the MQTT connector: a batch may be sent twice, and the server keeps one copy.
+- **A crash can lose the last values.** The OPC UA client stack acknowledges notifications to the OPC UA server itself, so values received in the moment before the connector is killed (not stopped), and not yet synced, are lost; a clean stop loses nothing it has received.
+
+## Not yet
+
+- Encrypted sessions and user name or certificate login.
+- Browsing the server for nodes, or reloading the node list without a restart.
+- Reading the OPC UA server's history to fill an outage.
+- Strings, arrays and other non-numeric values; events and alarms.
+- Writing values back (output tags; see the [design](../design.md#around-the-core)).
+- Running as a Windows service.

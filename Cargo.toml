@@ -16,12 +16,14 @@ vajradb-connect = { path = "crates/vajradb-connect" }
 arrow-array = "60.2"
 arrow-schema = "60.2"
 arrow-select = "60.2"
+async-opcua = { version = "0.19", default-features = false }
 axum = "0.8"
 # HTTPS for the server, with rustls (no OpenSSL).
 axum-server = { version = "0.9", features = ["tls-rustls"] }
 # rustls's crypto provider, and SHA-256 and random numbers for API tokens.
 aws-lc-rs = "1"
 bytes = "1.12.2"
+futures = "0.3"
 parquet = { version = "60.2", default-features = false, features = ["arrow", "zstd"] }
 prost = "0.14"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "crypto", "pem"] }

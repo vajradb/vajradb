@@ -1,0 +1,460 @@
+//! Runs an OPC UA server in-process (async-opcua's), a `vajradb-server` and the connector,
+//! changes values (Good, Uncertain, Bad, and some that are not numbers) and checks the server
+//! stored them under the right tags with their quality, then restarts the OPC UA server and
+//! checks the connector subscribes again. Also checks that a stopped connector exits 0 and keeps
+//! what it took.
+//!
+//! The server binary must be built: `cargo test` at the workspace root builds it; alone, run
+//! `cargo build -p vajradb-server` first.
+#![cfg(unix)]
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use opcua::server::node_manager::memory::{SimpleNodeManager, simple_node_manager};
+use opcua::server::{ServerBuilder, ServerHandle, diagnostics::NamespaceMetadata};
+use opcua::types::{DataValue, DateTime, NodeId, StatusCode, Variant};
+use serde_json::{Value, json};
+
+/// A child process, killed when dropped so a failed test leaves none behind.
+struct Process(Child);
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Starts `program` and returns it with the first line it prints. The rest of its output is
+/// read and dropped, so it can keep printing.
+fn start(program: &Path, args: &[&str]) -> (Process, String) {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("{}: {e}", program.display()));
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    out.read_line(&mut line).unwrap();
+    std::thread::spawn(move || std::io::copy(&mut out, &mut std::io::sink()));
+    (Process(child), line.trim().to_string())
+}
+
+/// The API token the test server accepts (as admin), and the connector sends.
+const TOKEN: &str = "opcua-connector-test-token";
+
+/// Sends an HTTP request with the test token and returns the status and the body.
+fn http(addr: &str, method: &str, path: &str, body: &str) -> (u16, String) {
+    http_as(Some(TOKEN), addr, method, path, body)
+}
+
+/// Sends an HTTP request with `token`, if any, and returns the status and the body.
+fn http_as(token: Option<&str>, addr: &str, method: &str, path: &str, body: &str) -> (u16, String) {
+    let auth = token.map_or(String::new(), |t| format!("Authorization: Bearer {t}\r\n"));
+    let mut s = TcpStream::connect(addr).unwrap();
+    write!(
+        s,
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n\
+         {auth}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut answer = String::new();
+    s.read_to_string(&mut answer).unwrap();
+    let (head, body) = answer.split_once("\r\n\r\n").unwrap();
+    (head[9..12].parse().unwrap(), body.to_string())
+}
+
+/// The points stored for `tag` in the 10 minutes from `t0`, as (t, v, q); empty if the tag is
+/// unknown.
+fn recorded(addr: &str, tag: &str, t0: i64) -> Vec<(i64, f64, u32)> {
+    let path = format!(
+        "/recorded?tag={}&start={t0}&end={}",
+        tag.replace('/', "%2F"),
+        t0 + 600_000
+    );
+    let (status, body) = http(addr, "GET", &path, "");
+    if status != 200 {
+        return vec![];
+    }
+    let points: Vec<Value> = serde_json::from_str(&body).unwrap();
+    points
+        .iter()
+        .map(|p| {
+            let t = p["t"].as_i64().unwrap();
+            (t, p["v"].as_f64().unwrap(), p["q"].as_u64().unwrap() as u32)
+        })
+        .collect()
+}
+
+fn free_port() -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    l.local_addr().unwrap().port()
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+
+/// The connector's and the server's binaries.
+fn binaries() -> (PathBuf, PathBuf) {
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_vajradb-opcua"));
+    let server = bin.with_file_name("vajradb-server");
+    assert!(
+        server.exists(),
+        "build the server first: cargo build -p vajradb-server"
+    );
+    (bin, server)
+}
+
+const NAMESPACE: &str = "urn:vajradb-test";
+/// The variables of the test server, their first values, and their tags; `Unknown`'s tag is
+/// not in the catalog.
+const VARIABLES: [(&str, &str); 5] = [
+    ("Temp", "plant/TI-101"),
+    ("Running", "plant/running"),
+    ("Count", "plant/count"),
+    ("Name", "plant/name"),
+    ("Unknown", "plant/unknown"),
+];
+const GOOD: u32 = 0;
+
+/// An OPC UA server, anonymous with security None, on `127.0.0.1:port`, with the
+/// [`VARIABLES`] in namespace [`NAMESPACE`]; stopped when dropped.
+struct UaServer {
+    handle: ServerHandle,
+    nodes: Arc<SimpleNodeManager>,
+    ns: u16,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl UaServer {
+    fn start(port: u16, pki: &Path) -> UaServer {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let pki = pki.to_path_buf();
+        let thread = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let namespace = NamespaceMetadata {
+                    namespace_uri: NAMESPACE.into(),
+                    ..Default::default()
+                };
+                let (server, handle) = ServerBuilder::new_anonymous("vajradb test server")
+                    .application_uri("urn:vajradb-test-server")
+                    .host("127.0.0.1")
+                    .port(port)
+                    .pki_dir(pki)
+                    .create_sample_keypair(false)
+                    .with_node_manager(simple_node_manager(namespace, "test"))
+                    .build()
+                    .unwrap();
+                let nodes = handle
+                    .node_managers()
+                    .get_of_type::<SimpleNodeManager>()
+                    .unwrap();
+                let ns = handle.get_namespace_index(NAMESPACE).unwrap();
+                {
+                    use opcua::nodes::Variable;
+                    let mut space = nodes.address_space().write();
+                    let folder = NodeId::new(ns, "Plant");
+                    space.add_folder(&folder, "Plant", "Plant", &NodeId::objects_folder_id());
+                    let first: [Variant; 5] = [
+                        0.0f64.into(),
+                        false.into(),
+                        0i32.into(),
+                        "boiler".into(),
+                        0.0f64.into(),
+                    ];
+                    let variables = VARIABLES
+                        .iter()
+                        .zip(first)
+                        .map(|((name, _), v)| {
+                            Variable::new(&NodeId::new(ns, *name), *name, *name, v)
+                        })
+                        .collect();
+                    space.add_variables(variables, &folder);
+                }
+                tx.send((handle.clone(), nodes, ns)).unwrap();
+                server.run().await.unwrap();
+            });
+        });
+        let (handle, nodes, ns) = rx.recv().unwrap();
+        // Wait until it listens.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while TcpStream::connect(("127.0.0.1", port)).is_err() {
+            assert!(Instant::now() < deadline, "the OPC UA server did not start");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        UaServer {
+            handle,
+            nodes,
+            ns,
+            thread: Some(thread),
+        }
+    }
+
+    /// Sets variable `name` to `value` with `status`, at `t` (milliseconds since the epoch) as
+    /// its source time.
+    fn set(&self, name: &str, value: Option<Variant>, status: StatusCode, t: i64) {
+        // DateTime counts 100 ns ticks since 1601.
+        let ticks = t * 10_000 + 116_444_736_000_000_000;
+        let dv = DataValue {
+            value,
+            status: Some(status),
+            source_timestamp: Some(DateTime::from(ticks)),
+            server_timestamp: Some(DateTime::now()),
+            ..Default::default()
+        };
+        let id = NodeId::new(self.ns, name);
+        self.nodes
+            .set_value(self.handle.subscriptions(), &id, None, dv)
+            .unwrap();
+        // More than a publishing interval, so the server's queue of one change never overflows.
+        std::thread::sleep(Duration::from_millis(150));
+    }
+}
+
+impl Drop for UaServer {
+    fn drop(&mut self) {
+        self.handle.cancel();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// An OPC UA server, a `vajradb-server` with lossless tags for every variable but `Unknown`,
+/// and a node list mapping each variable to its tag, in fresh directories named after `name`.
+struct Setup {
+    ua_port: u16,
+    addr: String,
+    dir: PathBuf,
+    buffer: PathBuf,
+    nodes: PathBuf,
+    pki: PathBuf,
+}
+
+impl Setup {
+    fn new(name: &str) -> (Setup, UaServer, Process) {
+        let dir = std::env::temp_dir().join(format!("vajradb-opcua-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let s = Setup {
+            ua_port: free_port(),
+            addr: format!("127.0.0.1:{}", free_port()),
+            buffer: dir.join("buffer"),
+            nodes: dir.join("nodes.tsv"),
+            pki: dir.join("ua-pki"),
+            dir,
+        };
+        let ua = UaServer::start(s.ua_port, &s.pki);
+        let mut list = "# node id\ttag\n".to_string();
+        for (name, tag) in VARIABLES {
+            list += &format!("ns={};s={name}\t{tag}\n", ua.ns);
+        }
+        std::fs::write(&s.nodes, list).unwrap();
+        // The server requires a token, so every test shows the connector sends its own.
+        let hash = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, TOKEN.as_bytes());
+        let hex: String = hash.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        let tokens = s.dir.join("tokens");
+        std::fs::write(&tokens, format!("{hex} admin test\n")).unwrap();
+        std::fs::write(s.dir.join("token"), TOKEN).unwrap();
+        let data = s.dir.join("data");
+        let args = [
+            "--dir",
+            data.to_str().unwrap(),
+            "--listen",
+            &s.addr,
+            "--tokens",
+            tokens.to_str().unwrap(),
+        ];
+        let (server, line) = start(&binaries().1, &args);
+        assert_eq!(line, format!("listening on {}", s.addr));
+        assert_eq!(http_as(None, &s.addr, "GET", "/tags", "").0, 401);
+        for (_, tag) in &VARIABLES[..4] {
+            let settings = json!({"tag": tag, "codec": "lossless"}).to_string();
+            assert_eq!(http(&s.addr, "PUT", "/tags", &settings).0, 204);
+        }
+        (s, ua, server)
+    }
+
+    /// Starts the connector and waits until it has subscribed.
+    fn connector(&self, batch_ms: &str) -> Process {
+        let endpoint = format!("opc.tcp://127.0.0.1:{}/", self.ua_port);
+        let server = format!("http://{}", self.addr);
+        let token = self.dir.join("token");
+        let args = [
+            "--token-file",
+            token.to_str().unwrap(),
+            "--endpoint",
+            &endpoint,
+            "--server",
+            &server,
+            "--nodes",
+            self.nodes.to_str().unwrap(),
+            "--buffer",
+            self.buffer.to_str().unwrap(),
+            "--sampling-ms",
+            "50",
+            "--publishing-ms",
+            "100",
+            "--batch-ms",
+            batch_ms,
+        ];
+        let (p, line) = start(&binaries().0, &args);
+        assert_eq!(line, "subscribed to 5 of 5 nodes");
+        p
+    }
+
+    /// Waits until `tag` has `n` points from `t0` on, at most 30 seconds, and returns them.
+    fn expect(&self, tag: &str, t0: i64, n: usize) -> Vec<(i64, f64, u32)> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let got = recorded(&self.addr, tag, t0);
+            if got.len() >= n || Instant::now() > deadline {
+                return got;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+#[test]
+fn readings_are_stored_under_their_tags_with_their_quality() {
+    let (s, ua, _server) = Setup::new("store");
+    let _connector = s.connector("100");
+    // After the variables' first values, so these are the only points in the 10 minutes from
+    // T0; a second apart and increasing, as the test server samples by source time.
+    let t0 = now_ms() + 60_000;
+    let t = |i: i64| t0 + i * 1000;
+    let uncertain = StatusCode::UncertainSensorNotAccurate;
+    let bad = StatusCode::BadSensorFailure;
+    ua.set("Temp", Some(21.5.into()), StatusCode::Good, t(1));
+    ua.set("Temp", Some(22.0.into()), uncertain, t(2));
+    // A Bad value without a value (an empty variant), then one with a meaningless value: both
+    // are stored without one.
+    ua.set("Temp", Some(Variant::Empty), bad, t(3));
+    ua.set(
+        "Temp",
+        Some(99.0.into()),
+        StatusCode::BadCommunicationError,
+        t(4),
+    );
+    ua.set("Temp", Some(23.0.into()), StatusCode::Good, t(5));
+    ua.set("Running", Some(true.into()), StatusCode::Good, t(1));
+    ua.set("Count", Some(7i32.into()), StatusCode::Good, t(1));
+    ua.set("Name", Some("turbine".into()), StatusCode::Good, t(1));
+    ua.set("Unknown", Some(1.0.into()), StatusCode::Good, t(1));
+
+    let temp = s.expect("plant/TI-101", t0, 5);
+    assert_eq!(
+        temp,
+        [
+            (t(1), 21.5, GOOD),
+            (t(2), 22.0, uncertain.bits()),
+            (t(3), 0.0, bad.bits()),
+            (t(4), 0.0, StatusCode::BadCommunicationError.bits()),
+            (t(5), 23.0, GOOD),
+        ]
+    );
+    assert_eq!(s.expect("plant/running", t0, 1), [(t(1), 1.0, GOOD)]);
+    assert_eq!(s.expect("plant/count", t0, 1), [(t(1), 7.0, GOOD)]);
+    // Strings are skipped; the first values, at the start, were stored.
+    let now = now_ms();
+    assert_eq!(recorded(&s.addr, "plant/name", now - 600_000), []);
+    assert_eq!(recorded(&s.addr, "plant/running", now - 600_000)[0].1, 0.0);
+    // The tag not in the catalog was skipped, not created.
+    let (status, _) = http(&s.addr, "GET", "/snapshot?tag=plant%2Funknown", "");
+    assert_eq!(status, 404);
+
+    // The OPC UA server goes away and comes back (a new server, on the same port): the
+    // connector reconnects and subscribes again.
+    drop(ua);
+    std::thread::sleep(Duration::from_secs(2));
+    let ua = UaServer::start(s.ua_port, &s.pki);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut i = 10;
+    let got = loop {
+        // Until the connector is back, these changes go nowhere; set new ones until one lands.
+        ua.set("Temp", Some(30.0.into()), StatusCode::Good, t(i));
+        std::thread::sleep(Duration::from_millis(500));
+        let got = recorded(&s.addr, "plant/TI-101", t(10));
+        if !got.is_empty() || Instant::now() > deadline {
+            break got;
+        }
+        ua.set("Temp", Some(31.0.into()), StatusCode::Good, t(i + 1));
+        i += 2;
+    };
+    assert!(
+        !got.is_empty(),
+        "nothing stored after the OPC UA server came back"
+    );
+    assert!(
+        got.iter()
+            .all(|&(_, v, q)| q == GOOD && (v == 30.0 || v == 31.0)),
+        "{got:?}"
+    );
+
+    drop(_connector);
+    drop(_server);
+    let _ = std::fs::remove_dir_all(&s.dir);
+}
+
+#[test]
+fn a_stopped_connector_exits_0_and_loses_nothing() {
+    let (s, ua, _server) = Setup::new("stop");
+    // Batches wait a minute: what the connector holds when stopped is in its buffer.
+    let mut connector = s.connector("60000");
+    let t0 = now_ms() + 60_000;
+    let t = |i: i64| t0 + i * 1000;
+    // From 1: the first value is 0, and setting the same value again is no change.
+    for i in 1..=5 {
+        ua.set(
+            "Count",
+            Some(Variant::Int32(i)),
+            StatusCode::Good,
+            t(i as i64),
+        );
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    let pid = connector.0.id().to_string();
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = connector.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "still running");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(status.success(), "{status}");
+    assert_eq!(
+        recorded(&s.addr, "plant/count", t0),
+        [],
+        "nothing sent before the stop"
+    );
+    // Restarted, it sends what its buffer kept.
+    let _connector = s.connector("50");
+    let want: Vec<_> = (1..=5).map(|i| (t(i), i as f64, GOOD)).collect();
+    assert_eq!(s.expect("plant/count", t0, 5), want);
+    drop(ua);
+    let _ = std::fs::remove_dir_all(&s.dir);
+}

@@ -1,0 +1,18 @@
+[package]
+name = "vajradb-opcua"
+description = "VajraDB connector for OPC UA: subscribes to nodes and sends their readings to the server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+async-opcua = { workspace = true, features = ["client"] }
+futures.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "time"] }
+vajradb-connect.workspace = true
+
+[dev-dependencies]
+aws-lc-rs.workspace = true
+async-opcua = { workspace = true, features = ["server"] }
+serde_json.workspace = true
