@@ -24,6 +24,16 @@ Fewer segments cost two points each. Where segments are short, at tight bounds o
 
 `codec::deadband(points, dev, step)` is for setpoints and states, read back by holding each stored value until the next one (`codec::hold`). It stores a point when the value moves more than `dev` from the last stored value, so every reading is within `dev` of the held value.
 
+## Maximum time between stored points
+
+Each codec also takes `max_gap` (`SwingingDoor::new(dev, step).max_gap(g)`, likewise `Pla` and `Deadband`; 0, the default, is none). When a reading arrives more than `max_gap` after the last stored point, and the reading before it is not stored, the codec stores a point at that earlier reading first:
+
+- **Swinging door** ends its segment there, as when the doors close: the point lies on a line inside every band of the segment, and the next segment starts from it.
+- **`pla`** ends its segment there and starts a new one at the arriving reading, as when the polygon would empty. That costs two points per segment.
+- **Deadband** stores its held value again at that reading. What `hold` reads back is unchanged.
+
+Each of these is a point the codec could already store, so the bound is untouched; the tests run the bound checks with and without a maximum. What it guarantees: a gap between stored points is longer than `max_gap` only when the input has no reading inside it. That is the one sensible meaning when the input itself is silent for longer: inventing a point inside an outage would claim a value nobody read. A Bad stretch is not run through a codec (see Quality), so it still stores only its first point and its status changes; it reads as Bad throughout. With 0 the output is the same as before (the benchmark is unchanged).
+
 ## Snapping to a grid
 
 All three codecs round stored values to multiples of a per-tag `step` (0 turns snapping off), so the file format can store them as whole numbers `value / step` and pack them as integers. Sim-Piece (VLDB 2023) quantizes segment starts to multiples of the error bound for the same reason.

@@ -38,15 +38,15 @@ Running as a Windows service is planned.
 
 ## Tags
 
-A tag must be in the catalog before readings for it are accepted. See [Tags and compression](tags.md) for choosing the codec, `dev` and `step`.
+A tag must be in the catalog before readings for it are accepted. See [Tags and compression](tags.md) for choosing the codec, `dev`, `step` and `max_gap`.
 
 ```sh
 curl -X PUT localhost:8650/tags -H 'Content-Type: application/json' \
-  -d '{"tag": "plant/area1/TI-101", "codec": "swinging_door", "dev": 0.5, "step": 0.1}'
+  -d '{"tag": "plant/area1/TI-101", "codec": "swinging_door", "dev": 0.5, "step": 0.1, "max_gap": 60000}'
 curl localhost:8650/tags
 ```
 
-`codec` is one of `swinging_door`, `pla`, `deadband` or `lossless` (which needs no `dev` or `step`). Putting a tag that exists changes its settings; readings already received keep the old settings until the next seal.
+`codec` is one of `swinging_door`, `pla`, `deadband` or `lossless` (which needs no `dev` or `step`). `max_gap`, the maximum time between stored points, is optional (default 0, none). Putting a tag that exists changes its settings; readings already received keep the old settings until the next seal.
 
 ## Writing readings
 

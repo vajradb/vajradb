@@ -1,7 +1,8 @@
 //! The catalog subsystem: the tags and each tag's storage settings, kept durably.
 //!
 //! The catalog lives in one text file, `catalog.tsv`, one tag per line: the tag, its codec,
-//! `dev` and `step`, separated by tabs. It is readable and editable by hand, and rewritten
+//! `dev`, `step` and `max_gap`, separated by tabs (a line without `max_gap`, as written before
+//! it existed, means 0). It is readable and editable by hand, and rewritten
 //! whole and atomically (a synced temporary file, then a rename) on every change.
 
 use std::collections::BTreeMap;
@@ -46,17 +47,19 @@ impl Codec {
     }
 }
 
-/// A tag's storage settings. `dev` and `step` are ignored for [`Codec::Lossless`].
+/// A tag's storage settings. `dev`, `step` and `max_gap` are ignored for [`Codec::Lossless`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settings {
     pub codec: Codec,
     pub dev: f64,
     pub step: f64,
+    /// The maximum time between stored points, in the tag's time unit; 0 means none.
+    pub max_gap: i64,
 }
 
 impl Settings {
-    /// An error unless the codecs accept these settings: `dev` finite and at least 0, and
-    /// `step` from 0 to `2 * dev`.
+    /// An error unless the codecs accept these settings: `dev` finite and at least 0, `step`
+    /// from 0 to `2 * dev`, and `max_gap` at least 0.
     pub fn check(&self) -> Result<()> {
         if self.codec == Codec::Lossless {
             return Ok(());
@@ -69,6 +72,9 @@ impl Settings {
             return Err(
                 format!("step must be from 0 to 2 * dev ({}), not {step}", 2.0 * dev).into(),
             );
+        }
+        if self.max_gap < 0 {
+            return Err(format!("max_gap must be at least 0, not {}", self.max_gap).into());
         }
         Ok(())
     }
@@ -106,18 +112,21 @@ impl Catalog {
             }
             let bad = || {
                 format!(
-                    "{}:{}: expected tag, codec, dev, step",
+                    "{}:{}: expected tag, codec, dev, step[, max_gap]",
                     path.display(),
                     i + 1
                 )
             };
-            let [tag, codec, dev, step] = line.split('\t').collect::<Vec<_>>()[..] else {
-                return Err(bad().into());
+            let (tag, codec, dev, step, max_gap) = match line.split('\t').collect::<Vec<_>>()[..] {
+                [tag, codec, dev, step] => (tag, codec, dev, step, "0"),
+                [tag, codec, dev, step, max_gap] => (tag, codec, dev, step, max_gap),
+                _ => return Err(bad().into()),
             };
             let settings = Settings {
                 codec: Codec::from_name(codec).ok_or_else(bad)?,
                 dev: dev.parse().map_err(|_| bad())?,
                 step: step.parse().map_err(|_| bad())?,
+                max_gap: max_gap.parse().map_err(|_| bad())?,
             };
             check_tag(tag)?;
             settings.check()?;
@@ -155,10 +164,11 @@ impl Catalog {
     // ponytail: rewrites the whole file per change; fine to tens of thousands of tags, an
     // append-only log if tags are added at a high rate.
     fn save(&self) -> Result<()> {
-        let mut text = String::from("# tag\tcodec\tdev\tstep\n");
+        let mut text = String::from("# tag\tcodec\tdev\tstep\tmax_gap\n");
         for (tag, s) in &self.tags {
             // f64's Display prints the shortest text that reads back as the same number.
-            text += &format!("{tag}\t{}\t{}\t{}\n", s.codec.name(), s.dev, s.step);
+            let (codec, dev, step, gap) = (s.codec.name(), s.dev, s.step, s.max_gap);
+            text += &format!("{tag}\t{codec}\t{dev}\t{step}\t{gap}\n");
         }
         let tmp = self.path.with_extension("tsv.tmp");
         let mut f = File::create(&tmp)?;
@@ -190,11 +200,13 @@ mod tests {
             codec: Codec::SwingingDoor,
             dev: 0.1 + 0.2,
             step: 0.01,
+            max_gap: 60_000,
         };
         let exact = Settings {
             codec: Codec::Lossless,
             dev: 0.0,
             step: 0.0,
+            max_gap: 0,
         };
         c.set("plant/area1/TI-101", door).unwrap();
         c.set("plant/area1/FQ-200", exact).unwrap();
@@ -227,11 +239,13 @@ mod tests {
             codec: Codec::Pla,
             dev: 0.5,
             step: 0.1,
+            max_gap: 0,
         };
         for bad in [
             Settings { dev: -1.0, ..s },
             Settings { dev: f64::NAN, ..s },
             Settings { step: 1.5, ..s }, // more than 2 * dev
+            Settings { max_gap: -1, ..s },
         ] {
             assert!(c.set("t", bad).is_err(), "{bad:?}");
         }
@@ -247,9 +261,24 @@ mod tests {
         .unwrap();
         let err = Catalog::open(&dir).err().unwrap().to_string();
         assert!(
-            err.ends_with("catalog.tsv:2: expected tag, codec, dev, step"),
+            err.ends_with("catalog.tsv:2: expected tag, codec, dev, step[, max_gap]"),
             "{err}"
         );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn reads_files_without_max_gap() {
+        let dir = temp_dir("four");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("catalog.tsv"),
+            "# tag\tcodec\tdev\tstep\nt\tdeadband\t0.5\t0.1\nu\tpla\t1\t0.1\t3600\n",
+        )
+        .unwrap();
+        let c = Catalog::open(&dir).unwrap();
+        assert_eq!(c.get("t").unwrap().max_gap, 0);
+        assert_eq!(c.get("u").unwrap().max_gap, 3600);
         fs::remove_dir_all(&dir).unwrap();
     }
 }

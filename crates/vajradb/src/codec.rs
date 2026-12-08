@@ -8,6 +8,11 @@
 //! Each codec is a streaming struct ([`SwingingDoor`], [`Pla`], [`Deadband`]): `push` takes
 //! one point and appends any point now final, `finish` appends the rest. The functions of
 //! the same names run one over a slice.
+//!
+//! Each codec also takes a maximum time between stored points (`max_gap`, 0 = none): it then
+//! stores a point at the last reading before the time since the last stored point would
+//! exceed it, even if the value is within the bound. A gap between stored points is longer
+//! than `max_gap` only where the input itself has no reading in between.
 
 /// One sample: timestamp (any integer unit, strictly increasing) and value.
 pub type Point = (i64, f64);
@@ -36,6 +41,17 @@ fn check(dev: f64, step: f64) {
         step >= 0.0 && step <= 2.0 * dev,
         "step must be in [0, 2 * dev]"
     );
+}
+
+/// Whether a point at `t` would leave too long a gap after the last stored point `anchor`,
+/// so the last reading `prev` must be stored first: only if it is not stored already.
+fn too_long(max_gap: i64, anchor: i64, prev: i64, t: i64) -> bool {
+    max_gap > 0 && prev > anchor && t.saturating_sub(anchor) > max_gap
+}
+
+fn check_gap(max_gap: i64) -> i64 {
+    assert!(max_gap >= 0, "max_gap must be >= 0");
+    max_gap
 }
 
 /// Runs a streaming codec over a slice: every point through `push`, then `finish`.
@@ -76,6 +92,7 @@ pub fn swinging_door(points: &[Point], dev: f64, step: f64) -> Vec<Point> {
 pub struct SwingingDoor {
     dev: f64,
     step: f64,
+    max_gap: i64,
     /// The last stored point, the doors' slopes from it, and the last point seen.
     state: Option<(Point, f64, f64, Point)>,
 }
@@ -88,12 +105,23 @@ impl SwingingDoor {
         Self {
             dev,
             step,
+            max_gap: 0,
             state: None,
         }
     }
 
+    /// Also ends a segment at the last reading when `p` would be more than `max_gap` after the
+    /// segment's start (0 = no maximum). Panics if `max_gap` is negative.
+    pub fn max_gap(self, max_gap: i64) -> Self {
+        Self {
+            max_gap: check_gap(max_gap),
+            ..self
+        }
+    }
+
     /// Takes the next point and appends to `out` any point now final: the first point, or
-    /// the end of a segment that `p` can't join. Panics if `p` is not after the last point.
+    /// the end of a segment that `p` can't join (or that would grow longer than `max_gap`).
+    /// Panics if `p` is not after the last point.
     pub fn push(&mut self, p: Point, out: &mut Vec<Point>) {
         let Some((anchor, upper, lower, prev)) = self.state else {
             let anchor = (p.0, snap(p.1, self.step));
@@ -103,15 +131,17 @@ impl SwingingDoor {
         };
         assert!(p.0 > prev.0, "timestamps must be strictly increasing");
         let (up, lo) = doors(anchor, p, self.dev);
-        self.state = Some(if lower.max(lo) > upper.min(up) {
-            // p can't join this segment: end it at prev, on a line inside every band so far.
-            let end = on_line(anchor, prev.0, lower, upper, self.step);
-            out.push(end);
-            let (up, lo) = doors(end, p, self.dev);
-            (end, up, lo, p)
-        } else {
-            (anchor, upper.min(up), lower.max(lo), p)
-        });
+        self.state = Some(
+            if lower.max(lo) > upper.min(up) || too_long(self.max_gap, anchor.0, prev.0, p.0) {
+                // p can't join this segment: end it at prev, on a line inside every band so far.
+                let end = on_line(anchor, prev.0, lower, upper, self.step);
+                out.push(end);
+                let (up, lo) = doors(end, p, self.dev);
+                (end, up, lo, p)
+            } else {
+                (anchor, upper.min(up), lower.max(lo), p)
+            },
+        );
     }
 }
 
@@ -159,6 +189,7 @@ pub fn pla(points: &[Point], dev: f64, step: f64) -> Vec<Point> {
 pub struct Pla {
     dev: f64,
     step: f64,
+    max_gap: i64,
     /// The open segment: its first point, its last point, and the feasible lines
     /// `v = b + a * (t - t0)` as a convex polygon of (a, b), empty while it has one point.
     seg: Option<(Point, Point, Polygon)>,
@@ -172,12 +203,23 @@ impl Pla {
         Self {
             dev,
             step,
+            max_gap: 0,
             seg: None,
         }
     }
 
+    /// Also ends a segment at the last reading when `p` would be more than `max_gap` after the
+    /// segment's start (0 = no maximum). Panics if `max_gap` is negative.
+    pub fn max_gap(self, max_gap: i64) -> Self {
+        Self {
+            max_gap: check_gap(max_gap),
+            ..self
+        }
+    }
+
     /// Takes the next point and appends to `out` the two ends of the open segment if `p`
-    /// can't join it. Panics if `p` is not after the last point.
+    /// can't join it (or it would grow longer than `max_gap`). Panics if `p` is not after the
+    /// last point.
     pub fn push(&mut self, p: Point, out: &mut Vec<Point>) {
         let dev = self.dev;
         let Some((first, last, poly)) = &mut self.seg else {
@@ -185,6 +227,11 @@ impl Pla {
             return;
         };
         assert!(p.0 > last.0, "timestamps must be strictly increasing");
+        if too_long(self.max_gap, first.0, last.0, p.0) {
+            self.emit(out);
+            self.seg = Some((p, p, Vec::new()));
+            return;
+        }
         let (t0, v0) = *first;
         let dt = (p.0 - t0) as f64;
         if poly.is_empty() {
@@ -280,6 +327,7 @@ pub fn deadband(points: &[Point], dev: f64, step: f64) -> Vec<Point> {
 pub struct Deadband {
     dev: f64,
     step: f64,
+    max_gap: i64,
     /// The last stored point and the last timestamp seen.
     state: Option<(Point, i64)>,
 }
@@ -291,18 +339,36 @@ impl Deadband {
         Self {
             dev,
             step,
+            max_gap: 0,
             state: None,
         }
     }
 
+    /// Also stores the held value again at the last reading when `p` would be more than
+    /// `max_gap` after the last stored point (0 = no maximum). Panics if `max_gap` is negative.
+    pub fn max_gap(self, max_gap: i64) -> Self {
+        Self {
+            max_gap: check_gap(max_gap),
+            ..self
+        }
+    }
+
     /// Takes the next point and appends it to `out`, snapped, if it is the first or has moved
-    /// more than `dev` from the last stored value. Panics if `p` is not after the last point.
+    /// more than `dev` from the last stored value; before it, the held value at the last
+    /// reading if `p` would otherwise be more than `max_gap` after the last stored point.
+    /// Panics if `p` is not after the last point.
     pub fn push(&mut self, (t, v): Point, out: &mut Vec<Point>) {
         let kept = match self.state {
             None => None,
             Some((kept, prev_t)) => {
                 assert!(t > prev_t, "timestamps must be strictly increasing");
-                Some(kept)
+                if too_long(self.max_gap, kept.0, prev_t, t) {
+                    // Holding the same value: what is read back does not change.
+                    out.push((prev_t, kept.1));
+                    Some((prev_t, kept.1))
+                } else {
+                    Some(kept)
+                }
             }
         };
         let kept = match kept {
@@ -371,29 +437,58 @@ mod tests {
                 .all(|&(_, v)| ((v / step).round() * step - v).abs() < 1e-9)
     }
 
+    /// The three codecs over a slice, with a maximum gap.
+    fn door_gap(points: &[Point], dev: f64, step: f64, max_gap: i64) -> Vec<Point> {
+        let c = SwingingDoor::new(dev, step).max_gap(max_gap);
+        run(points, c, SwingingDoor::push, SwingingDoor::finish)
+    }
+    fn pla_gap(points: &[Point], dev: f64, step: f64, max_gap: i64) -> Vec<Point> {
+        run(
+            points,
+            Pla::new(dev, step).max_gap(max_gap),
+            Pla::push,
+            Pla::finish,
+        )
+    }
+    fn band_gap(points: &[Point], dev: f64, step: f64, max_gap: i64) -> Vec<Point> {
+        let c = Deadband::new(dev, step).max_gap(max_gap);
+        run(points, c, Deadband::push, Deadband::finish)
+    }
+
+    /// Every gap between stored points is at most `max_gap`, or has no reading inside it.
+    fn gaps_ok(data: &[Point], kept: &[Point], max_gap: i64) -> bool {
+        kept.windows(2).all(|w| {
+            w[1].0 - w[0].0 <= max_gap || !data.iter().any(|&(t, _)| w[0].0 < t && t < w[1].0)
+        })
+    }
+
     #[test]
     fn error_stays_within_dev() {
         let data = synthetic(20_000, 0.2);
         for dev in [0.05, 0.1, 0.5, 1.0] {
             for step in [0.0, default_step(dev), 2.0 * dev] {
-                for (name, kept) in [
-                    ("door", swinging_door(&data, dev, step)),
-                    ("pla", pla(&data, dev, step)),
-                ] {
-                    // At step = 2 * dev the band has zero width and noisy data keeps every point.
-                    assert!(step == 2.0 * dev || kept.len() < data.len(), "{name}");
-                    assert!(
-                        on_grid(&kept, step),
-                        "{name} dev {dev} step {step}: off grid"
-                    );
-                    assert_eq!(kept.first().unwrap().0, data[0].0);
-                    assert_eq!(kept.last().unwrap().0, data.last().unwrap().0);
-                    for &(t, v) in &data {
-                        let err = (interpolate(&kept, t) - v).abs();
+                // A maximum of 0 is none; 30 s is longer than most segments at dev 0.5 and up.
+                for max_gap in [0, 30_000] {
+                    for (name, kept) in [
+                        ("door", door_gap(&data, dev, step, max_gap)),
+                        ("pla", pla_gap(&data, dev, step, max_gap)),
+                    ] {
+                        assert!(max_gap == 0 || gaps_ok(&data, &kept, max_gap), "{name}");
+                        // At step = 2 * dev the band has zero width and noisy data keeps every point.
+                        assert!(step == 2.0 * dev || kept.len() < data.len(), "{name}");
                         assert!(
-                            err <= dev + 1e-9,
-                            "{name} dev {dev} step {step}: error {err} at t={t}"
+                            on_grid(&kept, step),
+                            "{name} dev {dev} step {step}: off grid"
                         );
+                        assert_eq!(kept.first().unwrap().0, data[0].0);
+                        assert_eq!(kept.last().unwrap().0, data.last().unwrap().0);
+                        for &(t, v) in &data {
+                            let err = (interpolate(&kept, t) - v).abs();
+                            assert!(
+                                err <= dev + 1e-9,
+                                "{name} dev {dev} step {step}: error {err} at t={t}"
+                            );
+                        }
                     }
                 }
             }
@@ -451,18 +546,55 @@ mod tests {
         let data = synthetic(20_000, 0.2);
         for dev in [0.05, 0.1, 0.5, 1.0] {
             for step in [0.0, default_step(dev), 2.0 * dev] {
-                let kept = deadband(&data, dev, step);
-                assert!(on_grid(&kept, step), "dev {dev} step {step}: off grid");
-                assert_eq!(kept.last().unwrap().0, data.last().unwrap().0);
-                for &(t, v) in &data {
-                    let err = (hold(&kept, t) - v).abs();
-                    assert!(
-                        err <= dev + 1e-9,
-                        "dev {dev} step {step}: error {err} at t={t}"
-                    );
+                for max_gap in [0, 30_000] {
+                    let kept = band_gap(&data, dev, step, max_gap);
+                    assert!(max_gap == 0 || gaps_ok(&data, &kept, max_gap));
+                    assert!(on_grid(&kept, step), "dev {dev} step {step}: off grid");
+                    assert_eq!(kept.last().unwrap().0, data.last().unwrap().0);
+                    for &(t, v) in &data {
+                        let err = (hold(&kept, t) - v).abs();
+                        assert!(
+                            err <= dev + 1e-9,
+                            "dev {dev} step {step}: error {err} at t={t}"
+                        );
+                    }
                 }
             }
         }
+    }
+
+    #[test]
+    fn no_gap_longer_than_the_maximum() {
+        // A flat tag read every second, then silent for 100 s (an input gap no codec can
+        // fill), then drifting slowly within the bound: without a maximum, two or three points.
+        let mut data: Vec<Point> = (0..60).map(|i| (i, 5.0)).collect();
+        data.extend((160..260).map(|i| (i, 5.0 + 0.001 * (i - 160) as f64)));
+        let (dev, step, max_gap) = (0.5, 0.1, 10);
+        for (name, kept, hold_back) in [
+            ("door", door_gap(&data, dev, step, max_gap), false),
+            ("pla", pla_gap(&data, dev, step, max_gap), false),
+            ("band", band_gap(&data, dev, step, max_gap), true),
+        ] {
+            assert!(gaps_ok(&data, &kept, max_gap), "{name}: {kept:?}");
+            // The one longer gap is the input's own, between its readings at 59 and 160.
+            let long: Vec<_> = kept
+                .windows(2)
+                .filter(|w| w[1].0 - w[0].0 > max_gap)
+                .map(|w| (w[0].0, w[1].0))
+                .collect();
+            assert_eq!(long, vec![(59, 160)], "{name}");
+            for &(t, v) in &data {
+                let back = if hold_back {
+                    hold(&kept, t)
+                } else {
+                    interpolate(&kept, t)
+                };
+                assert!((back - v).abs() <= dev + 1e-9, "{name} at {t}");
+            }
+        }
+        // Without a maximum the flat stretches keep few points.
+        assert!(swinging_door(&data, dev, step).len() <= 4);
+        assert!(deadband(&data, dev, step).len() <= 3);
     }
 
     #[test]

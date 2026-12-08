@@ -470,7 +470,12 @@ mod tests {
             "band" => (Codec::Deadband, 0.5, 0.1),
             _ => (Codec::Lossless, 0.0, 0.0), // "exact" (2 decimals) and "raw" (any float)
         };
-        Some(Settings { codec, dev, step })
+        Some(Settings {
+            codec,
+            dev,
+            step,
+            max_gap: 0,
+        })
     }
 
     fn quality(i: i64) -> Quality {
@@ -689,6 +694,7 @@ mod tests {
                     codec: Codec::SwingingDoor,
                     dev: 0.002,
                     step: 0.001,
+                    max_gap: 0,
                 },
                 _ => settings(tag).unwrap(),
             })

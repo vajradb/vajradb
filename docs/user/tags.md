@@ -14,6 +14,12 @@ Choose `dev` from what the reading is worth, not from what the sensor reports: a
 
 A tag also has a **step**: stored values are rounded to multiples of it, which makes them much cheaper to store. By default it is the largest power of ten no bigger than `dev / 4` (for `dev` = 0.5, a step of 0.1). Setting it to the sensor's resolution is also a good choice.
 
+## Maximum time between stored points
+
+A flat tag stores almost nothing: a temperature that holds within `dev` all day may store two points. A tag can set a **maximum gap**, `max_gap`, in its time unit (for millisecond timestamps, 60000 is a minute): VajraDB then stores a point at least that often, as long as readings keep arriving, even when the value stays within the bound. The history then shows the tag was alive, and no line or held value spans hours of stored silence. It is 0 by default, meaning no maximum.
+
+The extra points come from the readings themselves, so every value read back is still within `dev`. When the readings themselves stop for longer than `max_gap` (a sensor or connector outage), there is nothing to store in between: the stored points either side are the last reading before the outage and the first after it. So a gap between stored points is never longer than `max_gap` unless no reading arrived in it, or the readings in it are Bad: a Bad stretch stores its status, not its values (see [Quality](quality.md)), and reads as Bad until the next stored point.
+
 ## Codecs
 
 | Codec | For | Read back by |
@@ -31,13 +37,13 @@ How much space this saves depends on the data. On eight public datasets, at 1% o
 
 ## Setting a tag's codec
 
-A tag must be in the catalog before readings for it are accepted. The catalog is a text file, `catalog.tsv`, with one tag per line: its name, codec (`swinging_door`, `pla`, `deadband` or `lossless`), `dev` and `step`, separated by tabs:
+A tag must be in the catalog before readings for it are accepted. The catalog is a text file, `catalog.tsv`, with one tag per line: its name, codec (`swinging_door`, `pla`, `deadband` or `lossless`), `dev`, `step` and `max_gap`, separated by tabs:
 
 ```text
-# tag	codec	dev	step
-plant/area1/TI-101	swinging_door	0.2	0.01
-plant/area1/FV-101	deadband	0.5	0.1
-plant/area1/FQ-200	lossless	0	0
+# tag	codec	dev	step	max_gap
+plant/area1/TI-101	swinging_door	0.2	0.01	60000
+plant/area1/FV-101	deadband	0.5	0.1	0
+plant/area1/FQ-200	lossless	0	0	0
 ```
 
-`dev` must be at least 0 and `step` from 0 to twice `dev`; both are ignored for lossless tags. Tag names can be up to 65,535 bytes and contain anything but control characters. Tags are added or changed through the server (`PUT /tags`, see [Running the server](server.md)), with `vajradb-cli import --codec` (see [The command-line tool](cli.md)), or by editing the file while the server is stopped. A change of settings takes effect at the tag's next sealed block.
+`dev` must be at least 0, `step` from 0 to twice `dev`, and `max_gap` at least 0; all three are ignored for lossless tags. A line without `max_gap`, as in catalogs written before it existed, means 0. Tag names can be up to 65,535 bytes and contain anything but control characters. Tags are added or changed through the server (`PUT /tags`, see [Running the server](server.md)), with `vajradb-cli import --codec` (see [The command-line tool](cli.md)), or by editing the file while the server is stopped. A change of settings takes effect at the tag's next sealed block.

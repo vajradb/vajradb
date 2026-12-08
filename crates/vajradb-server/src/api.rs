@@ -77,6 +77,8 @@ struct TagSettings {
     dev: f64,
     #[serde(default)]
     step: f64,
+    #[serde(default)]
+    max_gap: i64,
 }
 
 async fn tags(State(db): State<Arc<Db>>) -> Json<Vec<TagSettings>> {
@@ -89,6 +91,7 @@ async fn tags(State(db): State<Arc<Db>>) -> Json<Vec<TagSettings>> {
                 codec: s.codec.name().to_string(),
                 dev: s.dev,
                 step: s.step,
+                max_gap: s.max_gap,
             })
             .collect(),
     )
@@ -101,6 +104,7 @@ async fn set_tag(State(db): State<Arc<Db>>, Json(t): Json<TagSettings>) -> Answe
         codec,
         dev: t.dev,
         step: t.step,
+        max_gap: t.max_gap,
     };
     blocking(db, move |db| {
         db.catalog.write().unwrap().set(&t.tag, settings)?;

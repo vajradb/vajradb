@@ -289,6 +289,7 @@ mod tests {
             codec,
             dev: DEV,
             step: 0.1,
+            max_gap: 0,
         })
     }
 

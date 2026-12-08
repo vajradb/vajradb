@@ -7,7 +7,7 @@ This document describes where the design is heading. Most of it is not built yet
 ## Data model
 
 - One series per **tag**: `(timestamp, value, quality)`, quality being an OPC UA status code (see [compression.md](compression.md), Quality).
-- Per-tag settings: a mode (`bounded` or `lossless`); how much error is allowed, as an exception deviation (applied at the connector) and a compression deviation (applied in the archive); the grid step stored values are snapped to; and a maximum time between stored points.
+- Per-tag settings: a mode (`bounded` or `lossless`); how much error is allowed, as an exception deviation (applied at the connector) and a compression deviation (applied in the archive); the grid step stored values are snapped to; and a maximum time between stored points (`max_gap`, 0 for none: every bounded codec stores a point at the last reading before the time since its last stored point would exceed it, so only a gap in the input itself can be longer).
 - **Continuous tags** (temperatures, flows) are read back by linear interpolation. **Step tags** (setpoints, states) hold their value until the next stored point.
 
 ## Compression pipeline

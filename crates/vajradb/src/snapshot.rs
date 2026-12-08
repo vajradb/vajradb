@@ -90,9 +90,9 @@ impl State {
             return State::Bad { started: false };
         }
         match s.codec {
-            Codec::SwingingDoor => State::Door(SwingingDoor::new(s.dev, s.step)),
-            Codec::Pla => State::Pla(Pla::new(s.dev, s.step)),
-            Codec::Deadband => State::Band(Deadband::new(s.dev, s.step)),
+            Codec::SwingingDoor => State::Door(SwingingDoor::new(s.dev, s.step).max_gap(s.max_gap)),
+            Codec::Pla => State::Pla(Pla::new(s.dev, s.step).max_gap(s.max_gap)),
+            Codec::Deadband => State::Band(Deadband::new(s.dev, s.step).max_gap(s.max_gap)),
             Codec::Lossless => State::Lossless,
         }
     }
@@ -452,11 +452,13 @@ mod tests {
                 codec,
                 dev: 0.0,
                 step: 0.0,
+                max_gap: 0,
             },
             _ => Settings {
                 codec,
                 dev: 0.5,
                 step: 0.1,
+                max_gap: 0,
             },
         })
     }
@@ -653,18 +655,20 @@ mod tests {
     #[test]
     fn compresses_each_tag_with_its_catalog_settings() {
         use crate::catalog::Catalog;
-        use crate::codec::{deadband, pla};
+        use crate::codec::{Deadband, pla};
         use std::sync::{Arc, RwLock};
         let dir = temp_dir("catalog");
         let line = Settings {
             codec: Codec::Pla,
             dev: 0.5,
             step: 0.1,
+            max_gap: 0,
         };
         let step = Settings {
             codec: Codec::Deadband,
             dev: 1.0,
             step: 0.1,
+            max_gap: 20,
         };
         let mut c = Catalog::open(&dir).unwrap();
         c.set("line", line).unwrap();
@@ -713,7 +717,14 @@ mod tests {
         let get = |tag: &str, n: usize| blocks.iter().filter(|b| b.tag == tag).nth(n).unwrap();
         assert_eq!(get("line", 0).points, pla(&raw[..250], 0.5, 0.1));
         assert_eq!(get("line", 1).points, pla(&raw[250..], 2.0, 0.1));
-        assert_eq!(get("step", 0).points, deadband(&raw[..250], 1.0, 0.1));
+        // The step tag's maximum gap reaches its codec.
+        let (mut band, mut kept) = (Deadband::new(1.0, 0.1).max_gap(20), Vec::new());
+        for &p in &raw[..250] {
+            band.push(p, &mut kept);
+        }
+        band.finish(&mut kept);
+        assert_eq!(get("step", 0).points, kept);
+        assert!(kept.windows(2).all(|w| w[1].0 - w[0].0 <= 20));
         assert!(get("step", 0).hold && !get("line", 0).hold);
         fs::remove_dir_all(&dir).unwrap();
     }

@@ -204,7 +204,14 @@ fn imports_read_back_through_the_server_and_export_bit_for_bit() {
     import(
         DOOR,
         &files[0],
-        &["--codec", "swinging_door", "--dev", "0.5"],
+        &[
+            "--codec",
+            "swinging_door",
+            "--dev",
+            "0.5",
+            "--max-gap",
+            "100",
+        ],
     );
     import(EXACT, &files[1], &["--codec", "lossless"]);
     // Read back through the server: within the bound, and exactly.
@@ -278,6 +285,8 @@ fn imports_read_back_through_the_server_and_export_bit_for_bit() {
             .map(|r| (r.1, f64::from_bits(r.2)))
             .collect();
         assert!(kept.len() < door.len() / 10, "{name}: {} kept", kept.len());
+        // No two stored points further apart than the tag's --max-gap.
+        assert!(kept.windows(2).all(|w| w[1].0 - w[0].0 <= 100), "{name}");
         for &(t, v) in &door {
             assert!(
                 (interpolate(&kept, t) - v).abs() <= DEV + 1e-9,

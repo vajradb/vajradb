@@ -25,6 +25,7 @@ Each file is one tag's series, in the same formats as the benchmark reads: `time
 | `--codec` | | `swinging_door`, `pla`, `deadband` or `lossless`: define the tag (or change its settings) before importing. Without it the tag must already exist |
 | `--dev` | 0 | The error bound |
 | `--step` | the largest power of ten no bigger than `dev / 4` | The grid step (see [Tags and compression](tags.md)) |
+| `--max-gap` | 0 (none) | The maximum time between stored points, in the file's time unit (see [Tags and compression](tags.md)) |
 | `--batch` | 10000 | Readings per request |
 
 Each batch is acknowledged once it is in the server's write-ahead log, as for any write. Readings older than the tag's current value are stored as late readings.

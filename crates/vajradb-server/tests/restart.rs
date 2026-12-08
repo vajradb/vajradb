@@ -96,6 +96,8 @@ impl Drop for Server {
 const DOOR: &str = "plant/area1/TI-101";
 const EXACT: &str = "plant/area1/FQ-200";
 const DEV: f64 = 0.5;
+/// The swinging door tag's maximum time between stored points.
+const MAX_GAP: i64 = 50;
 
 fn reading(t: i64) -> f64 {
     10.0 * (t as f64 / 100.0).sin() + 0.3 * ((t * 7919) % 13) as f64 / 13.0
@@ -107,7 +109,8 @@ fn points_survive_a_kill_and_a_seal() {
     let _ = std::fs::remove_dir_all(&dir);
     let server = Server::start(&dir);
     for (tag, codec) in [(DOOR, "swinging_door"), (EXACT, "lossless")] {
-        let settings = json!({"tag": tag, "codec": codec, "dev": DEV, "step": 0.1});
+        let settings =
+            json!({"tag": tag, "codec": codec, "dev": DEV, "step": 0.1, "max_gap": MAX_GAP});
         server.ok("PUT", "/tags", &settings.to_string());
     }
     for batch in 0..20 {
@@ -174,8 +177,23 @@ fn points_survive_a_kill_and_a_seal() {
             assert!((v - reading(t as i64)).abs() <= DEV + 1e-9, "t {t}: {v}");
         }
     }
+    // The stored points are never further apart than the tag's maximum gap.
+    let path = format!(
+        "/recorded?tag={}&start=0&end=1999",
+        DOOR.replace('/', "%2F")
+    );
+    let recorded: Vec<Value> = serde_json::from_str(&server.ok("GET", &path, "")).unwrap();
+    let times: Vec<i64> = recorded.iter().map(|p| p["t"].as_i64().unwrap()).collect();
+    assert!(times.len() >= 2000 / MAX_GAP as usize, "{times:?}");
+    assert!(
+        times.windows(2).all(|w| w[1] - w[0] <= MAX_GAP),
+        "{times:?}"
+    );
+    // The settings survive restarts through the catalog.
     let tags: Vec<Value> = serde_json::from_str(&server.ok("GET", "/tags", "")).unwrap();
     assert_eq!(tags.len(), 2);
+    let door = tags.iter().find(|t| t["tag"] == DOOR).unwrap();
+    assert_eq!(door["max_gap"], MAX_GAP);
     server.stop();
     std::fs::remove_dir_all(&dir).unwrap();
 }

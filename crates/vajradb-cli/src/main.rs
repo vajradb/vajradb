@@ -25,7 +25,7 @@ mod http;
 
 const USAGE: &str = "usage:
   vajradb-cli import [--server URL | --dir DIR] [--tag TAG] [--codec C] [--dev D] [--step S]
-                     [--batch N] [--format vortex|parquet] FILE...
+                     [--max-gap G] [--batch N] [--format vortex|parquet] FILE...
   vajradb-cli export [--server URL] [--tag TAG] OUT
   vajradb-cli inspect FILE
   vajradb-cli bench [FILE]
@@ -38,6 +38,8 @@ const USAGE: &str = "usage:
             needed with --dir
   --dev     the error bound (default 0)
   --step    the grid step (default: the largest power of ten no bigger than dev / 4)
+  --max-gap the maximum time between stored points, in the file's time unit (default 0:
+            none)
   --batch   points per write (default 10000)
   --format  file format of a new data directory (default: vortex)
   OUT       ends in .csv or .parquet";
@@ -54,7 +56,15 @@ fn main() -> ExitCode {
     let result = match command.as_str() {
         "import" => run(
             &[
-                "--server", "--dir", "--tag", "--codec", "--dev", "--step", "--batch", "--format",
+                "--server",
+                "--dir",
+                "--tag",
+                "--codec",
+                "--dev",
+                "--step",
+                "--max-gap",
+                "--batch",
+                "--format",
             ],
             import,
         ),
@@ -147,6 +157,8 @@ struct TagSettings {
     codec: String,
     dev: f64,
     step: f64,
+    #[serde(default)]
+    max_gap: i64,
 }
 
 /// A point as `GET /recorded` gives it.
@@ -173,7 +185,13 @@ fn import(a: Args) -> Result<()> {
                 Codec::Lossless => 0.0,
                 _ => a.num("--step", default_step(dev))?,
             };
-            let s = Settings { codec, dev, step };
+            let max_gap = a.num("--max-gap", 0)?;
+            let s = Settings {
+                codec,
+                dev,
+                step,
+                max_gap,
+            };
             s.check()?;
             Some(s)
         }
@@ -216,6 +234,7 @@ fn import(a: Args) -> Result<()> {
                 codec: s.codec.name().to_string(),
                 dev: s.dev,
                 step: s.step,
+                max_gap: s.max_gap,
             };
             server.send("PUT", "/tags", &serde_json::to_vec(&body)?)?;
         }
