@@ -20,16 +20,18 @@ use vajradb::snapshot::Snapshot;
 
 mod api;
 mod auth;
+mod sql;
 
 const USAGE: &str = "usage: vajradb-server [--dir DIR] [--listen ADDR] [--seal-every SECONDS] \
-[--format vortex|parquet] [--tokens FILE] [--tls-cert FILE --tls-key FILE]
+[--format vortex|parquet] [--tokens FILE] [--tls-cert FILE --tls-key FILE] [--flight ADDR]
   --dir         data directory (default: data)
   --listen      address to serve HTTP on (default: 127.0.0.1:8650)
   --seal-every  seconds between seals (default: 600)
   --format      file format for new archive files (default: vortex)
   --tokens      file of accepted tokens' hashes and roles (default: none, no authentication)
   --tls-cert    certificate chain (PEM) to serve HTTPS with, together with --tls-key
-  --tls-key     the certificate's private key (PEM)";
+  --tls-key     the certificate's private key (PEM)
+  --flight      address to serve SQL over Arrow Flight SQL on (default: none, off)";
 
 /// Longest a stop waits for requests in flight.
 const DRAIN: Duration = Duration::from_secs(30);
@@ -41,6 +43,7 @@ struct Config {
     format: Format,
     tokens: Option<PathBuf>,
     tls: Option<(PathBuf, PathBuf)>,
+    flight: Option<String>,
 }
 
 fn config() -> Result<Config, String> {
@@ -51,6 +54,7 @@ fn config() -> Result<Config, String> {
         format: Format::Vortex,
         tokens: None,
         tls: None,
+        flight: None,
     };
     let (mut cert, mut key) = (None, None);
     let mut args = std::env::args().skip(1);
@@ -73,6 +77,7 @@ fn config() -> Result<Config, String> {
             "--tokens" => c.tokens = Some(value()?.into()),
             "--tls-cert" => cert = Some(value()?.into()),
             "--tls-key" => key = Some(value()?.into()),
+            "--flight" => c.flight = Some(value()?),
             "-h" | "--help" => {
                 println!("{USAGE}");
                 std::process::exit(0);
@@ -192,6 +197,24 @@ async fn serve(c: Config) -> Result<(), Box<dyn Error + Send + Sync>> {
              can reach this address can read, write and change tags. Give --tokens (see \
              docs/user/server.md), or listen on 127.0.0.1."
         );
+    }
+    if let Some(flight) = &c.flight {
+        let (addr, server) =
+            sql::listen(flight, db.clone(), tokens.clone(), c.tls.as_ref()).await?;
+        if tokens.is_none() && !addr.ip().is_loopback() {
+            eprintln!(
+                "vajradb-server: WARNING: serving Flight SQL on {addr} WITHOUT AUTHENTICATION: \
+                 anyone who can reach this address can read every tag. Give --tokens, or \
+                 serve on 127.0.0.1."
+            );
+        }
+        // Read-only, so it just ends with the process.
+        tokio::spawn(async move {
+            if let Err(e) = server.await {
+                eprintln!("vajradb-server: Flight SQL: {e}");
+            }
+        });
+        println!("flight sql listening on {addr}");
     }
     let handle = axum_server::Handle::new();
     let stop = handle.clone();

@@ -1,19 +1,24 @@
 [package]
 name = "vajradb-server"
-description = "The VajraDB historian server: ingest, write-ahead log, sealing and an HTTP query API"
+description = "The VajraDB historian server: ingest, write-ahead log, sealing, and HTTP and Flight SQL query APIs"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
 [dependencies]
+arrow-flight.workspace = true
 axum.workspace = true
 axum-server.workspace = true
 aws-lc-rs.workspace = true
+datafusion.workspace = true
+futures.workspace = true
+prost.workspace = true
 rustls.workspace = true
 serde.workspace = true
 # Exact float parsing, which axum's JSON parsing uses too: a lossless tag keeps every bit.
 serde_json = { workspace = true, features = ["float_roundtrip"] }
+tonic = { workspace = true, features = ["router", "server", "tls-aws-lc"] }
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal", "time"] }
 vajradb.workspace = true
 

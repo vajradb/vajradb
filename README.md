@@ -4,7 +4,7 @@
 
 An open-source time-series historian for industrial data: sensors, PLCs and plant systems.
 
-> **Status**: early. The compression codecs, the storage engine (catalog, write-ahead log, archive) the historian server with its HTTP query API, and MQTT and OPC UA connectors exist. Nothing here is ready to store real data.
+> **Status**: early. The compression codecs, the storage engine (catalog, write-ahead log, archive) the historian server with its HTTP query API and SQL over Arrow Flight SQL, and MQTT and OPC UA connectors exist. Nothing here is ready to store real data.
 
 ## Goals
 
@@ -17,7 +17,7 @@ An open-source time-series historian for industrial data: sensors, PLCs and plan
 
 ## Layout
 
-A Cargo workspace with every crate under `crates/`: the `vajradb` core library; `vajradb-server`, the historian server (HTTP ingest and queries, sealing periodically and on shutdown); `vajradb-connect`, the store-and-forward buffer and the client connectors use to send to the server; `vajradb-mqtt`, the MQTT connector (Unified Namespace topics and Sparkplug B); `vajradb-opcua`, the OPC UA connector; and `vajradb-cli`, the command-line tool (CSV import, export to plain Parquet or CSV, inspecting files, the compression benchmark, API tokens). The server can require tokens with roles and serve HTTPS; the connector speaks TLS and logs in to brokers.
+A Cargo workspace with every crate under `crates/`: the `vajradb` core library; `vajradb-server`, the historian server (HTTP ingest and queries, SQL over Arrow Flight SQL, sealing periodically and on shutdown); `vajradb-connect`, the store-and-forward buffer and the client connectors use to send to the server; `vajradb-mqtt`, the MQTT connector (Unified Namespace topics and Sparkplug B); `vajradb-opcua`, the OPC UA connector; and `vajradb-cli`, the command-line tool (CSV import, export to plain Parquet or CSV, inspecting files, the compression benchmark, API tokens). The server can require tokens with roles and serve HTTPS; the connector speaks TLS and logs in to brokers.
 
 The library's modules (`crates/vajradb/src`):
 
@@ -34,7 +34,7 @@ The library's modules (`crates/vajradb/src`):
 
 The docs are an [mdBook](https://rust-lang.github.io/mdBook/) built from `docs/` (`mdbook serve` to read them locally).
 
-- [User guide](docs/introduction.md): getting started, running the server, the MQTT and OPC UA connectors, the command-line tool, tags and compression, quality codes, data on disk
+- [User guide](docs/introduction.md): getting started, running the server, SQL, the MQTT and OPC UA connectors, the command-line tool, tags and compression, quality codes, data on disk
 - [Design](docs/design.md): data model, storage, queries, deployment, internal subsystems and scope
 - [Compression](docs/compression.md): the codecs and their error bound, numbers on public datasets, lossless storage, quality codes and open questions
 

@@ -67,7 +67,15 @@ Results are reported as **bytes per point at a stated error bound**, on public b
 
 They live in the core library (`query`), so the server, the command-line tool and Flight SQL share them. A query reads the tag's archive and unsealed points as one series; between points the value is interpolated, or held for step tags, and an interval takes the worse quality of its two ends (for a held value, the first's), so a Bad interval has no value and counts in no aggregate. After a restart, a tag whose points are all sealed takes its last sealed point as its current value, so the snapshot survives a seal (within `dev`) and a point older than sealed ones is still known to be late. Late points are merged in as the series is read (see Storage).
 
-SQL may come through DataFusion, with these as custom functions.
+**SQL** comes through DataFusion over Arrow Flight SQL, in the server (see [SQL](user/sql.md)):
+
+- **Table functions, not a points table.** `recorded`, `interpolated`, `plot` and `time_weighted` take a tag and a range, with the HTTP API's arguments and limits, and return `(t, value, quality)` rows (`time_weighted` one `(average, integral, duration)` row); `tags` and `snapshot` are tables. Each function reads one tag through `query::Series`, so values are the HTTP API's bit for bit and the bound holds. A `points` table with predicate pushdown would let `WHERE tag = ... AND t BETWEEN ...` drive the historian queries, but interpolation needs a grid that a filter does not give, and the functions say plainly what is computed. Arguments are constants, since DataFusion calls a table function once while planning, not per row of another table: many tags are one call each, joined on `t` or put together with `UNION ALL`.
+- **Value null where Bad**, also for stored points (`recorded`, `plot`, `snapshot`), unlike the HTTP API, which gives a Bad stored point as stored (0): in SQL, `avg(value)` and `count(value)` then skip Bad values without a filter.
+- **Integer times**, as over HTTP: the unit is the writer's choice and not stored, so the server cannot turn `t` into a timestamp; `to_timestamp_millis(t)` and the like do it in the query.
+- **Read-only.** Only queries plan: DDL, DML, `COPY` and statements such as `SET` are refused, so SQL cannot read or write files on the server (`CREATE EXTERNAL TABLE`) or change a session. Writing stays on the HTTP API, where roles apply.
+- **One session per query, nothing kept between calls.** A Flight SQL statement handle and ticket are the query's text, and prepared statements are the same (no parameters), so any call works on any connection and a restart loses nothing. The cost is that a query is planned twice, once for its schema and once to run, and a table function reads its tag on each; keeping results by handle can come if that shows.
+- **Versions.** DataFusion 56 and arrow-flight 60.2 (with tonic 0.14) use arrow 60, as Vortex and Parquet do, so the tree has one arrow. DataFusion is built without its file formats and compression codecs: the server only queries what the functions return.
+- **Security as for HTTP.** Off unless `--flight` is given; with `--tokens`, every call needs a token, of any role, as `authorization: Bearer` or as the password of a handshake (which answers with the bearer token, for clients that only have user and password fields); TLS with the same certificate as HTTPS.
 
 ## Around the core
 
@@ -111,7 +119,7 @@ VajraDB ships as separate binaries over one shared core library, each doing one 
 | Crate | Kind | Role |
 |---|---|---|
 | `vajradb` | library | The core: codecs, files, storage engine, query functions |
-| `vajradb-server` | binary | The historian: ingest, write-ahead log, sealing, and the query API |
+| `vajradb-server` | binary | The historian: ingest, write-ahead log, sealing, and the query APIs (HTTP and Flight SQL) |
 | `vajradb-connect` | library | Shared by connectors: the store-and-forward buffer and the client that sends to the server; it does not depend on `vajradb` |
 | `vajradb-mqtt` | binary | Connector for Unified Namespace topics and Sparkplug B |
 | `vajradb-opcua` | binary | Connector for OPC UA, keeping its protocol stack out of the other binaries |
@@ -135,6 +143,7 @@ The server is meant to be reachable on a plant network, so its API authenticates
 - **Tokens are stored hashed with SHA-256**, in a file the server reads at start (`--tokens`; one `HASH ROLE NAME` line each), so the file can be read without revealing a token. A plain hash is enough because the tokens are 32 random bytes (`vajradb-cli token` makes them): with 2^256 candidates there is no dictionary to try and no brute force to slow down, which is what salted, deliberately slow hashes (bcrypt, Argon2) are for; those protect low-entropy passwords and would add milliseconds to every request. Each presented token is hashed and compared with every stored hash in constant time, so timing reveals neither a match nor which one. Changing tokens means editing the file and restarting; a reload can come when restarts hurt.
 - **401 and 403.** No token or an unknown one is `401`, a known token with too low a role `403`. A connector treats both as a setting to fix: it keeps the readings in its buffer and retries, instead of dropping them as it does a batch the server rejects with another 4xx.
 - **TLS through rustls**, with no OpenSSL to install or patch: the server serves HTTPS with a PEM certificate and key (axum-server), and the clients (`vajradb-connect`, the CLI) accept `https://` URLs, trusting the public CAs (webpki-roots, built in, so behaviour does not depend on the machine's store) or only the CAs in a file given for a private CA. The crypto provider is aws-lc-rs in every crate: it is rustls's and ureq's default, and has post-quantum key exchange, where ring's provider is deprecated in rustls for lacking it. Each binary installs it as the process default, so a dependency that turns on another provider cannot leave rustls without one.
+- **Flight SQL takes the same tokens and certificate** (see Queries): one token scheme, so a token revoked in the tokens file is revoked for both.
 - **Secrets never on the command line**, where any user of the machine can read them in the process list: tokens and passwords come from a file named by an option or from an environment variable (`VAJRADB_TOKEN`, `VAJRADB_MQTT_PASSWORD`).
 
 ## Internals
@@ -147,7 +156,7 @@ Inside the server, VajraDB is split into subsystems along the lines established 
 | `snapshot` | Each tag's current value, the write-ahead log and in-memory buffers, and running the codec as points arrive |
 | `archive` | Sealed files and their summaries, history queries, merging late data |
 | `updates` | Live subscriptions: telling clients when a value changes (later) |
-| `api` | HTTP, then Flight SQL |
+| `api` | HTTP, and Flight SQL (`sql`) |
 
 Points flow from `api` to `snapshot`, which logs them, updates the current value and compresses them, then hands sealed blocks to `archive`. Queries read `archive` and the unsealed data in `snapshot`, so the newest points are visible before they are sealed.
 

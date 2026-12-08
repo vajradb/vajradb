@@ -14,6 +14,8 @@ repository = "https://github.com/vajradb/vajradb"
 vajradb = { path = "crates/vajradb" }
 vajradb-connect = { path = "crates/vajradb-connect" }
 arrow-array = "60.2"
+# SQL over Arrow Flight SQL: one arrow (60) with Vortex and Parquet; see docs/design.md.
+arrow-flight = { version = "60.2", features = ["flight-sql"] }
 arrow-schema = "60.2"
 arrow-select = "60.2"
 async-opcua = { version = "0.19", default-features = false }
@@ -23,6 +25,8 @@ axum-server = { version = "0.9", features = ["tls-rustls"] }
 # rustls's crypto provider, and SHA-256 and random numbers for API tokens.
 aws-lc-rs = "1"
 bytes = "1.12.2"
+# The SQL engine behind Flight SQL; only what queries need (no file formats or compression).
+datafusion = { version = "56", default-features = false, features = ["sql", "datetime_expressions", "string_expressions", "unicode_expressions", "regex_expressions"] }
 futures = "0.3"
 parquet = { version = "60.2", default-features = false, features = ["arrow", "zstd"] }
 prost = "0.14"
@@ -34,6 +38,8 @@ rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = "1"
+# The gRPC server under Flight SQL, at arrow-flight's version; TLS through rustls with aws-lc-rs.
+tonic = { version = "0.14", default-features = false }
 twox-hash = { version = "2", default-features = false, features = ["xxhash64"] }
 ureq = { version = "3.5", default-features = false }
 vortex = { version = "0.96", default-features = false, features = ["files", "zstd"] }

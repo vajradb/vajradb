@@ -19,7 +19,7 @@ use crate::Db;
 use crate::auth::{self, Tokens};
 
 /// Most values one query may return.
-const MAX_VALUES: i64 = 1_000_000;
+pub(crate) const MAX_VALUES: i64 = 1_000_000;
 
 /// The API's routes, serving `db`; with `tokens`, every request needs a bearer token whose
 /// role allows it.
@@ -40,7 +40,7 @@ pub fn router(db: Arc<Db>, tokens: Option<Arc<Tokens>>) -> Router {
 }
 
 /// An error answer: its status and a message.
-struct ApiError(StatusCode, String);
+pub(crate) struct ApiError(StatusCode, pub(crate) String);
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
@@ -176,7 +176,7 @@ struct RangeQuery {
 }
 
 /// `tag`'s history; 404 if the catalog doesn't have it.
-fn series(db: &Db, tag: &str) -> Answer<Series> {
+pub(crate) fn series(db: &Db, tag: &str) -> Answer<Series> {
     let settings = db.catalog.read().unwrap().get(tag);
     let settings =
         settings.ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("no tag {tag:?}")))?;

@@ -1,6 +1,6 @@
 # Running the server
 
-`vajradb-server` is the historian: it takes readings over HTTP, makes each batch durable before it answers, seals readings into archive files periodically, and answers the historian queries over HTTP with JSON.
+`vajradb-server` is the historian: it takes readings over HTTP, makes each batch durable before it answers, seals readings into archive files periodically, and answers the historian queries over HTTP with JSON, and, when turned on, over [SQL](sql.md).
 
 ## Start it
 
@@ -15,7 +15,8 @@ cargo run --release -p vajradb-server -- --dir data
 | `--seal-every` | `600` | Seconds between seals |
 | `--format` | `vortex` | File format for new archive files: `vortex` or `parquet` |
 | `--tokens` | none | File of the API tokens it accepts (see [Authentication and TLS](#authentication-and-tls)); without it there is no authentication |
-| `--tls-cert`, `--tls-key` | none | Certificate chain and private key (PEM files) to serve HTTPS with instead of HTTP |
+| `--tls-cert`, `--tls-key` | none | Certificate chain and private key (PEM files) to serve HTTPS with instead of HTTP, and Flight SQL over TLS |
+| `--flight` | none (off) | Address and port to serve [SQL over Arrow Flight SQL](sql.md) on, `127.0.0.1:8651` say |
 
 It prints `listening on ADDRESS` once it is ready. Ctrl-C or SIGTERM stops it: it finishes the requests in flight, seals, and exits. If it is killed or the machine loses power instead, it replays its write-ahead log on the next start, so no acknowledged reading is lost.
 
@@ -44,7 +45,7 @@ With `--tokens`, every request needs a bearer token, and each token has a role t
 
 | Role | May |
 |---|---|
-| `read` | Query: `GET /tags`, `/snapshot`, `/recorded`, `/interpolated`, `/plot`, `/time-weighted` |
+| `read` | Query: `GET /tags`, `/snapshot`, `/recorded`, `/interpolated`, `/plot`, `/time-weighted`, and [SQL](sql.md) |
 | `write` | What `read` may, and write readings: `POST /points`. For connectors and importers |
 | `admin` | What `write` may, and change tags: `PUT /tags` |
 
@@ -98,7 +99,7 @@ curl --cacert /etc/vajradb/cert.pem -H "Authorization: Bearer $(cat grafana.toke
   'https://historian:8650/snapshot?tag=plant%2Farea1%2FTI-101'
 ```
 
-The [command-line tool](cli.md) takes `--ca` and `--token-file` (or the `VAJRADB_TOKEN` variable), and the [MQTT connector](mqtt.md#tls-and-logins) `--server-ca` and `--token-file`. Tokens and passwords are never taken on a command line, where other users of the machine can see them.
+Flight SQL clients send the token the same way; see [SQL](sql.md) for Python and JDBC. The [command-line tool](cli.md) takes `--ca` and `--token-file` (or the `VAJRADB_TOKEN` variable), and the [MQTT connector](mqtt.md#tls-and-logins) `--server-ca` and `--token-file`. Tokens and passwords are never taken on a command line, where other users of the machine can see them.
 
 ## Tags
 
@@ -154,3 +155,5 @@ How values are read:
 - **Late readings** read back exactly. For a tag that is not lossless, each also brings two points one time unit either side, holding the values read there before it arrived, so that no other reading moves.
 - **Snapshot** is the last reading received. After a restart, for a tag whose readings have all been sealed, it is the last point as stored: within `dev` of the reading.
 - A query returns at most 1,000,000 values.
+
+The same queries, and ordinary SQL on top of them, are available over [Arrow Flight SQL](sql.md).
