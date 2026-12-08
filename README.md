@@ -4,7 +4,7 @@
 
 An open-source time-series historian for industrial data: sensors, PLCs and plant systems.
 
-> **Status**: early. The compression codecs, the storage engine (catalog, write-ahead log, archive) the historian server with its HTTP query API and SQL over Arrow Flight SQL, and MQTT and OPC UA connectors exist. Nothing here is ready to store real data.
+> **Status**: 0.1, the first release. The compression codecs, the storage engine (catalog, write-ahead log, archive), the historian server with its HTTP query API and SQL over Arrow Flight SQL, and MQTT and OPC UA connectors work and are tested, including crash recovery. It has not yet run in production: try it alongside your existing historian before relying on it, and expect changes between 0.x releases (each says so in the [changelog](CHANGELOG.md)).
 
 ## Goals
 
@@ -17,7 +17,7 @@ An open-source time-series historian for industrial data: sensors, PLCs and plan
 
 ## Layout
 
-A Cargo workspace with every crate under `crates/`: the `vajradb` core library; `vajradb-server`, the historian server (HTTP ingest and queries, SQL over Arrow Flight SQL, sealing periodically and on shutdown); `vajradb-connect`, the store-and-forward buffer and the client connectors use to send to the server; `vajradb-mqtt`, the MQTT connector (Unified Namespace topics and Sparkplug B); `vajradb-opcua`, the OPC UA connector; and `vajradb-cli`, the command-line tool (CSV import, export to plain Parquet or CSV, inspecting files, the compression benchmark, API tokens). The server can require tokens with roles and serve HTTPS; the connector speaks TLS and logs in to brokers.
+A Cargo workspace with every crate under `crates/`: the `vajradb` core library; `vajradb-server`, the historian server (HTTP ingest and queries, SQL over Arrow Flight SQL, sealing periodically and on shutdown); `vajradb-connect`, the store-and-forward buffer and the client connectors use to send to the server; `vajradb-mqtt`, the MQTT connector (Unified Namespace topics and Sparkplug B); `vajradb-opcua`, the OPC UA connector; and `vajradb-cli`, the command-line tool (import from CSV or an exported Parquet file, export to plain Parquet or CSV naming its time unit, inspecting files, the compression benchmark, API tokens). The server can require tokens with roles and serve HTTPS; the connector speaks TLS and logs in to brokers.
 
 The library's modules (`crates/vajradb/src`):
 

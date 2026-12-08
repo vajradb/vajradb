@@ -6,7 +6,7 @@ Each tag says how far a stored value may stray from what the sensor reported. Va
 
 ## Status
 
-VajraDB is early. What exists today is a Rust library, the historian server built on it, and MQTT and OPC UA connectors:
+VajraDB 0.1 is the first release: a Rust library, the historian server built on it, MQTT and OPC UA connectors and a command-line tool.
 
 | Part | State |
 |---|---|
@@ -20,7 +20,7 @@ VajraDB is early. What exists today is a Rust library, the historian server buil
 | Store-and-forward buffering in the connectors | Built |
 | SQL over Arrow Flight SQL, command-line tool | Built |
 
-Nothing here is ready to store real plant data yet. This guide describes what works now and marks what is planned.
+VajraDB has not yet run in production: try it alongside your existing historian before relying on it, and expect changes between 0.x releases, each listed in the [changelog](https://github.com/vajradb/vajradb/blob/main/CHANGELOG.md). This guide describes what works now and marks what is planned.
 
 ## Where to go next
 
