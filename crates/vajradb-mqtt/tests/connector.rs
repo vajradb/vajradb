@@ -671,3 +671,23 @@ fn a_tls_broker_with_a_login_and_an_https_server_with_tokens() {
     drop(_server);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn a_second_connector_on_one_buffer_exits_naming_it() {
+    let dir = std::env::temp_dir().join(format!("vajradb-mqtt-lock-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let held = vajradb_connect::Buffer::open(&dir, 1 << 20).unwrap();
+    // It stops at the buffer, before reaching for the broker or the server.
+    let out = Command::new(env!("CARGO_BIN_EXE_vajradb-mqtt"))
+        .args(["--buffer", dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{err}");
+    assert!(
+        err.contains(dir.to_str().unwrap()) && err.contains("another process"),
+        "{err}"
+    );
+    drop(held);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

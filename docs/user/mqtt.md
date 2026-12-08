@@ -119,4 +119,4 @@ Nothing the connector has acknowledged to the broker is lost, whether the server
 - **At least once.** A batch sent when the connector is killed, or the server fails before answering, is sent again after the restart. A reading at a time that already has one replaces it, so the server keeps one copy.
 - A batch the server rejects is logged, counted and dropped; so are readings of tags not in the catalog (see [Tags](#tags)).
 
-The buffer is a directory of segment files and one small `read` file; the connector cuts off a record torn by a crash when it opens the buffer. One connector owns a buffer directory: two connectors on one directory corrupt it.
+The buffer is a directory of segment files, one small `read` file and a `lock` file; the connector cuts off a record torn by a crash when it opens the buffer. One connector owns a buffer directory: it holds a lock on it while it runs, and a second connector started on the same directory exits at once with an error naming it. The operating system releases the lock when the connector ends, however it ends, so a killed connector never leaves it held.

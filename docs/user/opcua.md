@@ -79,6 +79,7 @@ If the OPC UA server cannot be reached at start, or the connection is lost, the 
 - **When the buffer is full** (`--buffer-mb`), new readings are dropped, not old ones: the connector logs `BUFFER FULL` once, counts what it drops, and logs again when there is room.
 - **A clean stop** (SIGTERM, Ctrl-C) stops taking values, syncs the buffer, closes the OPC UA session and exits 0. What the VajraDB server has not taken stays in the buffer for the next start.
 - **At least once** to the VajraDB server, as for the MQTT connector: a batch may be sent twice, and the server keeps one copy.
+- **One connector per buffer.** The connector holds a lock on its buffer directory while it runs; a second one started on the same directory exits with an error naming it. A killed connector leaves no lock behind.
 - **A crash can lose the last values.** The OPC UA client stack acknowledges notifications to the OPC UA server itself, so values received in the moment before the connector is killed (not stopped), and not yet synced, are lost; a clean stop loses nothing it has received.
 
 ## Not yet

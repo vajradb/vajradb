@@ -8,9 +8,11 @@
 //! `q: u32`, all little-endian. This is the server's write-ahead log record (`snapshot` in
 //! the `vajradb` library), so a record torn by a crash fails its checksum and is cut off on
 //! open. Appends go to the last segment until it reaches its size, then to a new one; a
-//! segment is deleted once the server has taken all of it.
+//! segment is deleted once the server has taken all of it. A `lock` file holds the
+//! advisory lock that keeps a second process out (see [`Buffer::open`]).
 
 use std::collections::VecDeque;
+use std::fs::TryLockError;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -32,9 +34,11 @@ pub struct Mark {
 }
 
 /// Readings on disk, in append order, until [`Buffer::ack`] says the server has them. One
-/// process owns a buffer's directory: two processes on one directory corrupt it.
+/// process owns a buffer's directory, holding its lock while the buffer is open.
 pub struct Buffer {
     dir: PathBuf,
+    /// The open `lock` file, locked; closing it (or the process dying) releases the lock.
+    _lock: File,
     max: u64,
     segment_max: u64,
     /// Each segment's number and length, oldest first; never empty.
@@ -49,8 +53,12 @@ impl Buffer {
     /// `max_bytes` of records on disk. A torn record at the end, left by a crash mid-append,
     /// is cut off. Readings appended and synced before a crash or a kill are all there, from
     /// where the last [`Buffer::ack`] left off.
+    ///
+    /// Takes an advisory lock on the file `lock` in `dir` and holds it until the buffer is
+    /// dropped; the operating system releases it when the process ends, killed or not. An
+    /// error naming the directory if another process (or another open buffer) holds it.
     pub fn open(dir: &Path, max_bytes: u64) -> io::Result<Buffer> {
-        fs::create_dir_all(dir)?;
+        let lock = lock(dir)?;
         let mut numbers = vec![];
         for entry in fs::read_dir(dir)? {
             let name = entry?.file_name();
@@ -119,6 +127,7 @@ impl Buffer {
         };
         Ok(Buffer {
             dir: dir.to_path_buf(),
+            _lock: lock,
             max: max_bytes,
             segment_max: SEGMENT.min(max_bytes / 4).max(1),
             segments,
@@ -245,6 +254,29 @@ impl Buffer {
             .iter()
             .find(|(s, _)| *s == seg)
             .map_or(0, |(_, len)| *len)
+    }
+}
+
+/// Creates `dir` if needed and locks the file `lock` in it, without waiting.
+// ponytail: the same few lines as `vajradb::lock`, copied: this crate does not depend on
+// the `vajradb` library.
+fn lock(dir: &Path) -> io::Result<File> {
+    fs::create_dir_all(dir)?;
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("lock"))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(io::Error::new(
+            io::ErrorKind::ResourceBusy,
+            format!(
+                "{}: another process holds this directory (its lock file is locked)",
+                dir.display()
+            ),
+        )),
+        Err(TryLockError::Error(e)) => Err(e),
     }
 }
 
@@ -409,7 +441,7 @@ mod tests {
         for i in 0..8 {
             assert!(b.append(&readings(i * 100, 100)).unwrap());
         }
-        let segs = || fs::read_dir(&dir).unwrap().count() - 1; // Less the read file.
+        let segs = || fs::read_dir(&dir).unwrap().count() - 2; // Less the read and lock files.
         assert!(b.segments.len() > 2, "{:?}", b.segments);
         // Drained across a reopen, in order.
         let (r, mark) = b.peek(350).unwrap();
@@ -436,6 +468,20 @@ mod tests {
         let (_, mark) = b.peek(appended as usize / 2).unwrap();
         b.ack(mark).unwrap();
         assert!(b.append(&readings(appended, 10)).unwrap());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_second_open_is_refused_until_the_first_is_closed() {
+        let dir = temp_dir("lock");
+        let b = Buffer::open(&dir, 1 << 20).unwrap();
+        let e = Buffer::open(&dir, 1 << 20).err().unwrap();
+        assert!(
+            e.to_string().contains(&*dir.to_string_lossy()) && e.to_string().contains("another"),
+            "{e}"
+        );
+        drop(b);
+        Buffer::open(&dir, 1 << 20).unwrap();
         fs::remove_dir_all(&dir).unwrap();
     }
 }
