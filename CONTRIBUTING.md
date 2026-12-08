@@ -51,6 +51,22 @@ or `make check`, which runs the same three. The [Makefile](Makefile) has shortcu
 - Fill in the pull request template. CI must pass before review.
 - A maintainer will review it. Expect questions; they're about the code, not you.
 
+## Cutting a release
+
+Maintainers release from `main`; pushing a version tag does the rest (`.github/workflows/release.yml`).
+
+1. Set the new version in the root `Cargo.toml` (`[workspace.package] version`), and run `cargo build` so `Cargo.lock` follows.
+2. In `CHANGELOG.md`, rename `## [Unreleased]` to `## [X.Y.Z] - YYYY-MM-DD` (today's date) start a new empty `## [Unreleased]` above it, and add the version's link at the bottom (`[X.Y.Z]: https://github.com/vajradb/vajradb/releases/tag/vX.Y.Z`).
+3. Run `make check`, then commit both files: `git commit -s -m "Release X.Y.Z"`, and push `main`.
+4. Tag that commit and push the tag:
+
+   ```sh
+   git tag -a vX.Y.Z -m "VajraDB X.Y.Z"
+   git push origin vX.Y.Z
+   ```
+
+The workflow runs CI's checks, refuses a tag that is not the workspace version, builds `vajradb-server`, `vajradb-cli`, `vajradb-mqtt` and `vajradb-opcua` for `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu` (on native runners), archives each target's binaries with the LICENSE and README as `vajradb-X.Y.Z-<target>.tar.gz` with a `.sha256` file, and publishes a GitHub release with them, its notes taken from the version's CHANGELOG section. If it fails, fix the cause on `main`, delete the tag (`git push origin :vX.Y.Z`, `git tag -d vX.Y.Z`), and tag again.
+
 ## Tracker
 
 Work is tracked in this repository's GitHub issues. Each feature is an issue labelled `epic`, and its sub-issues are the deliverables and decisions, each small enough to land in one change. Open design questions are labelled `question`. This section is the only place that names the tracker; elsewhere, say "file an issue".

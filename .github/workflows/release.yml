@@ -1,0 +1,83 @@
+name: Release
+
+# Pushing a tag vX.Y.Z (the workspace version) runs CI's checks, builds the binaries for
+# Linux x86_64 and aarch64, and publishes a GitHub release with them and the CHANGELOG
+# section for that version. See "Cutting a release" in CONTRIBUTING.md.
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    needs: check
+    strategy:
+      matrix:
+        include:
+          # Native runners, so nothing is cross-compiled (aws-lc-rs builds C code). Ubuntu
+          # 22.04's glibc (2.35) is the oldest a binary needs, not the build machine's.
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check the tag is the workspace version
+        run: |
+          version=$(cargo pkgid -p vajradb-server | sed 's/.*[#@]//')
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "tag $GITHUB_REF_NAME is not the workspace version $version" >&2
+            exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - run: >
+          cargo build --release --locked --target ${{ matrix.target }}
+          -p vajradb-server -p vajradb-cli -p vajradb-mqtt -p vajradb-opcua
+      - name: Archive
+        run: |
+          name=vajradb-$VERSION-${{ matrix.target }}
+          mkdir "$name"
+          for bin in vajradb-server vajradb-cli vajradb-mqtt vajradb-opcua; do
+            cp "target/${{ matrix.target }}/release/$bin" "$name/"
+          done
+          # Symbols only: a quarter of the size, and panics still name file and line.
+          strip "$name"/vajradb-*
+          cp LICENSE README.md "$name/"
+          tar czf "$name.tar.gz" "$name"
+          sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: vajradb-*.tar.gz*
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Release notes from CHANGELOG.md
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          awk -v v="[$version]" '/^## \[/ { p = index($0, v) > 0; next } /^\[[^]]*\]: / { p = 0 } p' CHANGELOG.md > notes.md
+          if ! grep -q '[^[:space:]]' notes.md; then
+            echo "CHANGELOG.md has no section for $version" >&2
+            exit 1
+          fi
+      - run: gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes-file notes.md dist/*
+        env:
+          GH_TOKEN: ${{ github.token }}
+
