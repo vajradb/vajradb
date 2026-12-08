@@ -115,7 +115,7 @@ Vortex's own decimal float encoder, ALP, does worse on this data: with Pco for f
 
 Every reading carries a quality code. The snapshot and the archive carry it as below (the `snapshot` and `archive` modules).
 
-- **Codes are OPC UA status codes**: a `u32` per point, 0 meaning Good. The top two bits give the severity, Good, Uncertain (`0x40000000`) or Bad (`0x80000000`); the rest hold the sub-code and the limit bits. The OPC UA collector passes them through. OPC DA qualities, which Sparkplug B payloads carry by convention (192 is Good), map onto them. A reading without a quality is Good.
+- **Codes are OPC UA status codes**: a `u32` per point, 0 meaning Good. The top two bits give the severity, Good, Uncertain (`0x40000000`) or Bad (`0x80000000`); the rest hold the sub-code and the limit bits. The OPC UA connector passes them through. OPC DA qualities, which Sparkplug B payloads carry by convention (192 is Good), map onto them. A reading without a quality is Good.
 - **A quality change ends a segment.** The snapshot runs a tag's codec separately on each stretch of equal status code: at a change it finishes the codec, storing the stretch's last point, and starts afresh at the next point. The bound holds within every stretch and no line crosses a change. A change costs a point or two, and quality changes are rare.
 - **A Bad stretch keeps its status, not its values.** A Bad reading's value is not a measurement (often 0 or NaN). Of a Bad stretch, a bounded tag stores the first point and a point at each change of status code within it, with value 0; the stretch reads as Bad until the next stored point. Lossless tags keep every point and value. Good and Uncertain stretches are compressed to the tag's bound.
 - **Readers never interpolate into Bad.** A value between two stored points takes the worse of their two severities; if either is Bad, the reader returns that status and no value.
@@ -124,7 +124,7 @@ Every reading carries a quality code. The snapshot and the archive carry it as b
 
 ## Open questions
 
-1. **End-to-end bound.** Exception reporting at the collector also drops readings, so the archive's bound holds against what it receives, not what the sensor read. Proposal: turn exception reporting off by default in VajraDB's collectors. Where a tag uses it, the collector also sends the reading just before each value change, so the combined error is at most the exception deviation plus the compression deviation, with a test for that.
+1. **End-to-end bound.** Exception reporting at the connector also drops readings, so the archive's bound holds against what it receives, not what the sensor read. Proposal: turn exception reporting off by default in VajraDB's connectors. Where a tag uses it, the connector also sends the reading just before each value change, so the combined error is at most the exception deviation plus the compression deviation, with a test for that.
 
 ## Next
 

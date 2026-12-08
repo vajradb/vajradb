@@ -15,7 +15,7 @@ VajraDB is early. What exists today is a Rust library and the historian server b
 | Archive files with per-tag summaries | Built |
 | Catalog of tags and their settings | Built |
 | Historian server with an HTTP query API | Built |
-| MQTT and OPC UA collectors | Planned |
+| MQTT and OPC UA connectors | Planned |
 | SQL over Arrow Flight SQL, command-line tool | Planned |
 
 Nothing here is ready to store real plant data yet. This guide describes what works now and marks what is planned.

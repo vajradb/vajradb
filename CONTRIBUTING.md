@@ -1,6 +1,6 @@
 # Contributing to VajraDB
 
-Thanks for your interest. VajraDB is early: the compression code exists, and storage, queries and collectors don't yet. That makes now a good time to shape the design, and a bad time to expect stable APIs.
+Thanks for your interest. VajraDB is early: compression, storage, queries and the server exist, and the connectors don't yet. That makes now a good time to shape the design, and a bad time to expect stable APIs.
 
 By taking part you agree to follow the [Code of Conduct](CODE_OF_CONDUCT.md). To report a security issue, follow [SECURITY.md](SECURITY.md) instead of opening a public issue.
 

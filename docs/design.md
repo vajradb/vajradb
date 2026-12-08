@@ -7,12 +7,12 @@ This document describes where the design is heading. Most of it is not built yet
 ## Data model
 
 - One series per **tag**: `(timestamp, value, quality)`, quality being an OPC UA status code (see [compression.md](compression.md), Quality).
-- Per-tag settings: a mode (`bounded` or `lossless`); how much error is allowed, as an exception deviation (applied at the collector) and a compression deviation (applied in the archive); the grid step stored values are snapped to; and a maximum time between stored points.
+- Per-tag settings: a mode (`bounded` or `lossless`); how much error is allowed, as an exception deviation (applied at the connector) and a compression deviation (applied in the archive); the grid step stored values are snapped to; and a maximum time between stored points.
 - **Continuous tags** (temperatures, flows) are read back by linear interpolation. **Step tags** (setpoints, states) hold their value until the next stored point.
 
 ## Compression pipeline
 
-1. **Collector**: exception reporting drops readings within a deadband of the last one sent.
+1. **Connector**: exception reporting drops readings within a deadband of the last one sent.
 2. **Archive**: error-bounded lossy compression, with stored values snapped to a per-tag grid. Today: the Swing filter for continuous tags and deadband for step tags. Next: segments that need not connect (Slide filter, optimal PLA), then merging similar segments (Sim-Piece, Mix-Piece). Tags in `lossless` mode skip this stage.
 3. **Lossless encoding** of what is left, by the file format rather than hand-written code: timestamps and values are stored as integers (grid steps for bounded tags, the data's own decimals for lossless ones), and Vortex's compact preset encodes them with Pco (pcodec); quality codes are run-length encoded. See Storage.
 
@@ -68,24 +68,30 @@ SQL may come through DataFusion, with these as custom functions.
 
 ## Around the core
 
-- **Collectors**, with store-and-forward buffering at the edge. MQTT comes first: plants increasingly publish live data to a Unified Namespace (an MQTT broker with an ISA-95 topic tree) and keep history in a historian behind it. VajraDB subscribes to plain Unified Namespace topics and to Sparkplug B. OPC UA follows.
+- **Connectors**, with store-and-forward buffering at the edge. MQTT comes first: plants increasingly publish live data to a Unified Namespace (an MQTT broker with an ISA-95 topic tree) and keep history in a historian behind it. VajraDB subscribes to plain Unified Namespace topics and to Sparkplug B. OPC UA follows.
+- **Connectors, not collectors.** A connector links VajraDB to a data source in both directions: it reads readings in and, for output tags, writes values back to the device. "Collector" would say data only flows in.
+- **Output tags** write values back to a PLC, a controller or an MQTT topic. Writing to the field changes the plant, not just the data, so the rules are strict:
+  - **Off by default.** Writing is switched on per connector and marked per tag in the catalog; a tag not marked as an output is never written to a device.
+  - **Only the server's value goes out.** A connector writes an output tag's value when it changes in VajraDB, from an authenticated API write or a calculation. No client command passes through to a device directly.
+  - **Recorded and confirmed.** Every write is logged (who, what, when, old and new value), and the connector reads the value back to confirm the device took it; a failure is stored as Bad quality on the output tag.
+  - **Not before authentication.** Output tags wait until the server's API authenticates its clients.
 - Asset hierarchy and event frames as metadata, in a separate relational store. Later, if at all.
 
 ## Deployment
 
-VajraDB ships as separate binaries over one shared core library, each doing one task. A collector on an edge gateway then carries no storage or query engine, each network-facing process holds only the code it needs, and each part is released on its own. Plant engineers know this layout: a historian server, with one interface per data source.
+VajraDB ships as separate binaries over one shared core library, each doing one task. A connector on an edge gateway then carries no storage or query engine, each network-facing process holds only the code it needs, and each part is released on its own. Plant engineers know this layout: a historian server, with one interface per data source.
 
 | Crate | Kind | Role |
 |---|---|---|
 | `vajradb` | library | The core: codecs, files, storage engine, query functions |
 | `vajradb-server` | binary | The historian: ingest, write-ahead log, sealing, and the query API |
-| `vajradb-collect` | library | Shared by collectors: the store-and-forward buffer and the client that sends to the server |
-| `vajradb-mqtt` | binary | Collector for Unified Namespace topics and Sparkplug B |
-| `vajradb-opcua` | binary | Collector for OPC UA, keeping its protocol stack out of the other binaries |
+| `vajradb-connect` | library | Shared by connectors: the store-and-forward buffer and the client that sends to the server |
+| `vajradb-mqtt` | binary | Connector for Unified Namespace topics and Sparkplug B |
+| `vajradb-opcua` | binary | Connector for OPC UA, keeping its protocol stack out of the other binaries |
 | `vajradb-cli` | binary | Admin and offline tools: CSV import, inspecting files, benchmarks |
 
-- **One binary per protocol**, not one collector with protocols switched on by features: simpler to deploy and to reason about.
-- **Services, not apps.** The server and collectors run unattended as systemd or Windows services, on Linux and Windows, x86 and ARM, as single static executables with nothing else to install.
+- **One binary per protocol**, not one connector with protocols switched on by features: simpler to deploy and to reason about.
+- **Services, not apps.** The server and connectors run unattended as systemd or Windows services, on Linux and Windows, x86 and ARM, as single static executables with nothing else to install.
 - **Query interfaces, in order:** an HTTP/JSON API for the historian queries above (enough for trends and Grafana), then SQL over Arrow Flight SQL through DataFusion for Python, BI tools and JDBC/ODBC clients. Sealed files stay readable by DuckDB, Polars and DataFusion without the server.
 - **HTTP, not GraphQL or WebSockets.** Ingest and the historian queries are each one request and one answer, which plain HTTP/JSON (axum, on the tokio runtime Flight SQL needs anyway) serves and every client speaks. GraphQL's field selection buys nothing for fixed-shape answers of numeric arrays and adds a schema layer; ad-hoc queries go to SQL instead. Live subscriptions (`updates`) are the one case for a push channel, and will use WebSockets or server-sent events. JSON is parsed with exact float rounding, so lossless tags keep every bit.
 - **Embedded use later.** Because the core is a library, an in-process mode (a Rust crate, then Python bindings) can follow; it does not lead, since a historian's first job is to keep collecting unattended.
@@ -106,14 +112,14 @@ Inside the server, VajraDB is split into subsystems along the lines established 
 
 Points flow from `api` to `snapshot`, which logs them, updates the current value and compresses them, then hands sealed blocks to `archive`. Queries read `archive` and the unsealed data in `snapshot`, so the newest points are visible before they are sealed.
 
-- **One process, not one per subsystem.** Established historians often run each subsystem as its own service, talking over IPC. VajraDB keeps them in the server process as modules of the `vajradb` library, calling each other directly or through channels where work is asynchronous (sealing). Separate processes are kept for where isolation pays: the collectors (see Deployment).
+- **One process, not one per subsystem.** Established historians often run each subsystem as its own service, talking over IPC. VajraDB keeps them in the server process as modules of the `vajradb` library, calling each other directly or through channels where work is asynchronous (sealing). Separate processes are kept for where isolation pays: the connectors (see Deployment).
 - **No trait or crate per subsystem** until a second implementation needs one. The boundaries still allow moving a subsystem into its own crate or process later.
 - **Other subsystems such historians have are not needed.** Logging replaces the message log; sealed files are immutable, so backup is copying files; totalizers, batch and licensing are out of scope.
 - **Codecs run streaming.** As in established historians, compression happens in the snapshot, one point at a time, so each codec is streaming: per-tag state that takes a point and returns any points now final, plus a call that ends a block. The slice functions in `codec` run the same code over a slice.
 
 ## Scope
 
-The core stays tight: storage, compression, historian queries, and the MQTT and OPC UA collectors.
+The core stays tight: storage, compression, historian queries, and the MQTT and OPC UA connectors.
 
 A concrete first use: the historian behind a Unified Namespace. Open-source stacks such as United Manufacturing Hub store history in TimescaleDB today; VajraDB aims to be a smaller drop-in alternative.
 
@@ -130,6 +136,6 @@ Papers and formats:
 
 VajraDB stays a separate project from ModelarDB (decided 2026-12-07). It builds its own engine and learns from ModelarDB's design and papers where they apply.
 
-Compressing to a guaranteed error is what both projects do, so it is not what sets VajraDB apart. What does is the historian layer: tag-centric storage, step tags and quality codes, historian queries (recorded, interpolated, plot values, time-weighted aggregates, snapshot), collectors with store-and-forward, and migration from existing historians. ModelarDB stays in the benchmarks as the most direct comparison for compression.
+Compressing to a guaranteed error is what both projects do, so it is not what sets VajraDB apart. What does is the historian layer: tag-centric storage, step tags and quality codes, historian queries (recorded, interpolated, plot values, time-weighted aggregates, snapshot), connectors with store-and-forward and output tags, and migration from existing historians. ModelarDB stays in the benchmarks as the most direct comparison for compression.
 
 When comparing with TimescaleDB, configure it fairly: a narrow table `(tag, time, value)`, `compress_segmentby` on the tag ID and `compress_orderby` on time.

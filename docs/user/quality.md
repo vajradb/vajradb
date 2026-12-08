@@ -8,7 +8,7 @@ Every reading carries a quality code saying whether its value can be trusted. Va
 | Uncertain | `0x40000000` and up | The value may be inaccurate, for example a sensor outside its calibrated range |
 | Bad | `0x80000000` and up | The value is not a measurement, for example a lost connection or a failed sensor |
 
-The remaining bits carry the detailed reason (such as "communication failure") and limit flags. A reading that arrives without a quality code is Good. Qualities from OPC DA and Sparkplug B (where 192 means Good) are mapped onto these codes by the collectors.
+The remaining bits carry the detailed reason (such as "communication failure") and limit flags. A reading that arrives without a quality code is Good. Qualities from OPC DA and Sparkplug B (where 192 means Good) are mapped onto these codes by the connectors.
 
 ## How quality affects storage
 

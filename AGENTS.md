@@ -7,7 +7,7 @@ Instructions for coding agents working in this repository. Humans: see [CONTRIBU
 VajraDB is an open-source time-series historian for industrial data, written in Rust (2024 edition) under Apache 2.0. It stores one series per tag and compresses it to a guaranteed per-tag error. It is early: the library's `codec`, `file`, `catalog`, `snapshot`, `archive` and `query` modules and the `vajradb-server` binary exist.
 
 Read before changing anything non-trivial:
-- [docs/design.md](docs/design.md): where the design is heading (data model, storage, queries, collectors, prior art).
+- [docs/design.md](docs/design.md): where the design is heading (data model, storage, queries, connectors, prior art).
 - [docs/compression.md](docs/compression.md): what the codec does today, its guarantees, decisions and open questions.
 
 ## Layout
