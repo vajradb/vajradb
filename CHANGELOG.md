@@ -4,13 +4,15 @@ Every notable change to VajraDB is listed here. The format follows [Keep a Chang
 
 ## [Unreleased]
 
-The first release, 0.1.0. Linux x86_64 and aarch64.
+## [0.1.0-rc.1] - 2026-12-08
+
+The first release candidate for 0.1.0, the first release. Linux x86_64 and aarch64.
 
 ### Added
 
 - **Error-bounded compression**, per tag: swinging door and `pla` (optimal disjoint line segments) for continuous tags and deadband for step tags, every value read back within the tag's `dev`, snapped to a per-tag grid (`step`); `lossless` tags stored bit for bit; a maximum time between stored points (`max_gap`). A block is stored losslessly when that is smaller.
 - **Storage**: a catalog of tags and their settings; a write-ahead log, synced before a write is acknowledged and replayed after a crash; each tag's current value; late and out-of-order readings stored exactly and merged in when read; OPC UA status codes as quality, the codec running per stretch of equal quality; sealing into immutable Vortex or Parquet archive files (`--format`) with per-tag summaries, readable by DuckDB, Polars and DataFusion; a lock on the data directory; the directory's time unit (`--unit`: seconds, milliseconds, microseconds or nanoseconds), which the connectors and `vajradb-cli import` convert their times to (`import` exactly, refusing a time it would have to round).
-- **`vajradb-server`**, the historian: an HTTP/JSON API for tags (`/tags`), writing readings (`/points`) and the historian queries (`/snapshot`, `/recorded`, in pages with `limit`, `/interpolated`, `/plot`, `/time-weighted`), each reading only the archive files its time range needs; SQL over Arrow Flight SQL (`--flight`), the same queries as table functions; sealing every `--seal-every` seconds and on SIGTERM or Ctrl-C.
+- **`vajradb-server`**, the historian: an HTTP/JSON API for tags (`/tags`), writing readings (`/points`) and the historian queries (`/snapshot`, `/recorded`, in pages with `limit`, `/interpolated`, `/plot`, `/time-weighted`), each reading only the archive files its time range needs; SQL over Arrow Flight SQL (`--flight`), the same queries as table functions, taking and giving times as timestamps in the directory's unit; sealing every `--seal-every` seconds and on SIGTERM or Ctrl-C.
 - **Authentication and TLS**: bearer tokens with `read`, `write` and `admin` roles (`--tokens`, stored hashed), HTTPS and Flight SQL over TLS (`--tls-cert`, `--tls-key`), through rustls with aws-lc-rs.
 - **`vajradb-mqtt`**, the MQTT connector: Unified Namespace topics with JSON payloads and Sparkplug B, TLS and logins to the broker, acknowledging messages once they are on disk.
 - **`vajradb-opcua`**, the OPC UA connector: subscriptions to a list of nodes, status codes kept as quality, reconnecting forever.
@@ -19,8 +21,5 @@ The first release, 0.1.0. Linux x86_64 and aarch64.
 - **Releases**: binaries for Linux x86_64 and aarch64 with SHA-256 checksums, and a container image of the server, `ghcr.io/vajradb/vajradb`.
 - **Docs**: a user guide and the design and compression notes, at <https://vajradb.github.io/vajradb/>.
 
-### Changed
-
-- **SQL times are timestamps** (breaking for anyone on a pre-release build): the `t` columns of the SQL table functions and the `snapshot` table are timestamps in the data directory's unit (UTC), no longer whole numbers, so `WHERE t > now() - interval '1 hour'` works; the functions take timestamps and intervals as well as whole numbers for their times, converted to that unit (a range's bounds rounded inwards, an interval exactly).
-
-[Unreleased]: https://github.com/vajradb/vajradb/commits/main
+[Unreleased]: https://github.com/vajradb/vajradb/compare/v0.1.0-rc.1...main
+[0.1.0-rc.1]: https://github.com/vajradb/vajradb/releases/tag/v0.1.0-rc.1
