@@ -12,11 +12,10 @@
 //!
 //! Usage: see `USAGE`, and the user guide (docs/user/mqtt.md).
 
-use std::collections::HashSet;
 use std::io;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -24,7 +23,7 @@ use rumqttc::{
     Client, Event, MqttOptions, Outgoing, Packet, Publish, QoS, RecvTimeoutError, SubscribeFilter,
     TlsConfiguration, Transport,
 };
-use vajradb_connect::{Buffer, Error, Reading};
+use vajradb_connect::{Buffer, Counts, Reading};
 use vajradb_mqtt::sparkplug::Decoder;
 use vajradb_mqtt::uns;
 
@@ -60,10 +59,6 @@ const PENDING: usize = 512;
 const POLL: Duration = Duration::from_millis(100);
 /// Longest a stop waits for the broker to take the acknowledgements and the disconnect.
 const GOODBYE: Duration = Duration::from_secs(5);
-/// Least time between two reads of the server's catalog.
-const CATALOG_EVERY: Duration = Duration::from_secs(10);
-/// Time between two lines of counts in the log.
-const REPORT_EVERY: Duration = Duration::from_secs(60);
 
 struct Config {
     host: String,
@@ -157,17 +152,6 @@ fn config() -> Result<Config, String> {
     Ok(c)
 }
 
-/// Counts for the log.
-#[derive(Default)]
-struct Counts {
-    received: AtomicU64,
-    unreadable: AtomicU64,
-    dropped: AtomicU64,
-    sent: AtomicU64,
-    not_in_catalog: AtomicU64,
-    rejected: AtomicU64,
-}
-
 fn main() -> ExitCode {
     let c = match config() {
         Ok(c) => c,
@@ -214,7 +198,11 @@ fn main() -> ExitCode {
     stop_on_signal(stop.clone());
     let result = std::thread::scope(|s| {
         let sender = s.spawn(|| {
-            if let Err(e) = send(&buffer, client, c.batch_size, c.batch_wait, &counts, &stop) {
+            let unreadable = "metrics or payloads unreadable";
+            let (size, wait) = (c.batch_size, c.batch_wait);
+            let sent =
+                vajradb_connect::send(&buffer, client, size, wait, &counts, &stop, unreadable);
+            if let Err(e) = sent {
                 // Readings not synced were not acknowledged: the broker sends them again.
                 eprintln!("buffer {}: {e}", c.buffer.display());
                 std::process::exit(1);
@@ -393,138 +381,4 @@ fn commit(client: &Client, buffer: &Mutex<Buffer>, pending: &mut Vec<Publish>) -
         let _ = client.ack(&p);
     }
     Ok(())
-}
-
-/// Sends the buffer's readings to the server in batches of about `size`, oldest first, until
-/// `stop`, and removes from the buffer each batch the server takes or rejects. Readings of tags
-/// not in the catalog are dropped. After a batch smaller than `size` it waits `wait` for more.
-fn send(
-    buffer: &Mutex<Buffer>,
-    client: vajradb_connect::Client,
-    size: usize,
-    wait: Duration,
-    counts: &Counts,
-    stop: &AtomicBool,
-) -> io::Result<()> {
-    let mut s = Sender {
-        client,
-        catalog: HashSet::new(),
-        read_at: None,
-        reported: HashSet::new(),
-        counts,
-        stop,
-    };
-    let mut report = Instant::now() + REPORT_EVERY;
-    while !stop.load(Relaxed) {
-        let (batch, mark) = buffer.lock().unwrap().peek(size)?;
-        let n = batch.len();
-        if n > 0 {
-            if !s.deliver(batch) {
-                return Ok(()); // Stopped: the batch stays in the buffer.
-            }
-            buffer.lock().unwrap().ack(mark)?;
-        }
-        if Instant::now() >= report {
-            report = Instant::now() + REPORT_EVERY;
-            let n = |a: &AtomicU64| a.load(Relaxed);
-            eprintln!(
-                "readings: {} received, {} sent, {} skipped (tag not in the catalog), \
-                 {} rejected by the server, {} dropped (buffer full); {} metrics or payloads \
-                 unreadable; {} bytes buffered",
-                n(&counts.received),
-                n(&counts.sent),
-                n(&counts.not_in_catalog),
-                n(&counts.rejected),
-                n(&counts.dropped),
-                n(&counts.unreadable),
-                buffer.lock().unwrap().bytes(),
-            );
-        }
-        if n < size {
-            std::thread::park_timeout(wait);
-        }
-    }
-    Ok(())
-}
-
-struct Sender<'a> {
-    client: vajradb_connect::Client,
-    catalog: HashSet<String>,
-    /// When the catalog was last read.
-    read_at: Option<Instant>,
-    /// Tags reported as not in the catalog, so each is logged once.
-    reported: HashSet<String>,
-    counts: &'a Counts,
-    stop: &'a AtomicBool,
-}
-
-impl Sender<'_> {
-    /// Sends the batch, retrying until the server takes it or rejects it. Returns `false` if
-    /// stopped first: the server may or may not have it.
-    fn deliver(&mut self, mut batch: Vec<Reading>) -> bool {
-        let stale = self.read_at.is_none_or(|t| t.elapsed() >= CATALOG_EVERY);
-        if stale && batch.iter().any(|r| !self.catalog.contains(&r.tag)) && !self.read_catalog() {
-            return false;
-        }
-        let before = batch.len();
-        batch.retain(|r| {
-            let known = self.catalog.contains(&r.tag);
-            if !known && self.reported.insert(r.tag.clone()) {
-                eprintln!("skipping tag {:?}: not in the server's catalog", r.tag);
-            }
-            known
-        });
-        let skipped = (before - batch.len()) as u64;
-        self.counts.not_in_catalog.fetch_add(skipped, Relaxed);
-        let mut backoff = Duration::from_secs(1);
-        while !batch.is_empty() {
-            match self.client.send(&batch) {
-                Ok(()) => {
-                    self.counts.sent.fetch_add(batch.len() as u64, Relaxed);
-                    break;
-                }
-                Err(Error::Rejected(e)) => {
-                    eprintln!("server rejected a batch of {} readings: {e}", batch.len());
-                    self.counts.rejected.fetch_add(batch.len() as u64, Relaxed);
-                    self.read_at = None; // A tag may have gone: read the catalog again.
-                    break;
-                }
-                Err(e @ Error::Failed(_)) => {
-                    eprintln!("sending to the server {e}; retrying in {backoff:?}");
-                    if !self.pause(&mut backoff) {
-                        return false;
-                    }
-                }
-            }
-        }
-        true
-    }
-
-    /// Reads the catalog, retrying until the server answers. Returns `false` if stopped first.
-    fn read_catalog(&mut self) -> bool {
-        let mut backoff = Duration::from_secs(1);
-        loop {
-            match self.client.tags() {
-                Ok(tags) => {
-                    self.catalog = tags;
-                    self.read_at = Some(Instant::now());
-                    return true;
-                }
-                Err(e) => {
-                    eprintln!("reading the server's catalog {e}; retrying in {backoff:?}");
-                    if !self.pause(&mut backoff) {
-                        return false;
-                    }
-                }
-            }
-        }
-    }
-
-    /// Waits `backoff`, or less if stopped, and doubles it up to 30 seconds. Returns `false`
-    /// if stopped.
-    fn pause(&self, backoff: &mut Duration) -> bool {
-        std::thread::park_timeout(*backoff);
-        *backoff = (*backoff * 2).min(Duration::from_secs(30));
-        !self.stop.load(Relaxed)
-    }
 }

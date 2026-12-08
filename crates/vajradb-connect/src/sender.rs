@@ -1,0 +1,166 @@
+//! The sender every connector runs on a thread of its own: it drains the [`Buffer`] to the
+//! server in batches, oldest first, skipping tags not in the server's catalog and retrying
+//! with backoff while the server cannot be reached.
+
+use std::collections::HashSet;
+use std::io;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::time::{Duration, Instant};
+
+use crate::{Buffer, Client, Error, Reading};
+
+/// Least time between two reads of the server's catalog.
+const CATALOG_EVERY: Duration = Duration::from_secs(10);
+/// Time between two lines of counts in the log.
+const REPORT_EVERY: Duration = Duration::from_secs(60);
+
+/// A connector's counts of readings, for its log line. The connector counts what it
+/// receives, cannot read and drops (buffer full); [`send`] counts the rest.
+#[derive(Default)]
+pub struct Counts {
+    pub received: AtomicU64,
+    pub unreadable: AtomicU64,
+    pub dropped: AtomicU64,
+    pub sent: AtomicU64,
+    pub not_in_catalog: AtomicU64,
+    pub rejected: AtomicU64,
+}
+
+/// Sends the buffer's readings to the server in batches of about `size`, oldest first, until
+/// `stop`, and removes from the buffer each batch the server takes or rejects. Readings of tags
+/// not in the catalog are dropped. After a batch smaller than `size` it waits `wait` for more,
+/// or until its thread is unparked. Every minute it logs `counts`, naming the unreadable ones
+/// `unreadable` (such as "metrics or payloads unreadable"). Returns an error only if the
+/// buffer fails; on `stop` mid-batch, the batch stays in the buffer.
+pub fn send(
+    buffer: &Mutex<Buffer>,
+    client: Client,
+    size: usize,
+    wait: Duration,
+    counts: &Counts,
+    stop: &AtomicBool,
+    unreadable: &str,
+) -> io::Result<()> {
+    let mut s = Sender {
+        client,
+        catalog: HashSet::new(),
+        read_at: None,
+        reported: HashSet::new(),
+        counts,
+        stop,
+    };
+    let mut report = Instant::now() + REPORT_EVERY;
+    while !stop.load(Relaxed) {
+        let (batch, mark) = buffer.lock().unwrap().peek(size)?;
+        let n = batch.len();
+        if n > 0 {
+            if !s.deliver(batch) {
+                return Ok(()); // Stopped: the batch stays in the buffer.
+            }
+            buffer.lock().unwrap().ack(mark)?;
+        }
+        if Instant::now() >= report {
+            report = Instant::now() + REPORT_EVERY;
+            let n = |a: &AtomicU64| a.load(Relaxed);
+            eprintln!(
+                "readings: {} received, {} sent, {} skipped (tag not in the catalog), \
+                 {} rejected by the server, {} dropped (buffer full); {} {unreadable}; \
+                 {} bytes buffered",
+                n(&counts.received),
+                n(&counts.sent),
+                n(&counts.not_in_catalog),
+                n(&counts.rejected),
+                n(&counts.dropped),
+                n(&counts.unreadable),
+                buffer.lock().unwrap().bytes(),
+            );
+        }
+        if n < size {
+            std::thread::park_timeout(wait);
+        }
+    }
+    Ok(())
+}
+
+struct Sender<'a> {
+    client: Client,
+    catalog: HashSet<String>,
+    /// When the catalog was last read.
+    read_at: Option<Instant>,
+    /// Tags reported as not in the catalog, so each is logged once.
+    reported: HashSet<String>,
+    counts: &'a Counts,
+    stop: &'a AtomicBool,
+}
+
+impl Sender<'_> {
+    /// Sends the batch, retrying until the server takes it or rejects it. Returns `false` if
+    /// stopped first: the server may or may not have it.
+    fn deliver(&mut self, mut batch: Vec<Reading>) -> bool {
+        let stale = self.read_at.is_none_or(|t| t.elapsed() >= CATALOG_EVERY);
+        if stale && batch.iter().any(|r| !self.catalog.contains(&r.tag)) && !self.read_catalog() {
+            return false;
+        }
+        let before = batch.len();
+        batch.retain(|r| {
+            let known = self.catalog.contains(&r.tag);
+            if !known && self.reported.insert(r.tag.clone()) {
+                eprintln!("skipping tag {:?}: not in the server's catalog", r.tag);
+            }
+            known
+        });
+        let skipped = (before - batch.len()) as u64;
+        self.counts.not_in_catalog.fetch_add(skipped, Relaxed);
+        let mut backoff = Duration::from_secs(1);
+        while !batch.is_empty() {
+            match self.client.send(&batch) {
+                Ok(()) => {
+                    self.counts.sent.fetch_add(batch.len() as u64, Relaxed);
+                    break;
+                }
+                Err(Error::Rejected(e)) => {
+                    eprintln!("server rejected a batch of {} readings: {e}", batch.len());
+                    self.counts.rejected.fetch_add(batch.len() as u64, Relaxed);
+                    self.read_at = None; // A tag may have gone: read the catalog again.
+                    break;
+                }
+                Err(e @ Error::Failed(_)) => {
+                    eprintln!("sending to the server {e}; retrying in {backoff:?}");
+                    if !self.pause(&mut backoff) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Reads the catalog, retrying until the server answers. Returns `false` if stopped first.
+    fn read_catalog(&mut self) -> bool {
+        let mut backoff = Duration::from_secs(1);
+        loop {
+            match self.client.tags() {
+                Ok(tags) => {
+                    self.catalog = tags;
+                    self.read_at = Some(Instant::now());
+                    return true;
+                }
+                Err(e) => {
+                    eprintln!("reading the server's catalog {e}; retrying in {backoff:?}");
+                    if !self.pause(&mut backoff) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Waits `backoff`, or less if stopped, and doubles it up to 30 seconds. Returns `false`
+    /// if stopped.
+    fn pause(&self, backoff: &mut Duration) -> bool {
+        std::thread::park_timeout(*backoff);
+        *backoff = (*backoff * 2).min(Duration::from_secs(30));
+        !self.stop.load(Relaxed)
+    }
+}

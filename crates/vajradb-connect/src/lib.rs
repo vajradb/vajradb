@@ -4,13 +4,15 @@
 //! over HTTP or HTTPS, with a bearer token if the server asks for one.
 //!
 //! A connector appends what it receives to the buffer, syncs it, and only then acknowledges it
-//! to its source; a sender drains the buffer to the server in order, acking each batch the
+//! to its source; a sender thread ([`send`]) drains the buffer to the server in order, acking each batch the
 //! server has taken (or rejected). Delivery is at least once: a batch sent when the connector
 //! is killed, or the server before it answers, is sent again.
 
 mod buffer;
+mod sender;
 
 pub use buffer::{Buffer, Mark};
+pub use sender::{Counts, send};
 
 use std::collections::HashSet;
 use std::path::Path;
