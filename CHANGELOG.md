@@ -19,4 +19,8 @@ The first release, 0.1.0. Linux x86_64 and aarch64.
 - **Releases**: binaries for Linux x86_64 and aarch64 with SHA-256 checksums, and a container image of the server, `ghcr.io/vajradb/vajradb`.
 - **Docs**: a user guide and the design and compression notes, at <https://vajradb.github.io/vajradb/>.
 
+### Changed
+
+- **SQL times are timestamps** (breaking for anyone on a pre-release build): the `t` columns of the SQL table functions and the `snapshot` table are timestamps in the data directory's unit (UTC), no longer whole numbers, so `WHERE t > now() - interval '1 hour'` works; the functions take timestamps and intervals as well as whole numbers for their times, converted to that unit (a range's bounds rounded inwards, an interval exactly).
+
 [Unreleased]: https://github.com/vajradb/vajradb/commits/main

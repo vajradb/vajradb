@@ -27,10 +27,11 @@ use arrow_flight::{
 use datafusion::arrow::array::{
     ArrayRef, Float64Array, Int64Array, RecordBatch, StringArray, StringBuilder,
 };
-use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use datafusion::arrow::compute::cast;
+use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use datafusion::arrow::ipc::writer::IpcWriteOptions;
 use datafusion::catalog::{MemTable, TableFunctionArgs, TableFunctionImpl, TableProvider};
-use datafusion::common::{DataFusionError, ScalarValue, plan_err};
+use datafusion::common::{DataFusionError, ScalarValue, plan_datafusion_err, plan_err};
 use datafusion::execution::context::SQLOptions;
 use datafusion::logical_expr::Expr;
 use datafusion::prelude::{SessionConfig, SessionContext};
@@ -38,6 +39,7 @@ use futures::{Stream, TryStreamExt, stream};
 use prost::Message;
 use tonic::transport::{Identity, Server, ServerTlsConfig};
 use tonic::{Request, Response, Status, Streaming};
+use vajradb::catalog::Unit;
 use vajradb::codec::Point;
 use vajradb::snapshot::{Quality, is_bad};
 
@@ -157,6 +159,7 @@ impl Sql {
             .with_default_catalog_and_schema(CATALOG, SCHEMA)
             .with_information_schema(true);
         let ctx = SessionContext::new_with_config(config);
+        let unit = self.db.catalog.read().unwrap().unit();
         for f in [
             Kind::Recorded,
             Kind::Interpolated,
@@ -166,11 +169,12 @@ impl Sql {
             let fun = Function {
                 db: self.db.clone(),
                 kind: f,
+                unit,
             };
             ctx.register_udtf(f.name(), Arc::new(fun));
         }
         let db = self.db.clone();
-        let (tags, snapshot) = tokio::task::block_in_place(move || tables(&db))?;
+        let (tags, snapshot) = tokio::task::block_in_place(move || tables(&db, unit))?;
         ctx.register_table("tags", Arc::new(tags))?;
         ctx.register_table("snapshot", Arc::new(snapshot))?;
         Ok(ctx)
@@ -418,7 +422,8 @@ impl FlightSqlService for Sql {
         _request: Request<Ticket>,
     ) -> std::result::Result<Response<DoGetStream>, Status> {
         let mut b = query.into_builder();
-        for (name, schema) in [("tags", tags_schema()), ("snapshot", snapshot_schema())] {
+        let unit = self.db.catalog.read().unwrap().unit();
+        for (name, schema) in [("tags", tags_schema()), ("snapshot", snapshot_schema(unit))] {
             b.append(CATALOG, SCHEMA, name, "TABLE", &schema)
                 .map_err(|e| Status::internal(e.to_string()))?;
         }
@@ -492,10 +497,10 @@ fn tags_schema() -> Schema {
     ])
 }
 
-fn snapshot_schema() -> Schema {
+fn snapshot_schema(unit: Unit) -> Schema {
     Schema::new(vec![
         Field::new("tag", DataType::Utf8, false),
-        Field::new("t", DataType::Int64, false),
+        Field::new("t", time_type(unit), false),
         Field::new("value", DataType::Float64, true),
         Field::new("quality", DataType::Int64, false),
     ])
@@ -503,9 +508,9 @@ fn snapshot_schema() -> Schema {
 
 /// The schema of `recorded`, `interpolated` and `plot`. `quality` is null only where
 /// `interpolated` falls outside the stored points.
-fn points_schema() -> Schema {
+fn points_schema(unit: Unit) -> Schema {
     Schema::new(vec![
-        Field::new("t", DataType::Int64, false),
+        Field::new("t", time_type(unit), false),
         Field::new("value", DataType::Float64, true),
         Field::new("quality", DataType::Int64, true),
     ])
@@ -519,6 +524,82 @@ fn time_weighted_schema() -> Schema {
     ])
 }
 
+/// The type of the `t` columns: timestamps in the data directory's unit, in UTC (stored times
+/// count from the Unix epoch), so they compare with `now()` and timestamp literals.
+fn time_type(unit: Unit) -> DataType {
+    let unit = match unit {
+        Unit::Seconds => TimeUnit::Second,
+        Unit::Milliseconds => TimeUnit::Millisecond,
+        Unit::Microseconds => TimeUnit::Microsecond,
+        Unit::Nanoseconds => TimeUnit::Nanosecond,
+    };
+    DataType::Timestamp(unit, Some("UTC".into()))
+}
+
+/// Times in `unit` as a `t` column.
+fn times(unit: Unit, t: impl IntoIterator<Item = i64>) -> ArrayRef {
+    let t = Int64Array::from_iter_values(t);
+    cast(&t, &time_type(unit)).expect("Int64 casts to any timestamp")
+}
+
+/// Nanoseconds in one `unit`.
+fn nanos(unit: Unit) -> i128 {
+    match unit {
+        Unit::Seconds => 1_000_000_000,
+        Unit::Milliseconds => 1_000_000,
+        Unit::Microseconds => 1_000,
+        Unit::Nanoseconds => 1,
+    }
+}
+
+/// A time or duration argument as a whole number in `unit`: an integer as it is, a timestamp
+/// (since the Unix epoch, a time without a zone as UTC) or an interval (without months, which
+/// vary) converted exactly. An error if a timestamp or interval is not a whole number of
+/// `unit` or does not fit in 64 bits; `None` if `v` is none of these.
+/// How a time finer than the unit is taken: a range's start is rounded up and its end down,
+/// which keeps exactly the stored points the range holds (they are whole units); an interval
+/// must be exact.
+#[derive(Clone, Copy)]
+enum Round {
+    Up,
+    Down,
+    Exact,
+}
+
+fn whole(v: &ScalarValue, unit: Unit, round: Round) -> Result<Option<i64>> {
+    let ns = match v {
+        ScalarValue::TimestampSecond(Some(x), _) => i128::from(*x) * 1_000_000_000,
+        ScalarValue::TimestampMillisecond(Some(x), _) => i128::from(*x) * 1_000_000,
+        ScalarValue::TimestampMicrosecond(Some(x), _) => i128::from(*x) * 1_000,
+        ScalarValue::TimestampNanosecond(Some(x), _) => i128::from(*x),
+        ScalarValue::IntervalMonthDayNano(Some(i)) if i.months == 0 => {
+            i128::from(i.days) * 86_400_000_000_000 + i128::from(i.nanoseconds)
+        }
+        ScalarValue::IntervalDayTime(Some(i)) => {
+            i128::from(i.days) * 86_400_000_000_000 + i128::from(i.milliseconds) * 1_000_000
+        }
+        v if v.data_type().is_integer() => {
+            return match v.cast_to(&DataType::Int64)? {
+                ScalarValue::Int64(x) => Ok(x),
+                _ => Ok(None),
+            };
+        }
+        _ => return Ok(None),
+    };
+    let (per, name) = (nanos(unit), unit.name());
+    let t = match round {
+        Round::Down => ns.div_euclid(per),
+        Round::Up => -(-ns).div_euclid(per),
+        Round::Exact if ns % per == 0 => ns / per,
+        Round::Exact => {
+            return plan_err!("{v} is not a whole number of {name}, the data directory's unit");
+        }
+    };
+    i64::try_from(t).map(Some).map_err(|_| {
+        plan_datafusion_err!("{v} is out of range in {name}, the data directory's unit")
+    })
+}
+
 fn table(schema: Schema, columns: Vec<ArrayRef>) -> Result<MemTable> {
     let schema = Arc::new(schema);
     let batch = RecordBatch::try_new(schema.clone(), columns)?;
@@ -527,7 +608,7 @@ fn table(schema: Schema, columns: Vec<ArrayRef>) -> Result<MemTable> {
 
 /// The `tags` table (the catalog) and the `snapshot` table (each tag's current value, value
 /// null when Bad).
-fn tables(db: &Db) -> Result<(MemTable, MemTable)> {
+fn tables(db: &Db, unit: Unit) -> Result<(MemTable, MemTable)> {
     let catalog: Vec<_> = {
         let c = db.catalog.read().unwrap();
         c.tags().map(|(t, s)| (t.to_string(), s)).collect()
@@ -562,18 +643,18 @@ fn tables(db: &Db) -> Result<(MemTable, MemTable)> {
         names.append_value(tag);
     }
     let points: Vec<_> = current.iter().map(|c| c.1).collect();
-    let [t, value, quality] = stored(&points);
+    let [t, value, quality] = stored(unit, &points);
     let snapshot = table(
-        snapshot_schema(),
+        snapshot_schema(unit),
         vec![Arc::new(names.finish()), t, value, quality],
     )?;
     Ok((tags, snapshot))
 }
 
 /// Stored points as `t`, `value` (null when Bad) and `quality` columns.
-fn stored(points: &[(Point, Quality)]) -> [ArrayRef; 3] {
+fn stored(unit: Unit, points: &[(Point, Quality)]) -> [ArrayRef; 3] {
     [
-        Arc::new(Int64Array::from_iter_values(points.iter().map(|p| p.0.0))),
+        times(unit, points.iter().map(|p| p.0.0)),
         Arc::new(Float64Array::from_iter(
             points.iter().map(|&((_, v), q)| (!is_bad(q)).then_some(v)),
         )),
@@ -615,6 +696,8 @@ impl Kind {
 struct Function {
     db: Arc<Db>,
     kind: Kind,
+    /// The data directory's time unit.
+    unit: Unit,
 }
 
 impl std::fmt::Debug for Function {
@@ -637,32 +720,43 @@ impl TableFunctionImpl for Function {
             | Expr::Literal(ScalarValue::Utf8View(Some(s)), _) => s.clone(),
             _ => return plan_err!("expected {}: the tag must be a string", usage()),
         };
+        let unit = self.unit;
         let mut n = [0i64; 3];
         for (i, e) in args[1..].iter().enumerate() {
-            n[i] = match e {
-                Expr::Literal(v, _) if !v.is_null() => match v.cast_to(&DataType::Int64)? {
-                    ScalarValue::Int64(Some(x)) => x,
-                    _ => return plan_err!("expected {}: whole numbers", usage()),
-                },
-                _ => return plan_err!("expected {}: whole numbers", usage()),
+            let x = match e {
+                Expr::Literal(v, _) => whole(v, unit, [Round::Up, Round::Down, Round::Exact][i])?,
+                _ => None,
+            };
+            n[i] = match x {
+                Some(x) => x,
+                None => return plan_err!("expected {}: whole numbers or timestamps", usage()),
             };
         }
         let [start, end, x] = n;
         let db = self.db.clone();
-        let table = tokio::task::block_in_place(move || query(&db, kind, &tag, start, end, x))?;
+        let table =
+            tokio::task::block_in_place(move || query(&db, kind, unit, &tag, start, end, x))?;
         Ok(Arc::new(table))
     }
 }
 
 /// Runs a historian query, with the HTTP API's checks and answers (except that a Bad stored
 /// point's value is null here, where the HTTP API gives it as stored).
-fn query(db: &Db, kind: Kind, tag: &str, start: i64, end: i64, x: i64) -> Result<MemTable> {
+fn query(
+    db: &Db,
+    kind: Kind,
+    unit: Unit,
+    tag: &str,
+    start: i64,
+    end: i64,
+    x: i64,
+) -> Result<MemTable> {
     let fail = |message: String| DataFusionError::Plan(message);
     let series = |db| api::series(db, tag, start, end).map_err(|e| fail(e.1));
     match kind {
         Kind::Recorded => table(
-            points_schema(),
-            stored(&series(db)?.recorded(start, end)).into(),
+            points_schema(unit),
+            stored(unit, &series(db)?.recorded(start, end)).into(),
         ),
         Kind::Plot => {
             if !(1..=MAX_VALUES / 4).contains(&x) {
@@ -672,8 +766,8 @@ fn query(db: &Db, kind: Kind, tag: &str, start: i64, end: i64, x: i64) -> Result
                 )));
             }
             table(
-                points_schema(),
-                stored(&series(db)?.plot(start, end, x as usize)).into(),
+                points_schema(unit),
+                stored(unit, &series(db)?.plot(start, end, x as usize)).into(),
             )
         }
         Kind::Interpolated => {
@@ -687,9 +781,9 @@ fn query(db: &Db, kind: Kind, tag: &str, start: i64, end: i64, x: i64) -> Result
             }
             let values = series(db)?.interpolated(start, end, x);
             table(
-                points_schema(),
+                points_schema(unit),
                 vec![
-                    Arc::new(Int64Array::from_iter_values(values.iter().map(|v| v.0))),
+                    times(unit, values.iter().map(|v| v.0)),
                     Arc::new(Float64Array::from_iter(
                         values.iter().map(|v| v.1.and_then(|a| a.0)),
                     )),

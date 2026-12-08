@@ -8,8 +8,9 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 
 use arrow_flight::sql::client::FlightSqlServiceClient;
-use datafusion::arrow::array::{Array, AsArray, RecordBatch};
-use datafusion::arrow::datatypes::{Float64Type, Int64Type};
+use datafusion::arrow::array::{Array, ArrayRef, AsArray, RecordBatch};
+use datafusion::arrow::compute::cast;
+use datafusion::arrow::datatypes::{DataType, Float64Type, Int64Type, TimeUnit};
 use futures::TryStreamExt;
 use serde_json::Value;
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint};
@@ -150,19 +151,22 @@ async fn sql(
 /// `(t, value, quality)` rows, as `GET /interpolated` gives them.
 type Row = (i64, Option<f64>, Option<i64>);
 
+/// A timestamp column as whole numbers in its unit.
+fn whole(a: &ArrayRef) -> Vec<i64> {
+    assert!(matches!(a.data_type(), DataType::Timestamp(_, Some(z)) if &**z == "UTC"));
+    let a = cast(a, &DataType::Int64).unwrap();
+    a.as_primitive::<Int64Type>().values().to_vec()
+}
+
 fn rows(batches: &[RecordBatch]) -> Vec<Row> {
     let mut out = vec![];
     for b in batches {
-        let t = b.column(0).as_primitive::<Int64Type>();
+        let t = whole(b.column(0));
         let v = b.column(1).as_primitive::<Float64Type>();
         let q = b.column(2).as_primitive::<Int64Type>();
-        for i in 0..b.num_rows() {
+        for (i, &t) in t.iter().enumerate() {
             let get = |a: &dyn Array| a.is_valid(i);
-            out.push((
-                t.value(i),
-                get(v).then(|| v.value(i)),
-                get(q).then(|| q.value(i)),
-            ));
+            out.push((t, get(v).then(|| v.value(i)), get(q).then(|| q.value(i))));
         }
     }
     out
@@ -300,7 +304,11 @@ fn sql_answers_as_the_http_api() {
         )
         .await
         .unwrap()[0];
-        assert_eq!(b.column(0).as_primitive::<Int64Type>().value(0), 1099);
+        assert_eq!(whole(b.column(0)), [1099]);
+        assert_eq!(
+            b.column(0).data_type(),
+            &DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into()))
+        );
         assert_eq!(
             b.column(1).as_primitive::<Float64Type>().value(0),
             reading(1099)
@@ -421,4 +429,136 @@ fn flight_beyond_the_machine_without_tokens_warns() {
     let (server, _, _) = start(&tmp, &["--flight", "0.0.0.0:0"]);
     assert!(stop(server).contains("Flight SQL on 0.0.0.0"));
     std::fs::remove_dir_all(&tmp).unwrap();
+}
+
+/// 2026-01-01T00:00:00Z in nanoseconds.
+const JAN_2026: i64 = 1_767_225_600_000_000_000;
+
+#[test]
+fn sql_takes_and_gives_timestamps_in_the_directorys_unit() {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    for (unit, per, arrow) in [
+        ("ms", 1_000_000, TimeUnit::Millisecond),
+        ("ns", 1, TimeUnit::Nanosecond),
+    ] {
+        let tmp = std::env::temp_dir().join(format!("vajradb-sql-{unit}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let (server, base, flight) = start(&tmp, &["--unit", unit]);
+        let base = format!("http://{base}");
+        http(
+            "PUT",
+            &format!("{base}/tags"),
+            r#"{"tag":"x","codec":"lossless"}"#,
+        );
+        // One point a second from 2026-01-01 for ten minutes, and the last hour up to now.
+        let second = 1_000_000_000 / per;
+        let start = JAN_2026 / per;
+        let recent = (now - 3_600_000) * (1_000_000 / per);
+        let points: Vec<String> = (0..600)
+            .map(|i| (start + i * second, i))
+            .chain((0..3600).map(|i| (recent + i * second, i)))
+            .map(|(t, i)| format!(r#"{{"tag":"x","t":{t},"v":{i}}}"#))
+            .collect();
+        http(
+            "POST",
+            &format!("{base}/points"),
+            &format!("[{}]", points.join(",")),
+        );
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let channel = Endpoint::from_shared(format!("http://{flight}"))
+                .unwrap()
+                .connect()
+                .await
+                .unwrap();
+            let mut c = client(channel, None).await;
+            let end = start + 60 * second;
+            let want = json_rows(&http(
+                "GET",
+                &format!("{base}/interpolated?tag=x&start={start}&end={end}&interval={second}"),
+                "",
+            ));
+            assert_eq!(want.len(), 61);
+            // Timestamps (any unit, with a zone or without, as UTC), intervals, and the
+            // integer form all give the HTTP answer.
+            for args in [
+                "TIMESTAMP '2026-01-01T00:00:00', TIMESTAMP '2026-01-01T00:01:00', \
+                 interval '1 second'"
+                    .to_string(),
+                "to_timestamp_seconds(1767225600), \
+                 TIMESTAMP '2026-01-01T01:01:00+01:00', interval '1000 milliseconds'"
+                    .to_string(),
+                format!("{start}, {end}, {second}"),
+            ] {
+                let q = format!("SELECT * FROM interpolated('x', {args}) ORDER BY t");
+                let b = sql(&mut c, &q, false).await.unwrap();
+                assert_eq!(
+                    b[0].column(0).data_type(),
+                    &DataType::Timestamp(arrow, Some("UTC".into())),
+                    "{unit}"
+                );
+                assert_eq!(rows(&b), want, "{unit}: {args}");
+            }
+            let q = "SELECT count(*) FROM recorded('x', TIMESTAMP '2026-01-01T00:00:00', \
+                     TIMESTAMP '2026-01-01T00:09:59') WHERE t >= TIMESTAMP '2026-01-01T00:05:00'";
+            let b = &sql(&mut c, q, false).await.unwrap()[0];
+            assert_eq!(b.column(0).as_primitive::<Int64Type>().value(0), 300);
+
+            // Relative to now, and the snapshot's time as a timestamp.
+            let q = "SELECT count(*) FROM recorded('x', \
+                     date_trunc('second', now()) - interval '1 day', date_trunc('second', now())) \
+                     WHERE t > now() - interval '30 minutes'";
+            let b = &sql(&mut c, q, false).await.unwrap()[0];
+            let n = b.column(0).as_primitive::<Int64Type>().value(0);
+            assert!((1795..=1800).contains(&n), "{unit}: {n}");
+            let q = "SELECT count(*) FROM snapshot WHERE t > now() - interval '1 minute'";
+            let b = &sql(&mut c, q, false).await.unwrap()[0];
+            assert_eq!(b.column(0).as_primitive::<Int64Type>().value(0), 1);
+
+            // A range finer than the unit is rounded inwards: it keeps the same stored points.
+            for (q, want) in [
+                (
+                    "SELECT count(*) FROM recorded('x', now() - interval '30 minutes', now())",
+                    1795..=1800,
+                ),
+                (
+                    "SELECT count(*) FROM recorded('x', TIMESTAMP '2026-01-01T00:00:00.0005', \
+                     TIMESTAMP '2026-01-01T00:00:09.9995')",
+                    9..=9,
+                ),
+            ] {
+                let b = &sql(&mut c, q, false).await.unwrap()[0];
+                let n = b.column(0).as_primitive::<Int64Type>().value(0);
+                assert!(want.contains(&n), "{unit}: {q}: {n}");
+            }
+
+            // Refused: an interval the unit cannot hold exactly, a time out of its range, and
+            // months.
+            let mut refused = vec![(
+                "SELECT * FROM recorded('x', to_timestamp_seconds(9000000000000000000), \
+                 to_timestamp_seconds(9000000000000000001))",
+                "out of range in",
+            )];
+            if unit == "ms" {
+                refused.push((
+                    "SELECT * FROM interpolated('x', 0, 10, interval '1 microsecond')",
+                    "is not a whole number of ms",
+                ));
+            }
+            refused.push((
+                "SELECT * FROM interpolated('x', 0, 10, interval '1 month')",
+                "expected interpolated(tag, start, end, interval): whole numbers or timestamps",
+            ));
+            for (q, why) in refused {
+                let e = sql(&mut c, q, false).await.unwrap_err();
+                assert!(e.contains(why), "{unit}: {q}: {e}");
+            }
+        });
+        stop(server);
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
 }

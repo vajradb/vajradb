@@ -16,7 +16,7 @@ It prints `flight sql listening on ADDRESS` at start. With `--tokens`, every cal
 
 ## Tables and functions
 
-Times are whole numbers in the unit the readings were written in, as over HTTP. `start` and `end` are both included.
+Times are in the data directory's [time unit](server.md) (`--unit`, milliseconds unless the directory was created otherwise). `start` and `end` are both included, and each may be a timestamp or, as over HTTP, a whole number in that unit; `interpolated`'s `interval` may be an interval or a whole number. In the answers, `t` is a timestamp (UTC, in the directory's unit), so it compares with `now()` and timestamp literals and works with `date_trunc`, `date_bin` and the like.
 
 | Name | Arguments | Rows |
 |---|---|---|
@@ -27,39 +27,59 @@ Times are whole numbers in the unit the readings were written in, as over HTTP. 
 | `tags` | | The catalog: `tag`, `codec`, `dev`, `step`, `max_gap` |
 | `snapshot` | | Each tag's current value: `tag`, `t`, `value`, `quality` |
 
-- `t`, `quality` and `duration` are 64-bit integers, `value`, `average`, `integral`, `dev` and `step` doubles. `quality` is the [quality code](quality.md).
+- `t` is a timestamp in UTC, in the directory's unit; `quality`, `duration` and `max_gap` are 64-bit integers, `duration` and `max_gap` in the directory's unit; `value`, `average`, `integral`, `dev` and `step` are doubles. `quality` is the [quality code](quality.md).
 - **`value` is null where the quality is Bad**, so aggregates such as `avg(value)` and `count(value)` skip Bad values. Over HTTP, `recorded`, `plot` and `/snapshot` give a Bad stored point's value as stored (0); otherwise every value is the same as over HTTP, bit for bit, with the same error bound.
 - `interpolated` outside the stored points gives a row with `value` and `quality` both null, as over HTTP.
-- The arguments must be constants: a tag name in single quotes and whole numbers. To query a list of tags, `UNION ALL` one call per tag, or `JOIN` them on `t`.
+- The arguments must be constants: a tag name in single quotes, then timestamps (`TIMESTAMP '2026-01-01T00:00:00'`, `now() - interval '1 hour'`; one without a zone is UTC), intervals (`interval '1 minute'`, not months, which vary in length) or whole numbers. They may be expressions of constants and `now()`. To query a list of tags, `UNION ALL` one call per tag, or `JOIN` them on `t`.
+- A `start` or `end` finer than the directory's unit is rounded inwards (`start` up, `end` down), which keeps exactly the stored points the range holds, so `now()`, which has nanoseconds, works in any directory; the answer's `t` column says the times used. An interval must be a whole number of the unit (in a millisecond directory, `interval '1 microsecond'` is refused), and every time must be within the unit's range.
 - A query returns at most 1,000,000 values per function call, as over HTTP. An unknown tag or a wrong argument is an error naming it.
 - The tables are in catalog `vajradb`, schema `public`; `information_schema` is there too.
 
 ## Example queries
 
 ```sql
--- One value a minute (times in milliseconds) for an hour.
-SELECT to_timestamp_millis(t) AS time, value, quality
+-- One value a minute for an hour.
+SELECT t, value, quality
+FROM interpolated('plant/area1/TI-101', TIMESTAMP '2026-01-01T00:00:00',
+                  TIMESTAMP '2026-01-01T01:00:00', interval '1 minute');
+
+-- The same with times as whole numbers, here in milliseconds.
+SELECT t, value, quality
 FROM interpolated('plant/area1/TI-101', 1767225600000, 1767229200000, 60000);
+
+-- The last hour, up to now.
+SELECT t, value FROM recorded('plant/area1/TI-101',
+    now() - interval '1 hour', now());
 
 -- Two tags side by side, and their difference.
 SELECT a.t, a.value AS inlet, b.value AS outlet, a.value - b.value AS difference
-FROM interpolated('plant/area1/TI-101', 0, 3600000, 60000) a
-JOIN interpolated('plant/area1/TI-102', 0, 3600000, 60000) b USING (t);
+FROM interpolated('plant/area1/TI-101', TIMESTAMP '2026-01-01T00:00:00',
+                  TIMESTAMP '2026-01-01T01:00:00', interval '1 minute') a
+JOIN interpolated('plant/area1/TI-102', TIMESTAMP '2026-01-01T00:00:00',
+                  TIMESTAMP '2026-01-01T01:00:00', interval '1 minute') b USING (t);
 
 -- Hourly averages of one-minute interpolated values (close to time-weighted).
-SELECT t / 3600000 AS hour, avg(value) AS average, count(value) AS good
-FROM interpolated('plant/area1/TI-101', 0, 86400000, 60000)
+SELECT date_trunc('hour', t) AS hour, avg(value) AS average, count(value) AS good
+FROM interpolated('plant/area1/TI-101', TIMESTAMP '2026-01-01T00:00:00',
+                  TIMESTAMP '2026-01-02T00:00:00', interval '1 minute')
 GROUP BY 1 ORDER BY 1;
 
 -- The time-weighted average over the stored points, exactly.
-SELECT average, duration FROM time_weighted('plant/area1/TI-101', 0, 86400000);
+SELECT average, duration FROM time_weighted('plant/area1/TI-101',
+    TIMESTAMP '2026-01-01T00:00:00', TIMESTAMP '2026-01-02T00:00:00');
 
--- Every value outside its limits, and Bad stretches.
-SELECT t, value FROM recorded('plant/area1/TI-101', 0, 86400000) WHERE value > 80;
-SELECT t, quality FROM recorded('plant/area1/TI-101', 0, 86400000) WHERE value IS NULL;
+-- Every value outside its limits, and Bad stretches, over the last day.
+SELECT t, value FROM recorded('plant/area1/TI-101',
+    now() - interval '1 day', now())
+WHERE value > 80;
+SELECT t, quality FROM recorded('plant/area1/TI-101',
+    TIMESTAMP '2026-01-01T00:00:00', TIMESTAMP '2026-01-02T00:00:00')
+WHERE value IS NULL;
 
--- Current values of one area, and the settings of every bounded tag.
+-- Current values of one area, tags not updated for ten minutes, and the settings of
+-- every bounded tag.
 SELECT tag, value FROM snapshot WHERE tag LIKE 'plant/area1/%';
+SELECT tag, t FROM snapshot WHERE t < now() - interval '10 minutes';
 SELECT tag, codec, dev FROM tags WHERE codec <> 'lossless';
 ```
 
@@ -71,7 +91,10 @@ With the [ADBC Flight SQL driver](https://arrow.apache.org/adbc/current/driver/f
 import adbc_driver_flightsql.dbapi as flight_sql
 
 with flight_sql.connect("grpc://127.0.0.1:8651", autocommit=True) as conn, conn.cursor() as cur:
-    cur.execute("SELECT t, value FROM interpolated('plant/area1/TI-101', 0, 3600000, 60000)")
+    cur.execute(
+        "SELECT t, value FROM interpolated('plant/area1/TI-101', "
+        "TIMESTAMP '2026-01-01T00:00:00', TIMESTAMP '2026-01-01T01:00:00', interval '1 minute')"
+    )
     table = cur.fetch_arrow_table()  # or cur.fetch_df() for pandas
 ```
 
