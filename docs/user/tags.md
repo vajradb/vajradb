@@ -40,4 +40,4 @@ plant/area1/FV-101	deadband	0.5	0.1
 plant/area1/FQ-200	lossless	0	0
 ```
 
-`dev` must be at least 0 and `step` from 0 to twice `dev`; both are ignored for lossless tags. Tag names can be up to 65,535 bytes and contain anything but control characters. Until the server and command-line tool exist, tags are added through the library (`catalog::Catalog::set`) or by editing the file while VajraDB is stopped. A change of settings takes effect at the tag's next sealed block.
+`dev` must be at least 0 and `step` from 0 to twice `dev`; both are ignored for lossless tags. Tag names can be up to 65,535 bytes and contain anything but control characters. Tags are added or changed through the server (`PUT /tags`, see [Running the server](server.md)), with `vajradb-cli import --codec` (see [The command-line tool](cli.md)), or by editing the file while the server is stopped. A change of settings takes effect at the tag's next sealed block.

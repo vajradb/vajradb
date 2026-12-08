@@ -1,0 +1,96 @@
+# The command-line tool
+
+`vajradb-cli` does admin and offline work: importing CSV series, exporting tags as plain files, looking inside archive files, and measuring compression.
+
+```sh
+cargo run --release -p vajradb-cli -- COMMAND [OPTIONS]
+```
+
+Commands that talk to a server take `--server URL` (default `http://127.0.0.1:8650`; plain `http://` only). Run `vajradb-cli --help` for the full list of options.
+
+## import
+
+Imports CSV files into a running server, in batches:
+
+```sh
+vajradb-cli import --tag plant/area1/TI-101 --codec swinging_door --dev 0.5 TI-101.csv
+vajradb-cli import TI-101.csv TI-102.csv     # tags named after the files, already defined
+```
+
+Each file is one tag's series, in the same formats as the benchmark reads: `timestamp,value` per line (integer timestamps, strictly increasing) or just `value` (timestamps 0, 1, 2, ...); a header line is skipped, and commas, semicolons or tabs separate the fields. Readings get Good quality.
+
+| Option | Default | |
+|---|---|---|
+| `--tag` | the file's name without its extension | The tag; only with a single file |
+| `--codec` | | `swinging_door`, `pla`, `deadband` or `lossless`: define the tag (or change its settings) before importing. Without it the tag must already exist |
+| `--dev` | 0 | The error bound |
+| `--step` | the largest power of ten no bigger than `dev / 4` | The grid step (see [Tags and compression](tags.md)) |
+| `--batch` | 10000 | Readings per request |
+
+Each batch is acknowledged once it is in the server's write-ahead log, as for any write. Readings older than the tag's current value are stored as late readings.
+
+### Into a new data directory
+
+With `--dir DIR` instead of a server, `import` writes the data directory itself, exactly as a server would store the readings, and seals it, so a server started on it afterwards serves them. `--codec` is required, and `--format vortex|parquet` picks the archive's file format.
+
+```sh
+vajradb-cli import --dir data --codec lossless FQ-200.csv FQ-201.csv
+vajradb-server --dir data
+```
+
+It only creates a new directory and refuses one that exists: a server could be using it, and a data directory's files belong to the one process that has it open. To add readings to an existing directory, import into its server.
+
+## export
+
+Writes every tag's readings, or one tag's with `--tag`, from a running server to one file of plain rows:
+
+```sh
+vajradb-cli export everything.parquet
+vajradb-cli export --tag plant/area1/FQ-200 FQ-200.csv
+```
+
+| Column | Type | |
+|---|---|---|
+| `tag` | text | Tag name |
+| `t` | 64-bit integer | Timestamp |
+| `value` | 64-bit float | The stored value, decoded exactly |
+| `quality` | 32-bit unsigned integer | [Quality code](quality.md) |
+
+The file's extension picks the format: `.parquet` (zstd-compressed) or `.csv` (with a header line; tag names holding a comma or quote are quoted). The rows are the tag's stored points as `GET /recorded` returns them over all time: sealed and unsealed, with late readings merged in. A lossless tag's values come back bit for bit, in both formats; a bounded tag's are the stored points, within its `dev` of the readings.
+
+Any tool that reads Parquet or CSV can then use the data without knowing the archive's encoding (see [Data on disk](data-on-disk.md)). Export reads through the server rather than the files so that it never disturbs a running server; to export a stopped data directory, start a server on it (on another port with `--listen` if needed).
+
+The export is built in memory, so it suits histories that fit in memory.
+
+## inspect
+
+Prints a Vortex or Parquet file's schema and size. For an archive data file or its summary file, it also prints the data file's bytes per stored point (with and without its summary) and the summary of every tag in it: how its values are decoded, its rows, first and last reading, minimum, maximum and time-weighted integral.
+
+```sh
+vajradb-cli inspect data/archive/a8d6d028fd2e22ee.vortex
+```
+
+```text
+data/archive/a8d6d028fd2e22ee.vortex: vortex, 2 rows, 3296 bytes
+  tag: Utf8View
+  t: Int64
+  v: Int64
+  q: UInt32
+data file data/archive/a8d6d028fd2e22ee.vortex: 2 points stored, 1648.000 bytes per stored point, 4158.000 with its summary
+summaries (data/archive/a8d6d028fd2e22ee.summary.vortex):
+tag	step	decimals	hold	offset	count	first_t	first_v	first_q	last_t	last_v	last_q	min	max	integral	duration
+t1	0.1	0	false	0	2	0	0.0	0	999	369.6	0	0.0	369.6	184615.2	999
+```
+
+A Vortex file costs about 1.6 KB however small, so a tiny file like this one has a large figure per point.
+
+## bench
+
+Measures how many points each codec keeps and the bytes per point on disk, on a synthetic signal or on your own CSV series; see [Getting started](getting-started.md#measure-compression-on-your-data) for reading the output.
+
+```sh
+vajradb-cli bench             # 100,000 points of a noisy sine
+vajradb-cli bench my-tag.csv  # error bounds from 0.1% to 5% of the series' value range
+```
+
+It also checks that every codec stays within its bound on every reading and that lossless storage gives back every value bit for bit, and fails if not.

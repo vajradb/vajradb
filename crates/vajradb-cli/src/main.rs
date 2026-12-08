@@ -1,0 +1,427 @@
+//! `vajradb-cli`: admin and offline tools. Import CSV series into a server or into a new data
+//! directory, export tags as plain `(tag, t, value, quality)` files, inspect a data or summary
+//! file, and run the compression benchmark. The commands are described in the user guide
+//! (docs/user/cli.md).
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use arrow_array::{
+    Array, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray, StringViewArray,
+    UInt32Array,
+};
+use serde::{Deserialize, Serialize};
+use vajradb::archive::Archive;
+use vajradb::catalog::{Catalog, Codec, Settings, check_tag};
+use vajradb::codec::{Point, default_step};
+use vajradb::file::{Format, Result, points_from_csv, write_parquet};
+use vajradb::snapshot::{Quality, Snapshot};
+
+mod bench;
+mod http;
+
+const USAGE: &str = "usage:
+  vajradb-cli import [--server URL | --dir DIR] [--tag TAG] [--codec C] [--dev D] [--step S]
+                     [--batch N] [--format vortex|parquet] FILE...
+  vajradb-cli export [--server URL] [--tag TAG] OUT
+  vajradb-cli inspect FILE
+  vajradb-cli bench [FILE]
+
+  --server  the server's URL (default: http://127.0.0.1:8650)
+  --dir     import into this new data directory instead of a server
+  --tag     the tag (default for import: each file's name without extension; for export:
+            every tag)
+  --codec   swinging_door, pla, deadband or lossless: (re)define the tag before importing;
+            needed with --dir
+  --dev     the error bound (default 0)
+  --step    the grid step (default: the largest power of ten no bigger than dev / 4)
+  --batch   points per write (default 10000)
+  --format  file format of a new data directory (default: vortex)
+  OUT       ends in .csv or .parquet";
+
+const DEFAULT_SERVER: &str = "http://127.0.0.1:8650";
+
+fn main() -> ExitCode {
+    let mut args = std::env::args().skip(1);
+    let command = args.next().unwrap_or_default();
+    let run = |known: &[&str], f: fn(Args) -> Result<()>| {
+        let a = Args::parse(args, known).map_err(|e| format!("{e}\n{USAGE}"))?;
+        f(a)
+    };
+    let result = match command.as_str() {
+        "import" => run(
+            &[
+                "--server", "--dir", "--tag", "--codec", "--dev", "--step", "--batch", "--format",
+            ],
+            import,
+        ),
+        "export" => run(&["--server", "--tag"], export),
+        "inspect" => run(&[], |a| match &a.files[..] {
+            [file] => inspect(file),
+            _ => Err(format!("inspect takes one file\n{USAGE}").into()),
+        }),
+        "bench" => run(&[], |a| match &a.files[..] {
+            [] => bench::run(None),
+            [file] => bench::run(Some(file)),
+            _ => Err(format!("bench takes at most one file\n{USAGE}").into()),
+        }),
+        "-h" | "--help" | "help" => {
+            println!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        _ => {
+            eprintln!("vajradb-cli: unknown command {command:?}\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("vajradb-cli: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// A command's options (`--name value`) and its other arguments.
+struct Args {
+    opts: HashMap<String, String>,
+    files: Vec<String>,
+}
+
+impl Args {
+    /// Splits `args` into options, each of which must be in `known`, and the rest.
+    fn parse(args: impl Iterator<Item = String>, known: &[&str]) -> Result<Args> {
+        let mut a = Args {
+            opts: HashMap::new(),
+            files: Vec::new(),
+        };
+        let mut args = args.into_iter();
+        while let Some(arg) = args.next() {
+            if !arg.starts_with("--") {
+                a.files.push(arg);
+            } else if known.contains(&arg.as_str()) {
+                let value = args.next().ok_or(format!("{arg} needs a value"))?;
+                a.opts.insert(arg, value);
+            } else {
+                return Err(format!("unknown option {arg:?}").into());
+            }
+        }
+        Ok(a)
+    }
+
+    fn get(&self, name: &str) -> Option<&str> {
+        self.opts.get(name).map(String::as_str)
+    }
+
+    /// The option's value parsed, or `default` if it is not given.
+    fn num<T: std::str::FromStr>(&self, name: &str, default: T) -> Result<T>
+    where
+        T::Err: std::fmt::Display,
+    {
+        self.get(name).map_or(Ok(default), |v| {
+            v.parse().map_err(|e| format!("{name}: {e}").into())
+        })
+    }
+
+    fn server(&self) -> Result<http::Server> {
+        http::Server::new(self.get("--server").unwrap_or(DEFAULT_SERVER))
+    }
+}
+
+/// A point as `POST /points` takes it.
+#[derive(Serialize)]
+struct In<'a> {
+    tag: &'a str,
+    t: i64,
+    v: f64,
+}
+
+/// Tag settings as `PUT /tags` takes them and `GET /tags` gives them.
+#[derive(Serialize, Deserialize)]
+struct TagSettings {
+    tag: String,
+    codec: String,
+    dev: f64,
+    step: f64,
+}
+
+/// A point as `GET /recorded` gives it.
+#[derive(Deserialize)]
+struct Out {
+    t: i64,
+    v: Option<f64>,
+    q: Option<Quality>,
+}
+
+fn import(a: Args) -> Result<()> {
+    if a.files.is_empty() {
+        return Err(format!("import needs a CSV file\n{USAGE}").into());
+    }
+    if a.get("--tag").is_some() && a.files.len() > 1 {
+        return Err("--tag needs exactly one file".into());
+    }
+    let settings = match a.get("--codec") {
+        None => None,
+        Some(name) => {
+            let codec = Codec::from_name(name).ok_or_else(|| format!("no codec {name:?}"))?;
+            let dev = a.num("--dev", 0.0)?;
+            let step = match codec {
+                Codec::Lossless => 0.0,
+                _ => a.num("--step", default_step(dev))?,
+            };
+            let s = Settings { codec, dev, step };
+            s.check()?;
+            Some(s)
+        }
+    };
+    let batch = a.num("--batch", 10_000usize)?.max(1);
+    let mut series = Vec::new();
+    for file in &a.files {
+        let tag = match a.get("--tag") {
+            Some(tag) => tag.to_string(),
+            None => Path::new(file)
+                .file_stem()
+                .ok_or_else(|| format!("{file}: no file name"))?
+                .to_string_lossy()
+                .into_owned(),
+        };
+        check_tag(&tag)?;
+        let text = fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
+        let points = points_from_csv(&text).map_err(|e| format!("{file}: {e}"))?;
+        series.push((tag, points));
+    }
+    if let Some(dir) = a.get("--dir") {
+        let settings = settings.ok_or("--dir needs --codec")?;
+        let format = match a.get("--format") {
+            None => Format::Vortex,
+            Some(f) => Format::ALL
+                .into_iter()
+                .find(|x| x.extension() == f)
+                .ok_or(format!("--format: no format {f:?}"))?,
+        };
+        return import_offline(Path::new(dir), settings, format, &series, batch);
+    }
+    if a.get("--format").is_some() {
+        return Err("--format is only for --dir".into());
+    }
+    let server = a.server()?;
+    for (tag, points) in &series {
+        if let Some(s) = settings {
+            let body = TagSettings {
+                tag: tag.clone(),
+                codec: s.codec.name().to_string(),
+                dev: s.dev,
+                step: s.step,
+            };
+            server.send("PUT", "/tags", &serde_json::to_vec(&body)?)?;
+        }
+        for chunk in points.chunks(batch) {
+            let body: Vec<In> = chunk.iter().map(|&(t, v)| In { tag, t, v }).collect();
+            server.send("POST", "/points", &serde_json::to_vec(&body)?)?;
+        }
+        println!("{tag}: {} points", points.len());
+    }
+    Ok(())
+}
+
+/// Writes `series` into a new data directory `dir`, as the server would store them, sealed.
+/// Refuses a directory that exists: a server could be using it, and its files are the
+/// server's alone (see docs/user/cli.md).
+fn import_offline(
+    dir: &Path,
+    settings: Settings,
+    format: Format,
+    series: &[(String, Vec<Point>)],
+    batch: usize,
+) -> Result<()> {
+    if let Some(parent) = dir.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::create_dir(dir).map_err(|e| {
+        format!(
+            "{}: {e}; --dir only creates a new data directory, import into a running server \
+             with --server instead",
+            dir.display()
+        )
+    })?;
+    let mut catalog = Catalog::open(dir)?;
+    for (tag, _) in series {
+        catalog.set(tag, settings)?;
+    }
+    let tags: HashMap<String, Settings> = catalog.tags().map(|(t, s)| (t.to_string(), s)).collect();
+    let mut snapshot = Snapshot::open(&dir.join("snapshot"), move |t| tags.get(t).copied())?;
+    let mut archive = Archive::open(&dir.join("archive"), format)?;
+    for (tag, points) in series {
+        for chunk in points.chunks(batch) {
+            let chunk: Vec<_> = chunk.iter().map(|&p| (tag.as_str(), p, 0)).collect();
+            snapshot.write(&chunk)?;
+        }
+        println!("{tag}: {} points", points.len());
+    }
+    snapshot.seal(|blocks| archive.write(blocks))
+}
+
+fn export(a: Args) -> Result<()> {
+    let [out] = &a.files[..] else {
+        return Err(format!("export takes one output file\n{USAGE}").into());
+    };
+    let server = a.server()?;
+    let tags: Vec<String> = match a.get("--tag") {
+        Some(tag) => vec![tag.to_string()],
+        None => serde_json::from_slice::<Vec<TagSettings>>(&server.send("GET", "/tags", b"")?)?
+            .into_iter()
+            .map(|s| s.tag)
+            .collect(),
+    };
+    let (mut tag, mut t, mut value, mut quality) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    // ponytail: the whole export in memory, each tag in one answer; page by time range once
+    // histories outgrow memory.
+    for name in &tags {
+        let path = format!(
+            "/recorded?tag={}&start={}&end={}",
+            http::encode(name),
+            i64::MIN,
+            i64::MAX
+        );
+        let points: Vec<Out> = serde_json::from_slice(&server.send("GET", &path, b"")?)?;
+        for p in points {
+            let (Some(v), Some(q)) = (p.v, p.q) else {
+                return Err(format!("{name}: no value at {}", p.t).into());
+            };
+            tag.push(name.as_str());
+            t.push(p.t);
+            value.push(v);
+            quality.push(q);
+        }
+    }
+    let bytes = if out.ends_with(".csv") {
+        let mut s = String::from("tag,t,value,quality\n");
+        for i in 0..t.len() {
+            // `{:?}` gives the shortest text that parses back to the same f64.
+            s += &format!(
+                "{},{},{:?},{}\n",
+                csv_field(tag[i]),
+                t[i],
+                value[i],
+                quality[i]
+            );
+        }
+        s.into_bytes()
+    } else if out.ends_with(".parquet") {
+        let batch = RecordBatch::try_from_iter([
+            ("tag", Arc::new(StringArray::from(tag)) as Arc<dyn Array>),
+            ("t", Arc::new(Int64Array::from(t.clone()))),
+            ("value", Arc::new(Float64Array::from(value))),
+            ("quality", Arc::new(UInt32Array::from(quality))),
+        ])?;
+        write_parquet(&batch)?
+    } else {
+        return Err(format!("{out}: the name must end in .csv or .parquet").into());
+    };
+    fs::write(out, bytes).map_err(|e| format!("{out}: {e}"))?;
+    println!("{out}: {} tags, {} points", tags.len(), t.len());
+    Ok(())
+}
+
+/// `s` as a CSV field: quoted, with quotes doubled, if it holds a comma, quote or line break.
+fn csv_field(s: &str) -> String {
+    if s.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
+/// Prints a file's schema and size per row; for an archive data or summary file, also the
+/// summaries and the data file's bytes per point.
+fn inspect(path: &str) -> Result<()> {
+    let (format, stem) = Format::of(path).ok_or(format!(
+        "{path}: not a file VajraDB reads (.vortex or .parquet)"
+    ))?;
+    let ext = format.extension();
+    let read = |p: &str| -> Result<(u64, RecordBatch)> {
+        let bytes = fs::read(p).map_err(|e| format!("{p}: {e}"))?;
+        Ok((bytes.len() as u64, Format::of(p).unwrap().0.read(bytes)?))
+    };
+    let (size, batch) = read(path)?;
+    println!("{path}: {ext}, {} rows, {size} bytes", batch.num_rows());
+    for field in batch.schema().fields() {
+        println!("  {}: {}", field.name(), field.data_type());
+    }
+    let (data, summary) = match stem.strip_suffix(".summary") {
+        Some(data) => (format!("{data}.{ext}"), path.to_string()),
+        None => (path.to_string(), format!("{stem}.summary.{ext}")),
+    };
+    if !Path::new(&summary).exists() {
+        println!(
+            "{:.3} bytes per row",
+            size as f64 / batch.num_rows().max(1) as f64
+        );
+        return Ok(());
+    }
+    let (summary_size, summaries) = read(&summary)?;
+    if let Ok((data_size, points)) = read(&data) {
+        let n = points.num_rows().max(1) as f64;
+        println!(
+            "data file {data}: {} points stored, {:.3} bytes per stored point, {:.3} with its summary",
+            points.num_rows(),
+            data_size as f64 / n,
+            (data_size + summary_size) as f64 / n
+        );
+    }
+    println!("summaries ({summary}):");
+    let names: Vec<_> = summaries
+        .schema()
+        .fields()
+        .iter()
+        .map(|f| f.name().clone())
+        .collect();
+    println!("{}", names.join("\t"));
+    for row in 0..summaries.num_rows() {
+        let cells: Vec<_> = summaries
+            .columns()
+            .iter()
+            .map(|c| cell(c.as_ref(), row))
+            .collect();
+        println!("{}", cells.join("\t"));
+    }
+    Ok(())
+}
+
+/// One value of a column as text, for the column types archive files use.
+fn cell(c: &dyn Array, row: usize) -> String {
+    let any = c.as_any();
+    if c.is_null(row) {
+        "null".into()
+    } else if let Some(a) = any.downcast_ref::<StringArray>() {
+        a.value(row).into()
+    } else if let Some(a) = any.downcast_ref::<StringViewArray>() {
+        a.value(row).into()
+    } else if let Some(a) = any.downcast_ref::<Int64Array>() {
+        a.value(row).to_string()
+    } else if let Some(a) = any.downcast_ref::<UInt32Array>() {
+        a.value(row).to_string()
+    } else if let Some(a) = any.downcast_ref::<Float64Array>() {
+        format!("{:?}", a.value(row))
+    } else if let Some(a) = any.downcast_ref::<BooleanArray>() {
+        a.value(row).to_string()
+    } else {
+        format!("({})", c.data_type())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn csv_fields_and_query_values_are_escaped() {
+        assert_eq!(csv_field("plant/TI-1"), "plant/TI-1");
+        assert_eq!(csv_field("a,b \"c\""), "\"a,b \"\"c\"\"\"");
+        assert_eq!(http::encode("a/b c,d~"), "a%2Fb%20c%2Cd~");
+    }
+}

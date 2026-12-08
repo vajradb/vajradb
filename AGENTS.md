@@ -4,7 +4,7 @@ Instructions for coding agents working in this repository. Humans: see [CONTRIBU
 
 ## Project
 
-VajraDB is an open-source time-series historian for industrial data, written in Rust (2024 edition) under Apache 2.0. It stores one series per tag and compresses it to a guaranteed per-tag error. It is early: the library's `codec`, `file`, `catalog`, `snapshot`, `archive` and `query` modules, the `vajradb-server` binary, the `vajradb-connect` library and the `vajradb-mqtt` connector exist.
+VajraDB is an open-source time-series historian for industrial data, written in Rust (2024 edition) under Apache 2.0. It stores one series per tag and compresses it to a guaranteed per-tag error. It is early: the library's `codec`, `file`, `catalog`, `snapshot`, `archive` and `query` modules, the `vajradb-server` binary, the `vajradb-connect` library, the `vajradb-mqtt` connector and the `vajradb-cli` tool exist.
 
 Read before changing anything non-trivial:
 - [docs/design.md](docs/design.md): where the design is heading (data model, storage, queries, connectors, prior art).
@@ -23,8 +23,8 @@ Read before changing anything non-trivial:
 - `crates/vajradb-server`: the historian binary. `src/main.rs`: options, opening catalog, snapshot and archive, sealing every `--seal-every` seconds and on SIGTERM/Ctrl-C. `src/api.rs`: the HTTP/JSON API (axum): `/tags`, `/points`, `/snapshot`, `/recorded`, `/interpolated`, `/plot`, `/time-weighted`. `tests/restart.rs` runs the binary, kills and restarts it.
 - `crates/vajradb-connect`: shared by the connectors: `Client`, which sends batches of `Reading`s to the server (`POST /points`) and reads its catalog (`GET /tags`), over ureq. Store-and-forward buffering goes here next.
 - `crates/vajradb-mqtt`: the MQTT connector (rumqttc). `src/uns.rs`: plain topic JSON payloads; `src/sparkplug.rs`: Sparkplug B messages (prost structs written from the published schema, no build step) and the `Decoder`, which keeps aliases from births and marks deaths Bad; `src/main.rs`: options, subscribing, and the sender thread that batches, drops tags not in the catalog and retries. `tests/connector.rs` runs an embedded broker (rumqttd), the server binary and the connector, and publishes in both styles.
-- `crates/vajradb/examples/ratio.rs`: points kept and bytes per point at each error bound, on a synthetic signal or a CSV file.
-- `scripts/public-datasets.sh`: downloads the public datasets (cached in `target/datasets`) and runs the ratio example on each.
+- `crates/vajradb-cli`: the command-line tool, arguments parsed by hand. `src/main.rs`: `import` (CSV into a server over HTTP, or into a new data directory offline), `export` (every tag or one, through a server, as plain `(tag, t, value, quality)` CSV or Parquet), `inspect` (a file's schema, summaries, bytes per point). `src/bench.rs`: `bench`, points kept and bytes per point at each error bound, on a synthetic signal or a CSV file. `src/http.rs`: the HTTP client (ureq) for talking to a server. `tests/cli.rs` runs it against the server binary.
+- `scripts/public-datasets.sh`: downloads the public datasets (cached in `target/datasets`) and runs the benchmark on each.
 - `book.toml`, `docs/SUMMARY.md`: the docs as an mdBook, published to vajradb.github.io/vajradb/ by `.github/workflows/docs.yml` together with `assets/` (the landing site at vajradb.github.io loads the logo from there). A new page in `docs/` goes in `SUMMARY.md`.
 - `docs/`: an mdBook (`book.toml` at the root, `docs/SUMMARY.md` lists the chapters): the user guide in `docs/user/`, and the design and compression docs; `docs/design.md` describes the crates planned around the core library (Deployment) and the subsystems inside the server (Internals). `assets/`: logos (generated SVGs, PNGs rendered with `rsvg-convert`).
 
@@ -33,7 +33,7 @@ Read before changing anything non-trivial:
 ```sh
 cargo build
 cargo test
-cargo run --release --example ratio
+cargo run --release -p vajradb-cli -- bench
 ```
 
 Before every commit, run what CI runs; all three must pass:
@@ -46,7 +46,7 @@ cargo test
 
 ## Rules
 
-- **The error bound is the product.** Any change to a codec must keep every reconstructed value within `dev` of its input. Extend the bound tests in `crates/vajradb/src/codec.rs` (all steps: 0, the default, 2 × `dev`) rather than weakening them, and report `cargo run --release --example ratio` before and after.
+- **The error bound is the product.** Any change to a codec must keep every reconstructed value within `dev` of its input. Extend the bound tests in `crates/vajradb/src/codec.rs` (all steps: 0, the default, 2 × `dev`) rather than weakening them, and report `cargo run --release -p vajradb-cli -- bench` before and after.
 - **Keep the file format replaceable.** Only `crates/vajradb/src/file.rs` may call Vortex or Parquet APIs; other modules work with Arrow record batches. Don't make a query depend on a format-specific feature without an Arrow fallback. See "The file format is an implementation detail" in docs/design.md.
 - **Keep it simple.** No abstraction until a second use needs it. No new dependency for what a few lines can do; a dependency that a design decision calls for (for example Vortex or Parquet, see docs/design.md) is fine.
 - **Document guarantees.** Public items say what they guarantee and when they panic.

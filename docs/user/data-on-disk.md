@@ -40,6 +40,6 @@ Files are never modified after they are written, which makes backup a matter of 
 
 ## Reading the files with DuckDB
 
-The [design](../design.md#storage) chapter gives a DuckDB view, `points`, that joins each data file with its summary and returns plain `(tag, t, value, quality)`. It reads Vortex files; for Parquet files use `read_parquet` with the same globs ending in `.parquet`. It has not been tested against DuckDB yet, and it cannot decode lossless blocks stored as raw bits. The planned `vajradb-cli export` command will write any tag as plain Parquet or CSV with no such gap.
+The [design](../design.md#storage) chapter gives a DuckDB view, `points`, that joins each data file with its summary and returns plain `(tag, t, value, quality)`. It reads Vortex files; for Parquet files use `read_parquet` with the same globs ending in `.parquet`. It has not been tested against DuckDB yet, it cannot decode lossless blocks stored as raw bits, and it leaves late readings out. [`vajradb-cli export`](cli.md#export) writes every tag, or one, as plain `(tag, t, value, quality)` Parquet or CSV with no such gaps: values decoded exactly and late readings merged in, as the server reads them.
 
 The file format is an implementation detail: VajraDB may change formats in the future, keeping old files readable. For anything long-lived, prefer the server's query API or the export command over reading the files directly.

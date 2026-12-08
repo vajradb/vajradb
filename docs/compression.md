@@ -36,7 +36,7 @@ The tests check the bound for both codecs at steps of 0, the default and 2 × `d
 
 ## Current numbers
 
-`cargo run --release --example ratio` compresses 100,000 points of a noisy sine (noise ±0.1) at the default step. Bytes per point is the file size over the number of **input** points, so it compares directly with lossless figures such as Gorilla's ~1.37 bytes per point.
+`cargo run --release -p vajradb-cli -- bench` compresses 100,000 points of a noisy sine (noise ±0.1) at the default step. Bytes per point is the file size over the number of **input** points, so it compares directly with lossless figures such as Gorilla's ~1.37 bytes per point.
 
 | dev | step | swinging door | B/pt | pla | B/pt | deadband | B/pt | Parquet B/pt (door) |
 |---|---|---|---|---|---|---|---|---|
@@ -97,7 +97,7 @@ Values stored without a grid (step 0, as for lossless tags) are kept exactly. `f
 | MoteStrain | 13 | 3.632 | 3.427 |
 | WindSpeed, WindDirection, 2-decimal sensor series | 2 | 0.955, 1.604, 0.683 | 0.955, 1.603, 0.682 |
 
-Vortex's own decimal float encoder, ALP, does worse on this data: with Pco for floats excluded so that ALP is chosen, Pressure is 0.398 and Lightning 4.185. The ratio example checks the round trip bit for bit on every file it reads.
+Vortex's own decimal float encoder, ALP, does worse on this data: with Pco for floats excluded so that ALP is chosen, Pressure is 0.398 and Lightning 4.185. The benchmark checks the round trip bit for bit on every file it reads.
 
 ## Decisions
 

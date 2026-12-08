@@ -3300,6 +3300,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "vajradb-cli"
+version = "0.0.0"
+dependencies = [
+ "arrow-array",
+ "serde",
+ "serde_json",
+ "ureq",
+ "vajradb",
+]
+
+[[package]]
 name = "vajradb-connect"
 version = "0.0.0"
 dependencies = [

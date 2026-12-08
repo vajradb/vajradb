@@ -17,13 +17,13 @@ An open-source time-series historian for industrial data: sensors, PLCs and plan
 
 ## Layout
 
-A Cargo workspace with every crate under `crates/`: the `vajradb` core library and `vajradb-server`, the historian server (HTTP ingest and queries, sealing periodically and on shutdown); `vajradb-connect`, the client connectors use to send to the server; and `vajradb-mqtt`, the MQTT connector (Unified Namespace topics and Sparkplug B). The OPC UA connector and a command-line tool follow as their own crates (see Deployment in the design).
+A Cargo workspace with every crate under `crates/`: the `vajradb` core library; `vajradb-server`, the historian server (HTTP ingest and queries, sealing periodically and on shutdown); `vajradb-connect`, the client connectors use to send to the server; `vajradb-mqtt`, the MQTT connector (Unified Namespace topics and Sparkplug B); and `vajradb-cli`, the command-line tool (CSV import, export to plain Parquet or CSV, inspecting files, the compression benchmark). The OPC UA connector follows as its own crate (see Deployment in the design).
 
 The library's modules (`crates/vajradb/src`):
 
 | Module | What it does |
 |---|---|
-| `codec` | Error-bounded compression. Today: swinging door and `pla` (segments that need not connect) for continuous tags and deadband for step tags, all snapping to a per-tag grid, and an example that measures how many points they keep (`cargo run --example ratio`) |
+| `codec` | Error-bounded compression. Today: swinging door and `pla` (segments that need not connect) for continuous tags and deadband for step tags, all snapping to a per-tag grid, and a benchmark that measures how many points they keep (`cargo run -p vajradb-cli -- bench`) |
 | `file` | Kept points as Arrow record batches, written to and read from Vortex and Parquet files; lossless values come back bit for bit |
 | `catalog` | The tags and their settings (codec, error bound, step), in a text file that survives restarts |
 | `snapshot` | Each tag's current value and unsealed points with their quality, behind a write-ahead log that survives a crash, compressed as they arrive and sealed into blocks for the archive |
@@ -34,7 +34,7 @@ The library's modules (`crates/vajradb/src`):
 
 The docs are an [mdBook](https://rust-lang.github.io/mdBook/) built from `docs/` (`mdbook serve` to read them locally).
 
-- [User guide](docs/introduction.md): getting started, running the server, the MQTT connector, tags and compression, quality codes, data on disk
+- [User guide](docs/introduction.md): getting started, running the server, the MQTT connector, the command-line tool, tags and compression, quality codes, data on disk
 - [Design](docs/design.md): data model, storage, queries, deployment, internal subsystems and scope
 - [Compression](docs/compression.md): the codecs and their error bound, numbers on public datasets, lossless storage, quality codes and open questions
 
@@ -43,10 +43,10 @@ The docs are an [mdBook](https://rust-lang.github.io/mdBook/) built from `docs/`
 ```sh
 cargo test
 cargo run --release -p vajradb-server            # the historian, on 127.0.0.1:8650
-cargo run --release -p vajradb-mqtt              # the MQTT connector: broker 127.0.0.1:1883 to that server
-cargo run --release --example ratio              # synthetic signal
-cargo run --release --example ratio -- data.csv  # your own series: `timestamp,value` or `value` per line
-scripts/public-datasets.sh                       # the public datasets in docs/compression.md
+cargo run --release -p vajradb-mqtt                   # the MQTT connector: broker 127.0.0.1:1883 to that server
+cargo run --release -p vajradb-cli -- bench           # compression benchmark, synthetic signal
+cargo run --release -p vajradb-cli -- bench data.csv  # your own series: `timestamp,value` or `value` per line
+scripts/public-datasets.sh                            # the public datasets in docs/compression.md
 ```
 
 ## License

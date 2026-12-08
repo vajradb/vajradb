@@ -14,7 +14,7 @@ By taking part you agree to follow the [Code of Conduct](CODE_OF_CONDUCT.md). To
 
 - **Small fixes** (typos, docs, obvious bugs): open a pull request directly.
 - **Anything larger** (a new codec, a format change, a new dependency, a public API change): open an issue first so the approach can be agreed before you spend time on it.
-- **Compression changes** must keep the error bound. Add or extend a test that checks it, and report the ratio before and after (`cargo run --release --example ratio`).
+- **Compression changes** must keep the error bound. Add or extend a test that checks it, and report the ratio before and after (`cargo run --release -p vajradb-cli -- bench`).
 
 ## Development
 
@@ -23,7 +23,7 @@ You need a recent stable Rust toolchain ([rustup](https://rustup.rs)). The code 
 ```sh
 cargo build
 cargo test
-cargo run --release --example ratio
+cargo run --release -p vajradb-cli -- bench
 ```
 
 Before opening a pull request, run what CI runs:

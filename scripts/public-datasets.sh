@@ -14,13 +14,13 @@ url=https://raw.githubusercontent.com/xkitsios/Sim-Piece/$commit/src/test/resour
 dir=target/datasets
 [ $# -gt 0 ] || set -- Cricket FaceFour Lightning MoteStrain Wafer WindSpeed WindDirection Pressure
 
-cargo build --quiet --release --example ratio
+cargo build --quiet --release -p vajradb-cli
 mkdir -p "$dir"
 for name in "$@"; do
     if [ ! -f "$dir/$name.csv" ]; then
         curl -fsSL "$url/$name.csv.gz" | gunzip > "$dir/$name.csv.part"
         mv "$dir/$name.csv.part" "$dir/$name.csv"
     fi
-    target/release/examples/ratio "$dir/$name.csv"
+    "${CARGO_TARGET_DIR:-target}/release/vajradb-cli" bench "$dir/$name.csv"
     echo
 done

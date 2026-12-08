@@ -54,7 +54,7 @@ Results are reported as **bytes per point at a stated error bound**, on public b
     ON s.tag = d.tag AND d.t BETWEEN s.first_t AND s.last_t;
   ```
 
-  The arithmetic is the decoder's own, so values come out bit for bit. The one gap is a lossless block with no short decimal form, stored as raw bits, which plain SQL cannot turn back into a double; `vajradb-cli export` writes plain `(tag, t, value, quality)` Parquet or CSV with no such gap. Storing a decoding factor per row instead was rejected: `v × 10^-d` is not bit-exact and raw bits have no factor, and the server, the main way to query, decodes through the summaries anyway.
+  The arithmetic is the decoder's own, so values come out bit for bit. The one gap is a lossless block with no short decimal form, stored as raw bits, which plain SQL cannot turn back into a double; `vajradb-cli export` writes plain `(tag, t, value, quality)` Parquet or CSV with no such gap, late points merged in, by reading through the server (see Deployment). Storing a decoding factor per row instead was rejected: `v × 10^-d` is not bit-exact and raw bits have no factor, and the server, the main way to query, decodes through the summaries anyway.
 - A B+ tree only for the tag-name index.
 
 ## Queries
@@ -99,15 +99,16 @@ VajraDB ships as separate binaries over one shared core library, each doing one 
 | `vajradb-connect` | library | Shared by connectors: the store-and-forward buffer and the client that sends to the server |
 | `vajradb-mqtt` | binary | Connector for Unified Namespace topics and Sparkplug B |
 | `vajradb-opcua` | binary | Connector for OPC UA, keeping its protocol stack out of the other binaries |
-| `vajradb-cli` | binary | Admin and offline tools: CSV import, inspecting files, benchmarks |
+| `vajradb-cli` | binary | Admin and offline tools: CSV import, export to plain files, inspecting files, benchmarks |
 
 - **One binary per protocol**, not one connector with protocols switched on by features: simpler to deploy and to reason about.
 - **Services, not apps.** The server and connectors run unattended as systemd or Windows services, on Linux and Windows, x86 and ARM, as single static executables with nothing else to install.
 - **Query interfaces, in order:** an HTTP/JSON API for the historian queries above (enough for trends and Grafana), then SQL over Arrow Flight SQL through DataFusion for Python, BI tools and JDBC/ODBC clients. Sealed files stay readable by DuckDB, Polars and DataFusion without the server.
 - **HTTP, not GraphQL or WebSockets.** Ingest and the historian queries are each one request and one answer, which plain HTTP/JSON (axum, on the tokio runtime Flight SQL needs anyway) serves and every client speaks. GraphQL's field selection buys nothing for fixed-shape answers of numeric arrays and adds a schema layer; ad-hoc queries go to SQL instead. Live subscriptions (`updates`) are the one case for a push channel, and will use WebSockets or server-sent events. JSON is parsed with exact float rounding, so lossless tags keep every bit.
+- **The command-line tool never shares a data directory with a server.** The directory's files belong to the one process that has it open: opening the snapshot truncates a torn log tail and opening the archive removes files left by a crash, so even a read is a write, and there is no lock to tell whether a server has it. So `vajradb-cli export` reads through a running server's HTTP API (`/tags`, then `/recorded` over all time per tag), which decodes exactly and merges late points as every query does; JSON floats are printed shortest and parsed exactly, so lossless values keep every bit. `import` sends batches to a server the same way, or with `--dir` writes a data directory offline through the library's catalog, snapshot and archive, sealed at the end; it only creates a new directory (refusing one that exists), so no server can be using it. A server is then started on it. Backfilling an existing directory goes through its server. A lock file the server holds would let offline commands work on stopped directories; it is not needed yet.
 - **Embedded use later.** Because the core is a library, an in-process mode (a Rust crate, then Python bindings) can follow; it does not lead, since a historian's first job is to keep collecting unattended.
 - **Not planned:** Postgres wire compatibility, clustering and replication, a GUI. Any of them can come later on the same core.
-- **When:** a crate exists only once it has code. The repository is a Cargo workspace with every crate under `crates/` (today `vajradb` and `vajradb-server`), sharing package fields and dependency versions from the root `Cargo.toml`. Library modules stay flat files until one gains a second part (`codec/` once more codecs arrive, say).
+- **When:** a crate exists only once it has code. The repository is a Cargo workspace with every crate under `crates/` (today `vajradb`, `vajradb-server`, `vajradb-connect`, `vajradb-mqtt` and `vajradb-cli`), sharing package fields and dependency versions from the root `Cargo.toml`. Library modules stay flat files until one gains a second part (`codec/` once more codecs arrive, say).
 
 ## Internals
 

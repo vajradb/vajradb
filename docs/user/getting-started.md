@@ -1,6 +1,6 @@
 # Getting started
 
-VajraDB has no installer or release yet. You can build it, run the historian server, and measure how small it stores your own data.
+VajraDB has no installer or release yet. You can build it, run the historian server, and measure how small it stores your own data with the [command-line tool](cli.md).
 
 ## Build
 
@@ -25,7 +25,7 @@ See [Running the server](server.md) for adding tags, writing readings and queryi
 Export one tag's history to a CSV file with one reading per line, either `timestamp,value` (integer timestamps, in any unit, strictly increasing) or just `value`. A header line is skipped, and commas, semicolons or tabs all work as separators.
 
 ```sh
-cargo run --release --example ratio -- my-tag.csv
+cargo run --release -p vajradb-cli -- bench my-tag.csv
 ```
 
 The output lists, for error bounds from 0.1% to 5% of the series' value range, how many points each codec keeps and the size on disk in bytes per input point:

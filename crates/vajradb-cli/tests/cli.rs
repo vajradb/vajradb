@@ -1,0 +1,365 @@
+//! Runs `vajradb-cli` against the server binary: imports CSV series, reads them back through
+//! the server, exports every tag and checks the export bit for bit; imports into a new data
+//! directory offline; inspects archive files; runs the benchmark on a CSV.
+//!
+//! Needs `vajradb-server` built next to `vajradb-cli`, as `cargo test` at the workspace root
+//! does (its own tests need it).
+#![cfg(unix)]
+
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+
+use arrow_array::{Float64Array, Int64Array, StringArray, UInt32Array};
+use serde_json::{Value, json};
+use vajradb::codec::interpolate;
+
+struct Server {
+    child: Child,
+    addr: String,
+}
+
+impl Server {
+    fn start(dir: &Path) -> Server {
+        let exe = Path::new(env!("CARGO_BIN_EXE_vajradb-cli"))
+            .with_file_name(format!("vajradb-server{}", std::env::consts::EXE_SUFFIX));
+        assert!(
+            exe.exists(),
+            "{} missing: run `cargo build -p vajradb-server` first",
+            exe.display()
+        );
+        let mut child = Command::new(exe)
+            .args(["--dir", dir.to_str().unwrap(), "--listen", "127.0.0.1:0"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let addr = line.trim().strip_prefix("listening on ").unwrap().into();
+        Server { child, addr }
+    }
+
+    fn url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    fn send(&self, method: &str, path: &str, body: &str) -> String {
+        let mut s = TcpStream::connect(&self.addr).unwrap();
+        write!(
+            s,
+            "{method} {path} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            self.addr,
+            body.len()
+        )
+        .unwrap();
+        let mut answer = String::new();
+        s.read_to_string(&mut answer).unwrap();
+        let (head, body) = answer.split_once("\r\n\r\n").unwrap();
+        assert!(head[9..12].starts_with('2'), "{method} {path}: {answer}");
+        body.to_string()
+    }
+
+    /// Stops it with SIGTERM, which seals, and waits for a clean exit.
+    fn stop(mut self) {
+        let pid = self.child.id().to_string();
+        assert!(
+            Command::new("kill")
+                .args(["-TERM", &pid])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(self.child.wait().unwrap().success());
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Runs the CLI; returns whether it succeeded, and its output and errors.
+fn cli(args: &[&str]) -> (bool, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_vajradb-cli"))
+        .args(args)
+        .output()
+        .unwrap();
+    let text =
+        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    (out.status.success(), text)
+}
+
+fn ok(args: &[&str]) -> String {
+    let (success, text) = cli(args);
+    assert!(success, "{args:?}: {text}");
+    text
+}
+
+fn temp_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("vajradb-cli-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Writes `points` as a CSV file with a header, and returns its path.
+fn csv(dir: &Path, name: &str, points: &[(i64, f64)]) -> String {
+    let mut text = String::from("time,value\n");
+    for (t, v) in points {
+        text += &format!("{t},{v:?}\n");
+    }
+    let path = dir.join(name);
+    std::fs::write(&path, text).unwrap();
+    path.to_str().unwrap().to_string()
+}
+
+/// (tag, t, value bits, quality) rows of an exported CSV file.
+fn read_csv(path: &Path) -> Vec<(String, i64, u64, u32)> {
+    let text = std::fs::read_to_string(path).unwrap();
+    let mut lines = text.lines();
+    assert_eq!(lines.next(), Some("tag,t,value,quality"));
+    lines
+        .map(|line| {
+            let (tag, rest) = match line.strip_prefix('"') {
+                Some(quoted) => {
+                    let (tag, rest) = quoted.split_once("\",").unwrap();
+                    (tag.replace("\"\"", "\""), rest)
+                }
+                None => {
+                    let (tag, rest) = line.split_once(',').unwrap();
+                    (tag.to_string(), rest)
+                }
+            };
+            let f: Vec<&str> = rest.split(',').collect();
+            let v: f64 = f[1].parse().unwrap();
+            (
+                tag,
+                f[0].parse().unwrap(),
+                v.to_bits(),
+                f[2].parse().unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// The same rows from an exported Parquet file.
+fn read_parquet(path: &Path) -> Vec<(String, i64, u64, u32)> {
+    let batch = vajradb::file::read_parquet(std::fs::read(path).unwrap()).unwrap();
+    let col = |name| batch.column_by_name(name).unwrap().as_any();
+    let tag = col("tag").downcast_ref::<StringArray>().unwrap();
+    let t = col("t").downcast_ref::<Int64Array>().unwrap();
+    let v = col("value").downcast_ref::<Float64Array>().unwrap();
+    let q = col("quality").downcast_ref::<UInt32Array>().unwrap();
+    (0..batch.num_rows())
+        .map(|i| {
+            let tag = tag.value(i).to_string();
+            (tag, t.value(i), v.value(i).to_bits(), q.value(i))
+        })
+        .collect()
+}
+
+// A tag name that needs quoting in CSV and escaping in a URL.
+const DOOR: &str = "plant/area 1,TI-101";
+const EXACT: &str = "plant/area1/FQ-200";
+const DEV: f64 = 0.5;
+
+fn reading(t: i64) -> f64 {
+    10.0 * (t as f64 / 100.0).sin() + 0.3 * ((t * 7919) % 13) as f64 / 13.0
+}
+
+#[test]
+fn imports_read_back_through_the_server_and_export_bit_for_bit() {
+    let dir = temp_dir("server");
+    let data = dir.join("data");
+    let door: Vec<_> = (0..3000).map(|t| (t, reading(t))).collect();
+    // The lossless tag's first block has short decimals; its second has none (0.1 * t and
+    // -0.0), so it is stored as raw bits.
+    let decimal: Vec<_> = (0..1000).map(|t| (t, t as f64 / 100.0)).collect();
+    let raw: Vec<_> = (1000..2000)
+        .map(|t| (t, if t == 1500 { -0.0 } else { t as f64 * 0.1 }))
+        .collect();
+    let late: Vec<_> = (200..210).map(|t| (t, t as f64 * 0.1 + 1.0)).collect();
+    let files = [
+        csv(&dir, "door.csv", &door),
+        csv(&dir, "decimal.csv", &decimal),
+        csv(&dir, "raw.csv", &raw),
+        csv(&dir, "late.csv", &late),
+    ];
+
+    let server = Server::start(&data);
+    let url = server.url();
+    let import = |tag: &str, file: &str, codec: &[&str]| {
+        let mut args = vec!["import", "--server", &url, "--tag", tag, "--batch", "700"];
+        args.extend(codec);
+        args.push(file);
+        ok(&args)
+    };
+    import(
+        DOOR,
+        &files[0],
+        &["--codec", "swinging_door", "--dev", "0.5"],
+    );
+    import(EXACT, &files[1], &["--codec", "lossless"]);
+    // Read back through the server: within the bound, and exactly.
+    let path = format!(
+        "/interpolated?tag={}&start=0&end=2999&interval=1",
+        DOOR.replace('/', "%2F")
+            .replace(' ', "%20")
+            .replace(',', "%2C")
+    );
+    let values: Vec<Value> = serde_json::from_str(&server.send("GET", &path, "")).unwrap();
+    assert_eq!(values.len(), 3000);
+    for (t, p) in values.iter().enumerate() {
+        let v = p["v"].as_f64().unwrap();
+        assert!((v - reading(t as i64)).abs() <= DEV + 1e-9, "t {t}: {v}");
+    }
+    let path = "/recorded?tag=plant%2Farea1%2FFQ-200&start=0&end=999";
+    let recorded: Vec<Value> = serde_json::from_str(&server.send("GET", path, "")).unwrap();
+    let back: Vec<_> = recorded
+        .iter()
+        .map(|p| (p["t"].as_i64().unwrap(), p["v"].as_f64().unwrap()))
+        .collect();
+    assert_eq!(back, decimal);
+    server.stop(); // seals the decimal block
+
+    let server = Server::start(&data);
+    let url = server.url();
+    let import = |file: &str| ok(&["import", "--server", &url, "--tag", EXACT, file]);
+    import(&files[2]); // the tag exists: no --codec needed
+    import(&files[3]); // late: older than the tag's current value
+    server.stop(); // seals the raw-bits block and the late file
+
+    // Unsealed points too: on-time ones with a quality, and a late one that replaces a
+    // sealed late point.
+    let server = Server::start(&data);
+    let mut unsealed: Vec<Value> = (2000..2010)
+        .map(|t| json!({"tag": EXACT, "t": t, "v": t as f64 * 0.3, "q": 0x4000_0000u32}))
+        .collect();
+    unsealed.push(json!({"tag": EXACT, "t": 205, "v": 0.1 + 0.2}));
+    server.send("POST", "/points", &Value::from(unsealed).to_string());
+
+    let mut exact: BTreeMap<i64, (u64, u32)> = BTreeMap::new();
+    for &(t, v) in decimal.iter().chain(&raw).chain(&late) {
+        exact.insert(t, (v.to_bits(), 0));
+    }
+    for t in 2000..2010 {
+        exact.insert(t, ((t as f64 * 0.3).to_bits(), 0x4000_0000));
+    }
+    exact.insert(205, ((0.1 + 0.2f64).to_bits(), 0));
+
+    let url = server.url();
+    for name in ["all.csv", "all.parquet"] {
+        let out = dir.join(name);
+        ok(&["export", "--server", &url, out.to_str().unwrap()]);
+        let rows = if name.ends_with(".csv") {
+            read_csv(&out)
+        } else {
+            read_parquet(&out)
+        };
+        // Every tag, in name order: the lossless one bit for bit.
+        let got: BTreeMap<i64, (u64, u32)> = rows
+            .iter()
+            .filter(|r| r.0 == EXACT)
+            .map(|r| (r.1, (r.2, r.3)))
+            .collect();
+        assert_eq!(got, exact, "{name}");
+        assert_eq!(rows.iter().filter(|r| r.0 == EXACT).count(), exact.len());
+        // The bounded one as stored, so within its bound at every reading.
+        let kept: Vec<_> = rows
+            .iter()
+            .filter(|r| r.0 == DOOR)
+            .map(|r| (r.1, f64::from_bits(r.2)))
+            .collect();
+        assert!(kept.len() < door.len() / 10, "{name}: {} kept", kept.len());
+        for &(t, v) in &door {
+            assert!(
+                (interpolate(&kept, t) - v).abs() <= DEV + 1e-9,
+                "{name}: t {t}"
+            );
+        }
+        assert_eq!(rows.len(), kept.len() + exact.len());
+    }
+    // One tag only.
+    let out = dir.join("one.csv");
+    ok(&[
+        "export",
+        "--server",
+        &url,
+        "--tag",
+        EXACT,
+        out.to_str().unwrap(),
+    ]);
+    assert_eq!(read_csv(&out).len(), exact.len());
+    // An unknown tag is the server's error, reported.
+    let (success, text) = cli(&["export", "--server", &url, "--tag", "nope", "x.csv"]);
+    assert!(!success && text.contains("404"), "{text}");
+    server.stop();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn offline_import_makes_a_data_directory_the_server_reads() {
+    let dir = temp_dir("offline");
+    let data = dir.join("data");
+    let points: Vec<_> = (0..500).map(|t| (t * 10, t as f64 * 0.1)).collect();
+    let file = csv(&dir, "FQ-7.csv", &points); // tag from the file name
+    let d = data.to_str().unwrap();
+    ok(&["import", "--dir", d, "--codec", "lossless", &file]);
+    // Never into a directory that exists: a server could be using it.
+    let (success, text) = cli(&["import", "--dir", d, "--codec", "lossless", &file]);
+    assert!(!success && text.contains("new data directory"), "{text}");
+
+    // Inspect the sealed data file and its summary.
+    let archive = data.join("archive");
+    let mut names: Vec<_> = std::fs::read_dir(&archive)
+        .unwrap()
+        .map(|e| e.unwrap().path().to_str().unwrap().to_string())
+        .collect();
+    names.sort();
+    assert_eq!(names.len(), 2, "{names:?}");
+    for name in &names {
+        let text = ok(&["inspect", name]);
+        for want in [
+            "  tag: Utf8",
+            "500 points stored",
+            "bytes per stored point",
+            "FQ-7\t0.0\t-1\t",
+        ] {
+            assert!(text.contains(want), "{name}: no {want:?} in\n{text}");
+        }
+    }
+
+    let server = Server::start(&data);
+    let out = dir.join("out.csv");
+    ok(&["export", "--server", &server.url(), out.to_str().unwrap()]);
+    let want: Vec<_> = points
+        .iter()
+        .map(|&(t, v)| ("FQ-7".to_string(), t, v.to_bits(), 0))
+        .collect();
+    assert_eq!(read_csv(&out), want);
+    server.stop();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn bench_runs_on_a_csv() {
+    let dir = temp_dir("bench");
+    let points: Vec<_> = (0..2000).map(|t| (t, reading(t))).collect();
+    let text = ok(&["bench", &csv(&dir, "s.csv", &points)]);
+    assert!(
+        text.contains("2000 points") && text.contains("lossless"),
+        "{text}"
+    );
+    // Title, header, lossless, five bounds, a blank line and the legend.
+    assert_eq!(text.lines().count(), 10, "{text}");
+    let (success, _) = cli(&["bench", "/no/such/file.csv"]);
+    assert!(!success);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
