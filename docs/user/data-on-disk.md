@@ -16,6 +16,8 @@ data/
 
 One process at a time opens a data directory: the server while it runs, or `vajradb-cli import --dir` / `export --dir` while the server is stopped. It holds a lock on the `lock` file, which the operating system releases when the process ends, however it ends; a second process exits with an error naming the directory. Deleting the `lock` file does not unlock it, and it never needs deleting.
 
+A data directory written by VajraDB 0.1 or later opens in every later release as it is, with no migration step. Going back to an older release after a newer one has written to the directory is not supported, so back it up before upgrading if you might (see [Versioning](../design.md#versioning)).
+
 ## The time unit
 
 `time_unit` holds the unit of every timestamp in the directory, as one word and a newline: `s`, `ms`, `us` or `ns` (whole seconds, milliseconds, microseconds or nanoseconds since the Unix epoch). It is written once, when the directory is created, and never changes. A directory without it, made by a version from before units were recorded, is in milliseconds; the file is added the first time such a directory is opened. Do not edit it: changing it does not convert the stored times, it only misreads them (see [Time unit](server.md#time-unit)).

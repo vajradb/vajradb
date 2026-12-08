@@ -18,7 +18,7 @@ By taking part you agree to follow the [Code of Conduct](CODE_OF_CONDUCT.md). To
 
 ## Development
 
-You need a recent stable Rust toolchain ([rustup](https://rustup.rs)). The code is a Cargo workspace (2024 edition) with every crate under `crates/` (see Layout in the [README](README.md)). Dependency versions are set once, in the root `Cargo.toml`; a crate lists what it uses with `workspace = true`. Commands below run from the root and cover every crate.
+You need a recent stable Rust toolchain ([rustup](https://rustup.rs)), a C compiler and libclang (`libclang-dev` on Debian and Ubuntu, `clang-devel` on Fedora): a Vortex dependency generates bindings at build time. The code is a Cargo workspace (2024 edition) with every crate under `crates/` (see Layout in the [README](README.md)). Dependency versions are set once, in the root `Cargo.toml`; a crate lists what it uses with `workspace = true`. Commands below run from the root and cover every crate.
 
 ```sh
 cargo build
@@ -53,7 +53,7 @@ or `make check`, which runs the same three. The [Makefile](Makefile) has shortcu
 
 ## Cutting a release
 
-Maintainers release from `main`; pushing a version tag does the rest (`.github/workflows/release.yml`).
+Maintainers release from `main`; pushing a version tag does the rest (`.github/workflows/release.yml`). Choose the version by the [versioning policy](docs/design.md#versioning): from 0.1, a release that breaks the binaries' options, the HTTP API or the data directory raises the minor version while it is 0.x, any other the patch version. Every change users would notice goes under `## [Unreleased]` in [CHANGELOG.md](CHANGELOG.md) as it lands.
 
 1. Set the new version in the root `Cargo.toml` (`[workspace.package] version`), and run `cargo build` so `Cargo.lock` follows.
 2. In `CHANGELOG.md`, rename `## [Unreleased]` to `## [X.Y.Z] - YYYY-MM-DD` (today's date) start a new empty `## [Unreleased]` above it, and add the version's link at the bottom (`[X.Y.Z]: https://github.com/vajradb/vajradb/releases/tag/vX.Y.Z`).

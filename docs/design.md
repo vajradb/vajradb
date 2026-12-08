@@ -169,6 +169,14 @@ Points flow from `api` to `snapshot`, which logs them, updates the current value
 - **Other subsystems such historians have are not needed.** Logging replaces the message log; sealed files are immutable, so backup is copying files; totalizers, batch and licensing are out of scope.
 - **Codecs run streaming.** As in established historians, compression happens in the snapshot, one point at a time, so each codec is streaming: per-tag state that takes a point and returns any points now final, plus a call that ends a block. The slice functions in `codec` run the same code over a slice.
 
+## Versioning
+
+From 0.1.0, releases follow [Semantic Versioning](https://semver.org) for what deployments depend on, and `CHANGELOG.md` lists every release's changes.
+
+- **What a version number promises:** the binaries' command-line options (names, meaning, defaults), the HTTP API (paths, parameters, JSON fields, status codes), the Flight SQL tables and table functions (names and columns), and the data directory. While the version is 0.x, a release that breaks any of them raises the minor version (0.1 to 0.2) and says so in the changelog; any other release raises the patch version (0.1.0 to 0.1.1), which can always be installed over the last one. From 1.0, breaking changes raise the major version. This is Cargo's reading of semver for 0.x, so plant engineers can take 0.1 patch releases without reading the changes.
+- **Data directories move forward.** A data directory written by 0.1 or later opens in every later release, as it is: catalog, write-ahead log, archive files and their summaries. A release that changes the format reads the old one, writing new files in the new format if it must (archive files are immutable and named by content, so old and new can sit side by side, as Vortex and Parquet files already do), and needs no migration step; going back to an older release after that is not promised. `crates/vajradb/tests/compat.rs` opens a directory written by 0.1 (`crates/vajradb/tests/fixtures/data-0.1`) and reads every reading back within its bound; after 0.1.0 is released the fixture is never regenerated, and a later format adds a fixture next to it.
+- **Not promised yet:** the Rust libraries' APIs (`vajradb`, `vajradb-connect`; not published to crates.io), the SQL dialect beyond the tables (it is DataFusion's, and moves with it), log messages, the output of `vajradb-cli inspect` and `bench`, and a connector's store-and-forward buffer across versions: let it drain before upgrading a connector.
+
 ## Scope
 
 The core stays tight: storage, compression, historian queries, and the MQTT and OPC UA connectors.
