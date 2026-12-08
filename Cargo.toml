@@ -1,21 +1,25 @@
-[package]
-name = "vajradb"
-description = "Open-source industrial time-series historian with error-bounded compression"
+[workspace]
+members = ["crates/*"]
+resolver = "3"
+
+# Every crate takes these with `field.workspace = true`.
+[workspace.package]
 version = "0.0.0"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/vajradb/vajradb"
 
-[dependencies]
+# One version of each dependency across the crates; each crate adds the features it needs.
+[workspace.dependencies]
+vajradb = { path = "crates/vajradb" }
 arrow-array = "60.2"
 arrow-schema = "60.2"
 arrow-select = "60.2"
+axum = "0.8"
 bytes = "1.12.2"
 parquet = { version = "60.2", default-features = false, features = ["arrow", "zstd"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = "1"
 twox-hash = { version = "2", default-features = false, features = ["xxhash64"] }
 vortex = { version = "0.96", default-features = false, features = ["files", "zstd"] }
-
-[workspace]
-members = ["crates/*"]
-# `cargo build` and `cargo test` at the root cover every crate, not only the library.
-default-members = [".", "crates/*"]

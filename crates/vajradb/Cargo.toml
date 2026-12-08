@@ -1,0 +1,16 @@
+[package]
+name = "vajradb"
+description = "Open-source industrial time-series historian with error-bounded compression"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+arrow-array.workspace = true
+arrow-schema.workspace = true
+arrow-select.workspace = true
+bytes.workspace = true
+parquet.workspace = true
+twox-hash.workspace = true
+vortex.workspace = true

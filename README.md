@@ -17,7 +17,9 @@ An open-source time-series historian for industrial data: sensors, PLCs and plan
 
 ## Layout
 
-A Cargo workspace: the `vajradb` library at the root and the binaries under `crates/`. Today that is `vajradb-server`, the historian; connectors and a command-line tool follow as their own binaries (see Deployment in the design).
+A Cargo workspace with every crate under `crates/`: the `vajradb` core library and `vajradb-server`, the historian server (HTTP ingest and queries, sealing periodically and on shutdown). Connectors and a command-line tool follow as their own crates (see Deployment in the design).
+
+The library's modules (`crates/vajradb/src`):
 
 | Module | What it does |
 |---|---|
@@ -27,7 +29,6 @@ A Cargo workspace: the `vajradb` library at the root and the binaries under `cra
 | `snapshot` | Each tag's current value and unsealed points with their quality, behind a write-ahead log that survives a crash, compressed as they arrive and sealed into blocks for the archive |
 | `archive` | Sealed blocks in immutable Vortex files, one per seal, with per-tag summaries (min, max, first, last, time-weighted integral) for aggregates |
 | `query` | The historian queries over a tag's sealed and unsealed points: recorded, interpolated, plot values, time-weighted aggregates |
-| `crates/vajradb-server` | The historian server: HTTP ingest and queries over the catalog, snapshot and archive, sealing periodically and on shutdown |
 
 ## Docs
 
