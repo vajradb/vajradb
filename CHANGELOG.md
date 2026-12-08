@@ -15,6 +15,7 @@ Every notable change to VajraDB is listed here. The format follows [Keep a Chang
 ### Changed
 
 - **Faster plot and time-weighted queries over long ranges**: `/plot` and `/time-weighted` answer each archive block that lies inside the range (for plot, inside one interval) and has no late readings near it from its summary instead of reading its points, with the same answers (a time-weighted integral can differ in the last bits, the sum being taken in another order). Summary files gain the times of each block's minimum and maximum; files written by 0.1 are still read.
+- `vajradb-opcua` asks the OPC UA server again for nodes it refused (an unknown node id, say), after 5 seconds and then up to every minute, and after a reconnect, and logs when it takes them, instead of leaving them out until the connector restarts.
 - **Smaller release binaries**: the server is about 119 MB instead of 170 MB, built with link-time optimisation across all crates.
 - **Faster reads of one tag**: a query reads only the tag's rows from each archive file, not the whole file with every tag in it; with 1,000 tags per seal, a tag's block reads about 50 times faster from Vortex and 600 times from Parquet.
 - `vajradb-cli import` reads each file, CSV or Parquet, in batches of `--batch` readings, twice: once to check every line and time, then to write, so memory holds a batch rather than the file, and a bad line anywhere is still refused before anything is written. Offline (`--dir`), it seals every million readings.

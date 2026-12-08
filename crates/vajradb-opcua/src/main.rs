@@ -27,7 +27,7 @@ use opcua::client::{
 };
 use opcua::types::{
     DataValue, EndpointDescription, MessageSecurityMode, MonitoredItemCreateRequest, NodeId,
-    TimestampsToReturn, UserTokenPolicy,
+    StatusCode, TimestampsToReturn, UserTokenPolicy,
 };
 use vajradb_connect::{Buffer, Counts};
 
@@ -262,9 +262,19 @@ async fn watch(
     }
 }
 
-/// Subscribes to `nodes`, retrying until the OPC UA server takes the subscription, and prints
-/// `subscribed to N of M nodes` once it has. Data changes go to `tx`. The client stack keeps
-/// the subscription across reconnects (transferring or recreating it).
+/// The first wait before refused nodes are asked for again, doubled after each refusal up to
+/// [`RETRY_MAX`]; also how often a subscription with every node is checked, to catch nodes the
+/// client stack could not recreate after a reconnect.
+const RETRY_MIN: Duration = Duration::from_secs(5);
+/// The longest wait between two tries at refused nodes.
+const RETRY_MAX: Duration = Duration::from_secs(60);
+
+/// Keeps the subscription to `nodes` for as long as the connector runs: creates it once the
+/// OPC UA server takes it, and prints `subscribed to N of M nodes` after the first try at the
+/// nodes. Nodes the server refuses (an unknown node id, say) are logged and asked for again,
+/// after [`RETRY_MIN`] then doubling up to [`RETRY_MAX`], until the server takes them; and so
+/// are nodes the client stack could not subscribe to again after a reconnect. Data changes go
+/// to `tx`.
 async fn subscribe(
     session: Arc<Session>,
     nodes: Vec<NodeId>,
@@ -272,39 +282,111 @@ async fn subscribe(
     sampling: u64,
     publishing: u64,
 ) {
-    let mut backoff = Duration::from_secs(1);
+    let mut refused = HashMap::new();
+    let mut first = true;
+    let mut wait = RETRY_MIN;
     loop {
         session.wait_for_connection().await;
-        match try_subscribe(&session, &nodes, tx.clone(), sampling, publishing).await {
-            Ok(ok) => {
-                println!("subscribed to {ok} of {} nodes", nodes.len());
-                return;
+        match sync(&session, &nodes, &mut refused, &tx, sampling, publishing).await {
+            Ok(()) if first => {
+                let n = nodes.len();
+                println!("subscribed to {} of {n} nodes", n - refused.len());
+                first = false;
             }
-            Err(e) => {
-                eprintln!("subscribing: {e}; retrying in {backoff:?}");
-                tokio::time::sleep(backoff).await;
-                backoff = (backoff * 2).min(Duration::from_secs(30));
-            }
+            Ok(()) => {}
+            Err(e) => eprintln!("subscribing: {e}; retrying in {wait:?}"),
         }
+        tokio::time::sleep(wait).await;
+        wait = if refused.is_empty() && !first {
+            RETRY_MIN
+        } else {
+            (wait * 2).min(RETRY_MAX)
+        };
     }
 }
 
-/// One attempt at [`subscribe`]: the number of nodes subscribed to. Nodes the server refuses
-/// (an unknown node id, say) are logged and left out.
-async fn try_subscribe(
+/// One pass of [`subscribe`]: creates the subscription if the session has none, then asks for
+/// the monitored items of the nodes it lacks. `refused` holds the nodes the server refused, with
+/// why: a node is logged when it is first refused (or refused for a new reason) and when the
+/// server finally takes it.
+async fn sync(
     session: &Session,
     nodes: &[NodeId],
-    tx: Sender<(NodeId, DataValue)>,
+    refused: &mut HashMap<NodeId, StatusCode>,
+    tx: &Sender<(NodeId, DataValue)>,
     sampling: u64,
     publishing: u64,
-) -> Result<usize, String> {
+) -> Result<(), String> {
+    // ponytail: the session holds this connector's one subscription; the client stack recreates
+    // it (with a new id) after a reconnect, so it is looked up on each pass.
+    let current = {
+        let state = session.subscription_state().lock();
+        let id = state
+            .subscription_ids()
+            .and_then(|ids| ids.first().copied());
+        id.and_then(|id| state.get(id)).map(|s| {
+            let have: HashSet<NodeId> = s
+                .monitored_items()
+                .map(|m| m.item_to_monitor().node_id.clone())
+                .collect();
+            (s.subscription_id(), have)
+        })
+    };
+    let (id, have) = match current {
+        Some(current) => current,
+        None => (
+            create_subscription(session, tx.clone(), publishing).await?,
+            HashSet::new(),
+        ),
+    };
+    let missing: Vec<&NodeId> = nodes.iter().filter(|n| !have.contains(*n)).collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    // Room for every sample in two publishing intervals, so none is dropped on the server when
+    // a publish is late.
+    let queue = (2 * publishing.div_ceil(sampling.max(1))).clamp(2, 1000) as u32;
+    let items = missing
+        .iter()
+        .map(|&n| {
+            let mut r = MonitoredItemCreateRequest::from(n.clone());
+            r.requested_parameters.sampling_interval = sampling as f64;
+            r.requested_parameters.queue_size = queue;
+            r.requested_parameters.discard_oldest = true;
+            r
+        })
+        .collect();
+    let created = session
+        .create_monitored_items(id, TimestampsToReturn::Both, items)
+        .await
+        .map_err(|e| e.to_string())?;
+    for c in created {
+        let node = c.item_to_monitor.node_id;
+        let status = c.result.status_code;
+        if status.is_good() {
+            if refused.remove(&node).is_some() {
+                eprintln!("node {node}: subscribed");
+            }
+        } else if refused.insert(node.clone(), status) != Some(status) {
+            eprintln!("node {node}: refused by the OPC UA server ({status}); asking again later");
+        }
+    }
+    Ok(())
+}
+
+/// Creates the subscription, its data changes going to `tx`, and returns its id.
+async fn create_subscription(
+    session: &Session,
+    tx: Sender<(NodeId, DataValue)>,
+    publishing: u64,
+) -> Result<u32, String> {
     let on_change = DataChangeCallback::new(move |dv, item| {
         // Fails only while stopping, when nothing more is taken.
         let _ = tx.send((item.item_to_monitor().node_id.clone(), dv));
     });
     // Keep-alive after 10 quiet publishing intervals; the server keeps the subscription for
     // 60 intervals without the client, so a short outage transfers it rather than recreating.
-    let id = session
+    session
         .create_subscription(
             Duration::from_millis(publishing),
             60,
@@ -315,40 +397,7 @@ async fn try_subscribe(
             on_change,
         )
         .await
-        .map_err(|e| e.to_string())?;
-    // Room for every sample in two publishing intervals, so none is dropped on the server when
-    // a publish is late.
-    let queue = (2 * publishing.div_ceil(sampling.max(1))).clamp(2, 1000) as u32;
-    let items = nodes
-        .iter()
-        .map(|n| {
-            let mut r = MonitoredItemCreateRequest::from(n.clone());
-            r.requested_parameters.sampling_interval = sampling as f64;
-            r.requested_parameters.queue_size = queue;
-            r.requested_parameters.discard_oldest = true;
-            r
-        })
-        .collect();
-    let created = match session
-        .create_monitored_items(id, TimestampsToReturn::Both, items)
-        .await
-    {
-        Ok(created) => created,
-        Err(e) => {
-            let _ = session.delete_subscription(id).await;
-            return Err(e.to_string());
-        }
-    };
-    let mut ok = 0;
-    for c in created {
-        if c.result.status_code.is_good() {
-            ok += 1;
-        } else {
-            let node = &c.item_to_monitor.node_id;
-            eprintln!("node {node}: not subscribed: {}", c.result.status_code);
-        }
-    }
-    Ok(ok)
+        .map_err(|e| e.to_string())
 }
 
 fn now_ms() -> i64 {

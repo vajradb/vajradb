@@ -127,17 +127,32 @@ const VARIABLES: [(&str, &str); 5] = [
 ];
 const GOOD: u32 = 0;
 
+/// A second namespace, which only [`UaServer::start_with_later`] has, holding variable
+/// `Later`; it is namespace [`LATER_NS`].
+const LATER: &str = "urn:vajradb-test-later";
+const LATER_NS: u16 = 3;
+
 /// An OPC UA server, anonymous with security None, on `127.0.0.1:port`, with the
 /// [`VARIABLES`] in namespace [`NAMESPACE`]; stopped when dropped.
 struct UaServer {
     handle: ServerHandle,
     nodes: Arc<SimpleNodeManager>,
     ns: u16,
+    later: Option<Arc<SimpleNodeManager>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl UaServer {
     fn start(port: u16, pki: &Path) -> UaServer {
+        Self::start_as(port, pki, false)
+    }
+
+    /// With namespace [`LATER`] too.
+    fn start_with_later(port: u16, pki: &Path) -> UaServer {
+        Self::start_as(port, pki, true)
+    }
+
+    fn start_as(port: u16, pki: &Path, later: bool) -> UaServer {
         let (tx, rx) = std::sync::mpsc::channel();
         let pki = pki.to_path_buf();
         let thread = std::thread::spawn(move || {
@@ -151,20 +166,33 @@ impl UaServer {
                     namespace_uri: NAMESPACE.into(),
                     ..Default::default()
                 };
-                let (server, handle) = ServerBuilder::new_anonymous("vajradb test server")
+                let mut builder = ServerBuilder::new_anonymous("vajradb test server")
                     .application_uri("urn:vajradb-test-server")
                     .host("127.0.0.1")
                     .port(port)
                     .pki_dir(pki)
                     .create_sample_keypair(false)
-                    .with_node_manager(simple_node_manager(namespace, "test"))
-                    .build()
-                    .unwrap();
-                let nodes = handle
-                    .node_managers()
-                    .get_of_type::<SimpleNodeManager>()
-                    .unwrap();
+                    .with_node_manager(simple_node_manager(namespace, "test"));
+                if later {
+                    let namespace = NamespaceMetadata {
+                        namespace_uri: LATER.into(),
+                        ..Default::default()
+                    };
+                    builder = builder.with_node_manager(simple_node_manager(namespace, "later"));
+                }
+                let (server, handle) = builder.build().unwrap();
+                let managers = handle.node_managers();
+                let nodes = managers.get_by_name::<SimpleNodeManager>("test").unwrap();
                 let ns = handle.get_namespace_index(NAMESPACE).unwrap();
+                let later = managers.get_by_name::<SimpleNodeManager>("later");
+                if let Some(later) = &later {
+                    use opcua::nodes::Variable;
+                    assert_eq!(handle.get_namespace_index(LATER), Some(LATER_NS));
+                    let id = NodeId::new(LATER_NS, "Later");
+                    let variable = Variable::new(&id, "Later", "Later", 0.0f64);
+                    let mut space = later.address_space().write();
+                    space.add_variables(vec![variable], &NodeId::objects_folder_id());
+                }
                 {
                     use opcua::nodes::Variable;
                     let mut space = nodes.address_space().write();
@@ -186,11 +214,11 @@ impl UaServer {
                         .collect();
                     space.add_variables(variables, &folder);
                 }
-                tx.send((handle.clone(), nodes, ns)).unwrap();
+                tx.send((handle.clone(), nodes, ns, later)).unwrap();
                 server.run().await.unwrap();
             });
         });
-        let (handle, nodes, ns) = rx.recv().unwrap();
+        let (handle, nodes, ns, later) = rx.recv().unwrap();
         // Wait until it listens.
         let deadline = Instant::now() + Duration::from_secs(10);
         while TcpStream::connect(("127.0.0.1", port)).is_err() {
@@ -201,6 +229,7 @@ impl UaServer {
             handle,
             nodes,
             ns,
+            later,
             thread: Some(thread),
         }
     }
@@ -217,8 +246,11 @@ impl UaServer {
             server_timestamp: Some(DateTime::now()),
             ..Default::default()
         };
-        let id = NodeId::new(self.ns, name);
-        self.nodes
+        let (nodes, id) = match (&self.later, name) {
+            (Some(later), "Later") => (later, NodeId::new(LATER_NS, name)),
+            _ => (&self.nodes, NodeId::new(self.ns, name)),
+        };
+        nodes
             .set_value(self.handle.subscriptions(), &id, None, dv)
             .unwrap();
         // More than a publishing interval, so the server's queue of one change never overflows.
@@ -294,8 +326,13 @@ impl Setup {
         (s, ua, server)
     }
 
-    /// Starts the connector and waits until it has subscribed.
+    /// Starts the connector and waits until it has subscribed to every node.
     fn connector(&self, batch_ms: &str) -> Process {
+        self.connector_saying(batch_ms, "subscribed to 5 of 5 nodes")
+    }
+
+    /// Starts the connector and waits until it prints `first`.
+    fn connector_saying(&self, batch_ms: &str, first: &str) -> Process {
         let endpoint = format!("opc.tcp://127.0.0.1:{}/", self.ua_port);
         let server = format!("http://{}", self.addr);
         let token = self.dir.join("token");
@@ -318,7 +355,7 @@ impl Setup {
             batch_ms,
         ];
         let (p, line) = start(&binaries().0, &args);
-        assert_eq!(line, "subscribed to 5 of 5 nodes");
+        assert_eq!(line, first);
         p
     }
 
@@ -411,6 +448,69 @@ fn readings_are_stored_under_their_tags_with_their_quality() {
         "{got:?}"
     );
 
+    drop(_connector);
+    drop(_server);
+    let _ = std::fs::remove_dir_all(&s.dir);
+}
+
+/// Sets `name` to 1.0, 2.0, ... a second apart from `t0` until `tag` has a point from `t0` on
+/// (at most 60 seconds), and returns its points.
+fn set_until_stored(
+    s: &Setup,
+    ua: &UaServer,
+    name: &str,
+    tag: &str,
+    t0: i64,
+) -> Vec<(i64, f64, u32)> {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    for i in 1.. {
+        ua.set(
+            name,
+            Some((i as f64).into()),
+            StatusCode::Good,
+            t0 + i * 1000,
+        );
+        std::thread::sleep(Duration::from_millis(250));
+        let got = recorded(&s.addr, tag, t0);
+        if !got.is_empty() || Instant::now() > deadline {
+            return got;
+        }
+    }
+    unreachable!()
+}
+
+#[test]
+fn refused_nodes_are_asked_for_again() {
+    let (s, ua, _server) = Setup::new("refused", None);
+    let settings = json!({"tag": "plant/later", "codec": "lossless"}).to_string();
+    assert_eq!(http(&s.addr, "PUT", "/tags", &settings).0, 204);
+    // In a namespace this OPC UA server does not have: refused.
+    let mut list = std::fs::read_to_string(&s.nodes).unwrap();
+    list += &format!("ns={LATER_NS};s=Later\tplant/later\n");
+    std::fs::write(&s.nodes, list).unwrap();
+    let _connector = s.connector_saying("100", "subscribed to 5 of 6 nodes");
+
+    // The OPC UA server is replaced by one that has the node (a new configuration, say): the
+    // connector, still running, reconnects and asks again, and the server takes it now.
+    drop(ua);
+    let ua = UaServer::start_with_later(s.ua_port, &s.pki);
+    let t0 = now_ms() + 60_000;
+    let got = set_until_stored(&s, &ua, "Later", "plant/later", t0);
+    assert!(
+        !got.is_empty(),
+        "nothing stored for the node refused at first"
+    );
+    assert!(
+        got.iter()
+            .all(|&(t, v, q)| t == t0 + v as i64 * 1000 && q == GOOD),
+        "{got:?}"
+    );
+    // The nodes taken from the start came back too.
+    let got = set_until_stored(&s, &ua, "Temp", "plant/TI-101", t0);
+    assert!(
+        !got.is_empty(),
+        "nothing stored for a node subscribed from the start"
+    );
     drop(_connector);
     drop(_server);
     let _ = std::fs::remove_dir_all(&s.dir);
