@@ -12,7 +12,7 @@ cargo run --release -p vajradb-cli -- COMMAND [OPTIONS]
 vajradb-cli export --server https://historian:8650 --ca cert.pem --token-file ops.token all.parquet
 ```
 
-`import` needs a `write` token, or `admin` with `--codec` (it defines the tag); `export` needs `read`. Run `vajradb-cli --help` for the full list of options.
+`import` needs a `write` token, or `admin` with `--codec` (it defines the tag); `export` needs `read`; `mcp` needs the role its tools need. Run `vajradb-cli --help` for the full list of options.
 
 ## import
 
@@ -130,3 +130,13 @@ vajradb-cli token --role write --name "mqtt line 1" mqtt.token >> /etc/vajradb/t
 ```
 
 It writes a new token, 32 random bytes in hex, to the file given (which must not exist; on Unix it is made readable by its owner only), and prints the line for the server's tokens file: the token's SHA-256 hash, the role (`read`, `write` or `admin`) and the name, if given. The token itself is not printed. See [Authentication and TLS](server.md#authentication-and-tls) for the roles and the rest of the setup.
+
+## mcp
+
+Serves [MCP](mcp.md) on standard input and output, for AI clients that only launch local servers, relaying every message to a server's `/mcp`:
+
+```sh
+vajradb-cli mcp --server https://historian:8650 --ca cert.pem --token-file agent.token
+```
+
+The tools are the server's, as the token's role allows (see [Which token](mcp.md#which-token)). It writes nothing but protocol messages on standard output (errors go to standard error), answers a request the server cannot (unreachable, a refused token) with an error naming why, and exits when its input ends. Configuring a client: [AI agents](mcp.md#stdio-clients).

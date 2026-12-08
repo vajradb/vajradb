@@ -50,6 +50,31 @@ For writes, use a `write` or `admin` token instead (see [Which token](#which-tok
 
 Then ask: "Which tags does VajraDB have?", "What was the average of TI-101 per hour yesterday?". `/mcp` in Claude Code lists the server and its tools.
 
+## Stdio clients
+
+A client that only launches local servers (a command it runs, talking on standard input and output) runs `vajradb-cli mcp`, which relays to the server over HTTP or HTTPS. It takes `--server`, `--ca`, and the token from `--token-file` or the `VAJRADB_TOKEN` variable, as the [command-line tool](cli.md#mcp) does. With Claude Code:
+
+```sh
+claude mcp add vajradb -- vajradb-cli mcp --server https://historian.example.com:8650 \
+  --ca ca.pem --token-file /home/me/.config/vajradb/agent.token
+```
+
+Or in a client's JSON configuration:
+
+```json
+{
+  "mcpServers": {
+    "vajradb": {
+      "command": "vajradb-cli",
+      "args": ["mcp", "--server", "https://historian.example.com:8650", "--ca", "/etc/vajradb/ca.pem"],
+      "env": { "VAJRADB_TOKEN": "the agent's token" }
+    }
+  }
+}
+```
+
+Give paths in full: the client may start it in any directory. The tools, their answers and the role they need are the server's; the relay adds nothing. A request the server cannot answer (unreachable, a refused token) gets an error that says why.
+
 ## Other MCP clients
 
 Any client that speaks the Streamable HTTP transport connects with the URL and the header. Many take a JSON file like this one (Claude Code's `.mcp.json` format, which expands `${VAJRADB_TOKEN}` from the environment):

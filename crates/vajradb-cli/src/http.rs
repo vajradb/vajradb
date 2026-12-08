@@ -83,6 +83,30 @@ impl Server {
         Ok(body)
     }
 
+    /// POSTs a JSON `body` to `path` with `headers` and returns the answer as it is, whatever
+    /// its status: the status, the `Content-Type` and the body. An error only if the server
+    /// cannot be reached or the body cannot be read.
+    pub fn post(
+        &self,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> Result<(u16, String, Vec<u8>)> {
+        let mut request = self
+            .auth(self.agent.post(format!("{}{path}", self.base)))
+            .header("Content-Type", "application/json");
+        for (k, v) in headers {
+            request = request.header(*k, *v);
+        }
+        let mut answer = request
+            .send(body)
+            .map_err(|e| format!("cannot reach {}: {e}", self.base))?;
+        let kind = answer.headers().get("content-type");
+        let kind = kind.and_then(|k| k.to_str().ok()).unwrap_or("").to_string();
+        let body = answer.body_mut().read_to_vec()?;
+        Ok((answer.status().as_u16(), kind, body))
+    }
+
     /// The unit of the server's times, as `GET /tags` names it (`s`, `ms`, `us` or `ns`);
     /// `ms` for a server too old to say.
     pub fn unit(&self) -> Result<String> {

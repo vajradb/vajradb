@@ -27,6 +27,7 @@ use vajradb::snapshot::{Quality, Snapshot};
 
 mod bench;
 mod http;
+mod mcp;
 
 const USAGE: &str = "usage:
   vajradb-cli import [--server URL | --dir DIR] [--tag TAG] [--codec C] [--dev D] [--step S]
@@ -38,6 +39,7 @@ const USAGE: &str = "usage:
   vajradb-cli inspect FILE
   vajradb-cli bench [FILE]
   vajradb-cli token --role read|write|admin [--name NAME] OUT
+  vajradb-cli mcp [--server URL]   (MCP on stdin and stdout, relayed to the server's /mcp)
 
   --server  the server's URL, http:// or https:// (default: http://127.0.0.1:8650)
   --ca      PEM file of the CA certificates to trust for https:// (default: the public CAs)
@@ -111,6 +113,7 @@ fn main() -> ExitCode {
         ),
         "compact" => run(&["--dir", "--format"], compact),
         "token" => run(&["--role", "--name"], token),
+        "mcp" => run(&["--server", "--ca", "--token-file"], mcp::run),
         "inspect" => run(&[], |a| match &a.files[..] {
             [file] => inspect(file),
             _ => Err(format!("inspect takes one file\n{USAGE}").into()),
