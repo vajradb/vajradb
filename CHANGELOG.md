@@ -4,6 +4,10 @@ Every notable change to VajraDB is listed here. The format follows [Keep a Chang
 
 ## [Unreleased]
 
+### Changed
+
+- **Smaller release binaries**: the server is about 119 MB instead of 170 MB, built with link-time optimisation across all crates.
+
 ## [0.1.0] - 2026-12-08
 
 The first release. Linux x86_64 and aarch64.

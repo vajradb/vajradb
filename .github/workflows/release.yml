@@ -41,14 +41,14 @@ jobs:
           fi
           echo "VERSION=$version" >> "$GITHUB_ENV"
       - run: >
-          cargo build --release --locked --target ${{ matrix.target }}
+          cargo build --profile dist --locked --target ${{ matrix.target }}
           -p vajradb-server -p vajradb-cli -p vajradb-mqtt -p vajradb-opcua
       - name: Archive
         run: |
           name=vajradb-$VERSION-${{ matrix.target }}
           mkdir "$name"
           for bin in vajradb-server vajradb-cli vajradb-mqtt vajradb-opcua; do
-            cp "target/${{ matrix.target }}/release/$bin" "$name/"
+            cp "target/${{ matrix.target }}/dist/$bin" "$name/"
           done
           # Symbols only: a quarter of the size, and panics still name file and line.
           strip "$name"/vajradb-*
