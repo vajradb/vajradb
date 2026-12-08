@@ -146,8 +146,8 @@ fn base64(s: &str) -> Option<Vec<u8>> {
 // ponytail: a query is planned twice (for its schema, then to run it), reading its data
 // twice; keep planned results by handle if that shows.
 #[derive(Clone)]
-struct Sql {
-    db: Arc<Db>,
+pub(crate) struct Sql {
+    pub(crate) db: Arc<Db>,
 }
 
 impl Sql {
@@ -181,7 +181,7 @@ impl Sql {
     }
 
     /// Plans `query`, refusing anything but a query.
-    async fn plan(&self, query: &str) -> Result<datafusion::dataframe::DataFrame> {
+    pub(crate) async fn plan(&self, query: &str) -> Result<datafusion::dataframe::DataFrame> {
         let only_queries = SQLOptions::new()
             .with_allow_ddl(false)
             .with_allow_dml(false)
@@ -560,13 +560,13 @@ fn nanos(unit: Unit) -> i128 {
 /// which keeps exactly the stored points the range holds (they are whole units); an interval
 /// must be exact.
 #[derive(Clone, Copy)]
-enum Round {
+pub(crate) enum Round {
     Up,
     Down,
     Exact,
 }
 
-fn whole(v: &ScalarValue, unit: Unit, round: Round) -> Result<Option<i64>> {
+pub(crate) fn whole(v: &ScalarValue, unit: Unit, round: Round) -> Result<Option<i64>> {
     let ns = match v {
         ScalarValue::TimestampSecond(Some(x), _) => i128::from(*x) * 1_000_000_000,
         ScalarValue::TimestampMillisecond(Some(x), _) => i128::from(*x) * 1_000_000,

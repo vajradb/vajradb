@@ -1,0 +1,496 @@
+//! MCP (Model Context Protocol) for AI agents: the historian queries and SQL as read-only
+//! tools, served over Streamable HTTP at `/mcp` on the HTTP API's listener, behind its tokens
+//! and TLS, through the official SDK (`rmcp`). Stateless: every request stands alone, and
+//! answers are single JSON bodies, not event streams. Described in the user guide
+//! (docs/user/mcp.md); the decisions are in docs/design.md.
+
+use std::sync::Arc;
+
+use datafusion::arrow::array::RecordBatch;
+use datafusion::arrow::datatypes::{DataType, TimeUnit};
+use datafusion::arrow::json::WriterBuilder;
+use datafusion::arrow::json::writer::JsonArray;
+use datafusion::common::ScalarValue;
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
+    JsonObject, ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+    ToolAnnotations,
+};
+use rmcp::service::RequestContext;
+use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
+use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
+use rmcp::{ErrorData, RoleServer, ServerHandler};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use vajradb::catalog::Unit;
+use vajradb::codec::Point;
+use vajradb::snapshot::{Quality, is_bad};
+
+use crate::Db;
+use crate::api;
+use crate::sql::{self, Round, Sql};
+
+/// Rows a tool answers with when the call gives no `limit`: a page an agent's context holds.
+const DEFAULT_LIMIT: usize = 1000;
+/// Most rows one call may ask for.
+const MAX_LIMIT: usize = 10_000;
+
+/// The MCP service, to mount at `/mcp`. `local`: the server listens on a loopback address,
+/// so a request must name a loopback host (against DNS rebinding); otherwise the tokens and
+/// TLS guard it and any host name is accepted. A request from a browser (one carrying an
+/// `Origin` header) is refused either way: MCP clients are not browsers.
+pub(crate) fn service(
+    db: Arc<Db>,
+    local: bool,
+) -> StreamableHttpService<Historian, NeverSessionManager> {
+    let mut config = StreamableHttpServerConfig::default()
+        .with_legacy_session_mode(false)
+        .with_json_response(true)
+        .with_sse_keep_alive(None)
+        .enforce_origin_validation();
+    if !local {
+        config = config.disable_allowed_hosts();
+    }
+    StreamableHttpService::new(
+        move || Ok(Historian { db: db.clone() }),
+        Arc::new(NeverSessionManager::default()),
+        config,
+    )
+}
+
+/// The MCP server: the tools over the historian.
+#[derive(Clone)]
+pub(crate) struct Historian {
+    db: Arc<Db>,
+}
+
+fn unit_words(unit: Unit) -> &'static str {
+    match unit {
+        Unit::Seconds => "seconds",
+        Unit::Milliseconds => "milliseconds",
+        Unit::Microseconds => "microseconds",
+        Unit::Nanoseconds => "nanoseconds",
+    }
+}
+
+impl Historian {
+    fn unit(&self) -> Unit {
+        self.db.catalog.read().unwrap().unit()
+    }
+
+    /// The tools, their descriptions naming the data directory's time unit.
+    fn tools(&self) -> Vec<Tool> {
+        let unit = self.unit();
+        let times = format!(
+            "Times in answers are whole numbers of {} since the Unix epoch (UTC), the data \
+             directory's unit ({}). Times in arguments are those numbers, or RFC 3339 \
+             timestamps such as \"2026-01-31T08:00:00Z\".",
+            unit_words(unit),
+            unit.name()
+        );
+        let values = "Each value is within the tag's `dev` (its error bound, from `tags`) of \
+             what was recorded. `q` is the quality, an OPC UA status code: 0 is Good, \
+             0x40000000 and up Uncertain, 0x80000000 (2147483648) and up Bad; a Bad value is \
+             null.";
+        let limit = format!(
+            "`limit`: most points to answer with (default {DEFAULT_LIMIT}, at most \
+             {MAX_LIMIT}). If `next` is not null, more points follow: call again with `start` \
+             set to `next`."
+        );
+        let long = "For a long range, prefer `plot` (shape, with every spike) or \
+             `time_weighted` (averages) over paging through every point.";
+        let tag = json!({"type": "string", "description": "The tag's name, as `tags` lists it."});
+        let time = |what: &str| {
+            json!({
+                "type": ["integer", "string"],
+                "description": format!("{what}: a whole number in the data directory's unit, or an RFC 3339 timestamp."),
+            })
+        };
+        let limit_arg = json!({"type": "integer", "minimum": 1, "maximum": MAX_LIMIT});
+        let schema = |properties: Value, required: &[&str]| -> JsonObject {
+            let v = json!({
+                "type": "object",
+                "properties": properties,
+                "required": required,
+                "additionalProperties": false,
+            });
+            serde_json::from_value(v).expect("a schema is an object")
+        };
+        let range = |extra: Option<(&str, Value)>, paged: bool| {
+            let mut p = json!({"tag": tag, "start": time("Start, inclusive"), "end": time("End, inclusive")});
+            let mut required = vec!["tag", "start", "end"];
+            if let Some((name, s)) = extra {
+                p[name] = s;
+                required.push(name);
+            }
+            if paged {
+                p["limit"] = limit_arg.clone();
+            }
+            schema(p, &required)
+        };
+        let read_only = ToolAnnotations::new().read_only(true);
+        let tool = |name: &'static str, description: String, input: JsonObject| {
+            Tool::new(name, description, input).with_annotations(read_only.clone())
+        };
+        vec![
+            tool(
+                "tags",
+                format!(
+                    "Lists every tag with its settings: `codec`, `dev` (the error bound: every \
+                     value read back is within `dev` of what was recorded; 0 is exact), `step` \
+                     and `max_gap`, and the data directory's time `unit`. {times}"
+                ),
+                schema(json!({}), &[]),
+            ),
+            tool(
+                "snapshot",
+                format!(
+                    "The current value of each of the given tags: its time `t`, value `v` and \
+                     quality `q`. Tags without a value are listed in `missing`. {times} {values}"
+                ),
+                schema(
+                    json!({"tags": {"type": "array", "items": {"type": "string"}, "minItems": 1}}),
+                    &["tags"],
+                ),
+            ),
+            tool(
+                "recorded",
+                format!(
+                    "The points stored for a tag from `start` to `end`, as `points` of time \
+                     `t`, value `v` and quality `q`, and `next`. {limit} {long} {times} {values}"
+                ),
+                range(None, true),
+            ),
+            tool(
+                "interpolated",
+                format!(
+                    "A tag's value at `start`, `start + interval`, ... up to `end`, \
+                     interpolated (or held, for a step tag) between stored points; `v` and `q` \
+                     are null where there is no value (before the first point, or after a \
+                     gap). `interval` is a whole number in the data directory's unit. {limit} \
+                     {long} {times} {values}"
+                ),
+                range(
+                    Some((
+                        "interval",
+                        json!({"type": "integer", "minimum": 1, "description": "Spacing, in the data directory's unit."}),
+                    )),
+                    true,
+                ),
+            ),
+            tool(
+                "plot",
+                format!(
+                    "A tag's shape from `start` to `end` in few points: the range cut into \
+                     `intervals` equal parts, and in each the first, last, smallest and \
+                     largest point (at most 4 × `intervals` points, so `intervals` is at most \
+                     {}). The way to look at a long range. {times} {values}",
+                    MAX_LIMIT / 4
+                ),
+                range(
+                    Some((
+                        "intervals",
+                        json!({"type": "integer", "minimum": 1, "maximum": MAX_LIMIT / 4}),
+                    )),
+                    false,
+                ),
+            ),
+            tool(
+                "time_weighted",
+                format!(
+                    "A tag's time-weighted `average` from `start` to `end`, its `integral` \
+                     (value × time unit) and the `duration` it covers (Bad and missing \
+                     stretches excluded; `average` is null if nothing is covered). Run it per \
+                     hour or day for a summary of a long range. {times}"
+                ),
+                range(None, false),
+            ),
+            tool(
+                "sql",
+                format!(
+                    "Runs one read-only SQL query (DataFusion's dialect). Tables: `tags` (tag, \
+                     codec, dev, step, max_gap) and `snapshot` (tag, t, value, quality); \
+                     table functions `recorded(tag, start, end)`, `interpolated(tag, start, \
+                     end, interval)`, `plot(tag, start, end, intervals)` and \
+                     `time_weighted(tag, start, end)`, whose `t` columns are UTC timestamps \
+                     and which take whole numbers in the unit or timestamps (TIMESTAMP \
+                     '2026-01-31T08:00:00Z'). Answers `rows` (objects) and `truncated`, true \
+                     if there were more than `limit` rows (default {DEFAULT_LIMIT}, at most \
+                     {MAX_LIMIT}): aggregate, or page with ORDER BY and a WHERE on `t`. \
+                     {times} {values}"
+                ),
+                schema(
+                    json!({"query": {"type": "string"}, "limit": limit_arg}),
+                    &["query"],
+                ),
+            ),
+        ]
+    }
+
+    async fn call(&self, name: &str, args: Value) -> Result<Value, String> {
+        let unit = self.unit();
+        let db = self.db.clone();
+        match name {
+            "tags" => {
+                let catalog = db.catalog.read().unwrap();
+                let tags: Vec<Value> = catalog
+                    .tags()
+                    .map(|(tag, s)| {
+                        json!({"tag": tag, "codec": s.codec.name(), "dev": s.dev, "step": s.step, "max_gap": s.max_gap})
+                    })
+                    .collect();
+                Ok(json!({"unit": catalog.unit().name(), "tags": tags}))
+            }
+            "snapshot" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Args {
+                    tags: Vec<String>,
+                }
+                let a: Args = parse(args)?;
+                // The lock may wait on a seal: off the async threads' work.
+                let store = tokio::task::block_in_place(|| db.store.lock().unwrap());
+                let (mut values, mut missing) = (vec![], vec![]);
+                for tag in a.tags {
+                    match store.snapshot.current(&tag) {
+                        Some(p) => {
+                            let mut v = point(p);
+                            v["tag"] = tag.into();
+                            values.push(v);
+                        }
+                        None => missing.push(tag),
+                    }
+                }
+                Ok(json!({"values": values, "missing": missing}))
+            }
+            "recorded" | "interpolated" | "plot" | "time_weighted" => {
+                let a: RangeArgs = parse(args)?;
+                let start = time(&a.start, unit, Round::Up)?;
+                let end = time(&a.end, unit, Round::Down)?;
+                let limit = match a.limit {
+                    None => DEFAULT_LIMIT,
+                    Some(n @ 1..=MAX_LIMIT) => n,
+                    Some(_) => return Err(format!("limit must be from 1 to {MAX_LIMIT}")),
+                };
+                let name = name.to_string();
+                tokio::task::spawn_blocking(move || {
+                    range(&db, &name, &a, start, end, limit).map_err(|e| e.1)
+                })
+                .await
+                .map_err(|e| e.to_string())?
+            }
+            "sql" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Args {
+                    query: String,
+                    limit: Option<usize>,
+                }
+                let a: Args = parse(args)?;
+                let limit = match a.limit {
+                    None => DEFAULT_LIMIT,
+                    Some(n @ 1..=MAX_LIMIT) => n,
+                    Some(_) => return Err(format!("limit must be from 1 to {MAX_LIMIT}")),
+                };
+                let frame = Sql { db }.plan(&a.query).await.map_err(|e| e.to_string())?;
+                // One row more than asked tells whether there were more.
+                let frame = frame.limit(0, Some(limit + 1)).map_err(|e| e.to_string())?;
+                let batches = frame.collect().await.map_err(|e| e.to_string())?;
+                let mut rows = rows(&batches)?;
+                let truncated = rows.len() > limit;
+                rows.truncate(limit);
+                Ok(json!({"rows": rows, "truncated": truncated}))
+            }
+            _ => unreachable!("call is only given the tools' names"),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RangeArgs {
+    tag: String,
+    start: Value,
+    end: Value,
+    interval: Option<i64>,
+    intervals: Option<i64>,
+    limit: Option<usize>,
+}
+
+fn parse<T: serde::de::DeserializeOwned>(args: Value) -> Result<T, String> {
+    serde_json::from_value(args).map_err(|e| format!("arguments: {e}"))
+}
+
+/// A time argument as a whole number in `unit`: an integer (or one in a string) as it is,
+/// an RFC 3339 timestamp converted, a time finer than the unit rounded as `round` says.
+fn time(v: &Value, unit: Unit, round: Round) -> Result<i64, String> {
+    if let Some(t) = v.as_i64() {
+        return Ok(t);
+    }
+    let text = v.as_str().ok_or_else(|| {
+        format!("{v} is not a time: give a whole number or an RFC 3339 timestamp")
+    })?;
+    if let Ok(t) = text.trim().parse::<i64>() {
+        return Ok(t);
+    }
+    let nanos = DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into()));
+    let t = ScalarValue::Utf8(Some(text.to_string()))
+        .cast_to(&nanos)
+        .ok()
+        .filter(|t| !t.is_null())
+        .ok_or_else(|| format!("{text:?} is not an RFC 3339 timestamp"))?;
+    sql::whole(&t, unit, round)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("{text:?} is not a time"))
+}
+
+/// A stored point as an answer: `v` null when Bad.
+fn point(((t, v), q): (Point, Quality)) -> Value {
+    json!({"t": t, "v": (!is_bad(q)).then_some(v), "q": q})
+}
+
+/// Runs a historian query over `start..=end`.
+fn range(
+    db: &Db,
+    name: &str,
+    a: &RangeArgs,
+    start: i64,
+    end: i64,
+    limit: usize,
+) -> api::Answer<Value> {
+    let bad = api::bad_request;
+    if end < start {
+        return Err(bad("need start <= end".into()));
+    }
+    match name {
+        "recorded" => {
+            let (points, next) = api::page(db, &a.tag, start, end, limit)?;
+            let points: Vec<Value> = points.into_iter().map(point).collect();
+            Ok(json!({"points": points, "next": next}))
+        }
+        "interpolated" => {
+            let interval = a
+                .interval
+                .filter(|&i| i > 0)
+                .ok_or_else(|| bad("interval must be a positive whole number".into()))?;
+            // The page's last time, and the next page's first if the range goes on.
+            let (s, i) = (start as i128, interval as i128);
+            let steps = ((end as i128 - s) / i).min(limit as i128 - 1);
+            let last = (s + steps * i) as i64;
+            let next = last.checked_add(interval).filter(|&n| n <= end);
+            let values = api::series(db, &a.tag, start, last)?.interpolated(start, last, interval);
+            let points: Vec<Value> = values
+                .into_iter()
+                .map(|(t, at)| json!({"t": t, "v": at.and_then(|a| a.0), "q": at.map(|a| a.1)}))
+                .collect();
+            Ok(json!({"points": points, "next": next}))
+        }
+        "plot" => {
+            let intervals = a
+                .intervals
+                .filter(|i| (1..=(MAX_LIMIT / 4) as i64).contains(i))
+                .ok_or_else(|| bad(format!("intervals must be from 1 to {}", MAX_LIMIT / 4)))?;
+            let points = api::series(db, &a.tag, start, end)?.plot(start, end, intervals as usize);
+            let points: Vec<Value> = points.into_iter().map(point).collect();
+            Ok(json!({"points": points}))
+        }
+        _ => {
+            let (integral, duration) =
+                api::series(db, &a.tag, start, end)?.time_weighted(start, end);
+            let average = (duration > 0).then(|| integral / duration as f64);
+            Ok(json!({"average": average, "integral": integral, "duration": duration}))
+        }
+    }
+}
+
+/// Query answers as JSON objects, one per row, nulls kept.
+fn rows(batches: &[RecordBatch]) -> Result<Vec<Value>, String> {
+    let mut writer = WriterBuilder::new()
+        .with_explicit_nulls(true)
+        .build::<_, JsonArray>(Vec::new());
+    for b in batches {
+        writer.write(b).map_err(|e| e.to_string())?;
+    }
+    writer.finish().map_err(|e| e.to_string())?;
+    let bytes = writer.into_inner();
+    if bytes.is_empty() {
+        return Ok(vec![]);
+    }
+    serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+}
+
+impl ServerHandler for Historian {
+    fn get_info(&self) -> ServerConfig {
+        let unit = self.unit();
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new("vajradb", env!("CARGO_PKG_VERSION")))
+            .with_instructions(format!(
+                "VajraDB is a time-series historian of industrial tags. Start with `tags`. \
+                 Times are whole numbers of {} since the Unix epoch, or RFC 3339 timestamps. \
+                 Values are within each tag's `dev` of what was recorded. Quality 0 is Good; \
+                 a Bad value is null. Answers are limited in rows: for long ranges use `plot` \
+                 or `time_weighted`. Every tool is read-only.",
+                unit_words(unit)
+            ))
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
+        Ok(ListToolsResult::with_all_items(self.tools()))
+    }
+
+    fn get_tool(&self, name: &str) -> Option<Tool> {
+        self.tools().into_iter().find(|t| t.name == name)
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let name = request.name.as_ref();
+        if !self.tools().iter().any(|t| t.name == name) {
+            return Err(ErrorData::invalid_params(format!("no tool {name:?}"), None));
+        }
+        let args = Value::Object(request.arguments.unwrap_or_default());
+        // A query's mistake goes back to the agent as a tool error, which it can read and fix.
+        Ok(match self.call(name, args).await {
+            Ok(v) => CallToolResult::structured(v),
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(e)]),
+        }
+        .into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn times_are_numbers_or_rfc_3339() {
+        let ms = Unit::Milliseconds;
+        assert_eq!(time(&json!(5), ms, Round::Up), Ok(5));
+        assert_eq!(time(&json!("-7"), ms, Round::Up), Ok(-7));
+        assert_eq!(
+            time(&json!("1970-01-01T00:00:01Z"), ms, Round::Up),
+            Ok(1000)
+        );
+        assert_eq!(
+            time(
+                &json!("1970-01-01T01:00:01+01:00"),
+                Unit::Seconds,
+                Round::Up
+            ),
+            Ok(1)
+        );
+        // Finer than the unit: a start rounds up, an end down.
+        let t = json!("1970-01-01T00:00:00.0015Z");
+        assert_eq!(time(&t, ms, Round::Up), Ok(2));
+        assert_eq!(time(&t, ms, Round::Down), Ok(1));
+        assert!(time(&json!("yesterday"), ms, Round::Up).is_err());
+        assert!(time(&json!(1.5), ms, Round::Up).is_err());
+    }
+}

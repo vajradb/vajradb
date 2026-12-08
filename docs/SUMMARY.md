@@ -8,6 +8,7 @@
 - [Getting started](user/getting-started.md)
 - [Running the server](user/server.md)
 - [SQL](user/sql.md)
+- [AI agents (MCP)](user/mcp.md)
 - [MQTT connector](user/mqtt.md)
 - [OPC UA connector](user/opcua.md)
 - [The command-line tool](user/cli.md)

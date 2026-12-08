@@ -19,6 +19,7 @@ VajraDB 0.1 is the first release: a Rust library, the historian server built on 
 | OPC UA connector (subscriptions, security None) | Built |
 | Store-and-forward buffering in the connectors | Built |
 | SQL over Arrow Flight SQL, command-line tool | Built |
+| MCP endpoint for AI agents (read-only) | Built |
 
 VajraDB has not yet run in production: try it alongside your existing historian before relying on it, and expect changes between 0.x releases, each listed in the [changelog](https://github.com/vajradb/vajradb/blob/main/CHANGELOG.md). This guide describes what works now and marks what is planned.
 
@@ -27,6 +28,7 @@ VajraDB has not yet run in production: try it alongside your existing historian 
 - [Install](user/install.md): from a release, as systemd services, as a container, or from source.
 - [Getting started](user/getting-started.md): a first tag, its first readings and a first query, then compression measured on your own data.
 - [Running the server](user/server.md): start the historian, write readings and query them over HTTP.
+- [AI agents (MCP)](user/mcp.md): let Claude Code or another MCP client query the historian.
 - [MQTT connector](user/mqtt.md): store readings published to an MQTT broker, as plain Unified Namespace topics or Sparkplug B.
 - [OPC UA connector](user/opcua.md): store the values of nodes on an OPC UA server, with their status codes.
 - [Tags and compression](user/tags.md): how the error bound works and which codec to use.

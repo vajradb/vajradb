@@ -1,0 +1,69 @@
+# AI agents (MCP)
+
+The server speaks the [Model Context Protocol](https://modelcontextprotocol.io) (MCP), so an AI agent (Claude Code, an IDE's agent, your own) can find and run the historian's queries itself: list the tags, read current values, query a range, run SQL. The endpoint is `/mcp` on the server's HTTP address, always on, behind the same [tokens and TLS](server.md#authentication-and-tls) as the HTTP API. It only reads: no tool writes readings or changes tags.
+
+## Tools
+
+| Tool | Arguments | Answer |
+|---|---|---|
+| `tags` | | Every tag's `codec`, `dev`, `step`, `max_gap`, and the data directory's time `unit` |
+| `snapshot` | `tags`: a list of tag names | Each tag's current value (`tag`, `t`, `v`, `q`), and the tags without one in `missing` |
+| `recorded` | `tag`, `start`, `end`, `limit` | The stored points in the range, at most `limit` (default 1,000, at most 10,000), and `next` |
+| `interpolated` | `tag`, `start`, `end`, `interval`, `limit` | The value at `start`, `start + interval`, ... up to `end`, at most `limit`, and `next` |
+| `plot` | `tag`, `start`, `end`, `intervals` (1 to 2,500) | Per interval, the first, last, smallest and largest point |
+| `time_weighted` | `tag`, `start`, `end` | `average`, `integral` (value × time unit), `duration` |
+| `sql` | `query`, `limit` | The query's `rows` as objects, at most `limit`, and `truncated`, true if there were more |
+
+They are the [HTTP queries](server.md#queries) and [SQL](sql.md) (the same read-only session as Flight SQL, whether or not `--flight` is on), with these differences, which the tools' descriptions also tell the agent:
+
+- **Times** in answers are whole numbers in the data directory's [time unit](server.md#time-unit), milliseconds since the Unix epoch unless the directory was created otherwise; in `sql` answers, `t` columns are timestamps. `start` and `end` may be those numbers or RFC 3339 timestamps (`"2026-01-31T08:00:00Z"`), both included; a start finer than the unit rounds up and an end down. `interval` is a whole number in the unit.
+- **Values** are within each tag's `dev` of what was recorded (see [Tags and compression](tags.md)). `q` is the [quality code](quality.md): 0 is Good; a Bad value is `null`, as in SQL (the HTTP API gives a Bad stored point's value as stored).
+- **Answers are bounded**, since an agent's context is small. `recorded` and `interpolated` answer at most `limit` points; when `next` is not `null`, more follow, from `start` = `next`. `plot` answers at most four points per interval and `time_weighted` one row, so for a long range the descriptions steer the agent to those.
+- **Mistakes** (an unknown tag, a bad time, an SQL error) come back as tool errors the agent reads and can correct.
+
+## Connect Claude Code
+
+With the server on HTTPS and a [read token](server.md#1-make-tokens) in `read.token`:
+
+```sh
+claude mcp add --transport http vajradb https://historian.example.com:8650/mcp \
+  --header "Authorization: Bearer $(cat read.token)"
+```
+
+`read` is the only role MCP needs. If the certificate comes from a private CA, tell Claude Code (a Node.js program) to trust it: start it with `NODE_EXTRA_CA_CERTS=ca.pem`. On one machine without tokens, `claude mcp add --transport http vajradb http://127.0.0.1:8650/mcp` is enough.
+
+Then ask: "Which tags does VajraDB have?", "What was the average of TI-101 per hour yesterday?". `/mcp` in Claude Code lists the server and its tools.
+
+## Other MCP clients
+
+Any client that speaks the Streamable HTTP transport connects with the URL and the header. Many take a JSON file like this one (Claude Code's `.mcp.json` format, which expands `${VAJRADB_TOKEN}` from the environment):
+
+```json
+{
+  "mcpServers": {
+    "vajradb": {
+      "type": "http",
+      "url": "https://historian.example.com:8650/mcp",
+      "headers": { "Authorization": "Bearer ${VAJRADB_TOKEN}" }
+    }
+  }
+}
+```
+
+The server is stateless: it answers each request with one JSON body, keeps no session and offers no event stream (`GET /mcp` is `405`). It speaks protocol revisions 2024-11-05 to 2026-07-28. By hand, a tool call is one POST:
+
+```sh
+curl -s --cacert ca.pem https://historian.example.com:8650/mcp \
+  -H "Authorization: Bearer $(cat read.token)" \
+  -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+  -H 'MCP-Protocol-Version: 2025-11-25' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call",
+       "params":{"name":"recorded","arguments":{"tag":"TI-101","start":"2026-01-31T08:00:00Z","end":"2026-01-31T09:00:00Z","limit":100}}}'
+```
+
+## Security
+
+- Without `--tokens`, anyone who can reach the server can query it over MCP, as over HTTP; the server listens on `127.0.0.1` unless told otherwise, and warns at start when it is told to listen beyond it without tokens.
+- With `--tokens`, every request needs a token of any role (`401` without one); with `--tls-cert` and `--tls-key`, `/mcp` is served over HTTPS only.
+- A request from a web browser (one with an `Origin` header) is refused (`403`), so a web page cannot use an agent's access. On a loopback address the server also refuses a `Host` other than `localhost`, `127.0.0.1` or `::1`, against DNS rebinding.
+- An agent can read every tag its token can, which is every tag. Give it a `read` token of its own, so it can be revoked alone.

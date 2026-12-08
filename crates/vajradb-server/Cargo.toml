@@ -14,6 +14,7 @@ aws-lc-rs.workspace = true
 datafusion.workspace = true
 futures.workspace = true
 prost.workspace = true
+rmcp.workspace = true
 rustls.workspace = true
 serde.workspace = true
 # Exact float parsing, which axum's JSON parsing uses too: a lossless tag keeps every bit.

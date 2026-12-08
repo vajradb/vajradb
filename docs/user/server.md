@@ -52,7 +52,7 @@ With `--tokens`, every request needs a bearer token, and each token has a role t
 
 | Role | May |
 |---|---|
-| `read` | Query: `GET /tags`, `/snapshot`, `/recorded`, `/interpolated`, `/plot`, `/time-weighted`, and [SQL](sql.md) |
+| `read` | Query: `GET /tags`, `/snapshot`, `/recorded`, `/interpolated`, `/plot`, `/time-weighted`, [SQL](sql.md) and [MCP](mcp.md) (`/mcp`) |
 | `write` | What `read` may, and write readings: `POST /points`. For connectors and importers |
 | `admin` | What `write` may, and change tags: `PUT /tags` |
 
@@ -181,4 +181,4 @@ How values are read:
 curl 'localhost:8650/recorded?tag=plant%2Farea1%2FTI-101&start=0&end=9223372036854775807&limit=100000'
 ```
 
-The same queries, and ordinary SQL on top of them, are available over [Arrow Flight SQL](sql.md).
+The same queries, and ordinary SQL on top of them, are available over [Arrow Flight SQL](sql.md), and to AI agents over [MCP](mcp.md).

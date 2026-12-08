@@ -21,10 +21,11 @@ use crate::auth::{self, Tokens};
 /// Most values one query may return.
 pub(crate) const MAX_VALUES: i64 = 1_000_000;
 
-/// The API's routes, serving `db`; with `tokens`, every request needs a bearer token whose
-/// role allows it.
-pub fn router(db: Arc<Db>, tokens: Option<Arc<Tokens>>) -> Router {
+/// The API's routes, serving `db`, and MCP at `/mcp` (see [`crate::mcp::service`] for
+/// `local`); with `tokens`, every request needs a bearer token whose role allows it.
+pub fn router(db: Arc<Db>, tokens: Option<Arc<Tokens>>, local: bool) -> Router {
     let router = Router::new()
+        .route_service("/mcp", crate::mcp::service(db.clone(), local))
         .route("/tags", get(tags).put(set_tag))
         .route("/points", post(write))
         .route("/snapshot", get(current))
@@ -60,11 +61,11 @@ impl From<Box<dyn Error + Send + Sync>> for ApiError {
     }
 }
 
-fn bad_request(message: impl Into<String>) -> ApiError {
+pub(crate) fn bad_request(message: impl Into<String>) -> ApiError {
     ApiError(StatusCode::BAD_REQUEST, message.into())
 }
 
-type Answer<T> = Result<T, ApiError>;
+pub(crate) type Answer<T> = Result<T, ApiError>;
 
 /// Runs `f` on a thread that may block (on disk I/O or the lock), not on the async runtime.
 async fn blocking<T: Send + 'static>(
@@ -234,21 +235,37 @@ async fn recorded(State(db): State<Arc<Db>>, Query(q): Query<RangeQuery>) -> Ans
                 .collect();
             return Ok(Json(points).into_response());
         };
-        // Read only as far as the archive's blocks hold one point more than the page.
-        let enough = db
-            .store
-            .lock()
-            .unwrap()
-            .archive
-            .end_for(&q.tag, q.start, limit + 1);
-        let end = enough.map_or(q.end, |t| t.min(q.end));
-        let mut points = series(db, &q.tag, q.start, end)?.recorded(q.start, end);
-        let next = points.get(limit).map(|p| p.0.0);
-        points.truncate(limit);
+        let (points, next) = page(db, &q.tag, q.start, q.end, limit)?;
         let points = points.into_iter().map(Out::stored).collect();
         Ok(Json(Page { points, next }).into_response())
     })
     .await
+}
+
+/// Stored points with their quality.
+pub(crate) type Points = Vec<(Point, Quality)>;
+
+/// At most `limit` of `tag`'s stored points in `start..=end`, and the time of the next one
+/// (where the next page starts), if there is one in the range.
+pub(crate) fn page(
+    db: &Db,
+    tag: &str,
+    start: i64,
+    end: i64,
+    limit: usize,
+) -> Answer<(Points, Option<i64>)> {
+    // Read only as far as the archive's blocks hold one point more than the page.
+    let enough = db
+        .store
+        .lock()
+        .unwrap()
+        .archive
+        .end_for(tag, start, limit + 1);
+    let end = enough.map_or(end, |t| t.min(end));
+    let mut points = series(db, tag, start, end)?.recorded(start, end);
+    let next = points.get(limit).map(|p| p.0.0);
+    points.truncate(limit);
+    Ok((points, next))
 }
 
 async fn interpolated(

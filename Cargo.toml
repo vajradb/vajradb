@@ -31,6 +31,8 @@ futures = "0.3"
 parquet = { version = "60.2", default-features = false, features = ["arrow", "snap", "zstd"] }
 prost = "0.14"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "crypto", "pem"] }
+# MCP for AI agents: the official SDK, its Streamable HTTP server mounted in the HTTP API.
+rmcp = { version = "3.12", default-features = false, features = ["server", "transport-streamable-http-server"] }
 rumqttc = { version = "0.25", default-features = false }
 rumqttd = { version = "0.20", default-features = false }
 # Every crate uses aws-lc-rs as rustls's crypto provider (as ureq does); none turns on ring.

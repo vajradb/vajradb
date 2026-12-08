@@ -82,6 +82,15 @@ They live in the core library (`query`), so the server, the command-line tool an
 - **Versions.** DataFusion 56 and arrow-flight 60.2 (with tonic 0.14) use arrow 60, as Vortex and Parquet do, so the tree has one arrow. DataFusion is built without its file formats and compression codecs: the server only queries what the functions return.
 - **Security as for HTTP.** Off unless `--flight` is given; with `--tokens`, every call needs a token, of any role, as `authorization: Bearer` or as the password of a handshake (which answers with the bearer token, for clients that only have user and password fields); TLS with the same certificate as HTTPS.
 
+**MCP** (the Model Context Protocol) lets AI agents find and run the queries without glue code, in the server (see [AI agents](user/mcp.md)):
+
+- **Streamable HTTP at `/mcp`, on the HTTP API's listener**, behind its tokens, roles and TLS, so there is nothing more to configure, open or secure; the `read` role suffices. A stdio server (in `vajradb-cli`, relaying to a server over HTTP) is deferred: the clients that matter (Claude Code, IDE agents) speak HTTP with a header, and a relay would be a second client to keep in step.
+- **Read-only.** No tool writes readings or changes tags: an agent's mistakes then cost nothing, and writes stay on the HTTP API where a connector's `write` token is the norm. Writing tools can come with their own decision, behind `write` and `admin`.
+- **Bounded answers.** `recorded` and `interpolated` take a row `limit` (default 1,000, a page an agent's context holds; at most 10,000) and page like `/recorded?limit=` (`next`); `plot` is bounded by its intervals (at most 2,500, so 10,000 points) and `time_weighted` is one row; `sql` takes a `limit` too and says when it `truncated`. The descriptions steer long ranges to `plot` and `time_weighted`.
+- **Descriptions carry the context.** Each tool's description names the data directory's time unit, says that values are within the tag's `dev` and what quality codes mean, and how to page, since an agent knows only what `tools/list` tells it. Times are taken as whole numbers in the unit or RFC 3339 timestamps (what an agent writes most reliably), rounded as SQL rounds them; answers give whole numbers, exact for paging. A Bad value is null, as in SQL. Answers are structured content, with the same JSON as text for older clients.
+- **SQL through the Flight SQL session**, the same read-only DataFusion session (tables, table functions, refusals), available whether or not `--flight` is on: it needs only the database, not the Flight listener.
+- **The official SDK, `rmcp`**, rather than JSON-RPC handlers of our own. Its Streamable HTTP service is a tower service, so it mounts on the axum router (`route_service`) inside the existing token middleware; it is configured stateless (no sessions, one JSON body per answer, no event stream), and follows the protocol's revisions, including 2026-07-28, which dropped the handshake and sessions, which a handful of handlers would have to chase. It adds about 18 crates (schemars among them) to the server, with default features off and no macros. It refuses requests with an `Origin` header (browsers; MCP clients send none) and, on a loopback address, a `Host` that is not loopback, against DNS rebinding; beyond loopback the tokens guard it.
+
 ## Around the core
 
 - **Connectors**, with store-and-forward buffering at the edge. MQTT comes first: plants increasingly publish live data to a Unified Namespace (an MQTT broker with an ISA-95 topic tree) and keep history in a historian behind it. VajraDB subscribes to plain Unified Namespace topics and to Sparkplug B, and to OPC UA servers.
@@ -124,7 +133,7 @@ VajraDB ships as separate binaries over one shared core library, each doing one 
 | Crate | Kind | Role |
 |---|---|---|
 | `vajradb` | library | The core: codecs, files, storage engine, query functions |
-| `vajradb-server` | binary | The historian: ingest, write-ahead log, sealing, and the query APIs (HTTP and Flight SQL) |
+| `vajradb-server` | binary | The historian: ingest, write-ahead log, sealing, and the query APIs (HTTP, Flight SQL and MCP) |
 | `vajradb-connect` | library | Shared by connectors: the store-and-forward buffer and the client that sends to the server; it does not depend on `vajradb` |
 | `vajradb-mqtt` | binary | Connector for Unified Namespace topics and Sparkplug B |
 | `vajradb-opcua` | binary | Connector for OPC UA, keeping its protocol stack out of the other binaries |
@@ -152,7 +161,7 @@ The server is meant to be reachable on a plant network, so its API authenticates
 - **Tokens are stored hashed with SHA-256**, in a file the server reads at start (`--tokens`; one `HASH ROLE NAME` line each), so the file can be read without revealing a token. A plain hash is enough because the tokens are 32 random bytes (`vajradb-cli token` makes them): with 2^256 candidates there is no dictionary to try and no brute force to slow down, which is what salted, deliberately slow hashes (bcrypt, Argon2) are for; those protect low-entropy passwords and would add milliseconds to every request. Each presented token is hashed and compared with every stored hash in constant time, so timing reveals neither a match nor which one. Changing tokens means editing the file and restarting; a reload can come when restarts hurt.
 - **401 and 403.** No token or an unknown one is `401`, a known token with too low a role `403`. A connector treats both as a setting to fix: it keeps the readings in its buffer and retries, instead of dropping them as it does a batch the server rejects with another 4xx.
 - **TLS through rustls**, with no OpenSSL to install or patch: the server serves HTTPS with a PEM certificate and key (axum-server), and the clients (`vajradb-connect`, the CLI) accept `https://` URLs, trusting the public CAs (webpki-roots, built in, so behaviour does not depend on the machine's store) or only the CAs in a file given for a private CA. The crypto provider is aws-lc-rs in every crate: it is rustls's and ureq's default, and has post-quantum key exchange, where ring's provider is deprecated in rustls for lacking it. Each binary installs it as the process default, so a dependency that turns on another provider cannot leave rustls without one.
-- **Flight SQL takes the same tokens and certificate** (see Queries): one token scheme, so a token revoked in the tokens file is revoked for both.
+- **Flight SQL takes the same tokens and certificate** (see Queries): one token scheme, so a token revoked in the tokens file is revoked for both. MCP (`/mcp`) is part of the HTTP API, so it takes them as every other path does.
 - **Secrets never on the command line**, where any user of the machine can read them in the process list: tokens and passwords come from a file named by an option or from an environment variable (`VAJRADB_TOKEN`, `VAJRADB_MQTT_PASSWORD`).
 
 ## Internals
@@ -165,7 +174,7 @@ Inside the server, VajraDB is split into subsystems along the lines established 
 | `snapshot` | Each tag's current value, the write-ahead log and in-memory buffers, and running the codec as points arrive |
 | `archive` | Sealed files and their summaries, history queries, merging late data |
 | `updates` | Live subscriptions: telling clients when a value changes (later) |
-| `api` | HTTP, and Flight SQL (`sql`) |
+| `api` | HTTP, Flight SQL (`sql`) and MCP (`mcp`) |
 
 Points flow from `api` to `snapshot`, which logs them, updates the current value and compresses them, then hands sealed blocks to `archive`. Queries read `archive` and the unsealed data in `snapshot`, so the newest points are visible before they are sealed.
 
@@ -180,7 +189,7 @@ From 0.1.0, releases follow [Semantic Versioning](https://semver.org) for what d
 
 - **What a version number promises:** the binaries' command-line options (names, meaning, defaults), the HTTP API (paths, parameters, JSON fields, status codes), the Flight SQL tables and table functions (names and columns), and the data directory. While the version is 0.x, a release that breaks any of them raises the minor version (0.1 to 0.2) and says so in the changelog; any other release raises the patch version (0.1.0 to 0.1.1), which can always be installed over the last one. From 1.0, breaking changes raise the major version. This is Cargo's reading of semver for 0.x, so plant engineers can take 0.1 patch releases without reading the changes.
 - **Data directories move forward.** A data directory written by 0.1 or later opens in every later release, as it is: catalog, write-ahead log, archive files and their summaries. A release that changes the format reads the old one, writing new files in the new format if it must (archive files are immutable and named by content, so old and new can sit side by side, as Vortex and Parquet files already do), and needs no migration step; going back to an older release after that is not promised. `crates/vajradb/tests/compat.rs` opens a directory written by 0.1 (`crates/vajradb/tests/fixtures/data-0.1`) and reads every reading back within its bound; after 0.1.0 is released the fixture is never regenerated, and a later format adds a fixture next to it.
-- **Not promised yet:** the Rust libraries' APIs (`vajradb`, `vajradb-connect`; not published to crates.io), the SQL dialect beyond the tables (it is DataFusion's, and moves with it), log messages, the output of `vajradb-cli inspect` and `bench`, and a connector's store-and-forward buffer across versions: let it drain before upgrading a connector.
+- **Not promised yet:** the MCP tools beyond the `/mcp` path (their names, arguments and answers; agents read them from `tools/list` each time they connect), the Rust libraries' APIs (`vajradb`, `vajradb-connect`; not published to crates.io), the SQL dialect beyond the tables (it is DataFusion's, and moves with it), log messages, the output of `vajradb-cli inspect` and `bench`, and a connector's store-and-forward buffer across versions: let it drain before upgrading a connector.
 
 ## Scope
 

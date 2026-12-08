@@ -1,8 +1,9 @@
 //! `vajradb-server`: the historian. It takes points over HTTP, logs them in the snapshot's
 //! write-ahead log before acknowledging them, seals them into the archive periodically and on
-//! shutdown, and answers the historian queries over HTTP/JSON.
+//! shutdown, and answers the historian queries over HTTP/JSON, SQL (Arrow Flight SQL) and MCP.
 //!
-//! Usage: see `USAGE`. The HTTP API is in [`api`], its authentication in [`auth`]; the
+//! Usage: see `USAGE`. The HTTP API is in [`api`], its authentication in [`auth`], MCP for AI
+//! agents in [`mcp`] (at `/mcp` on the same listener); the
 //! endpoints and how to set up tokens and TLS are described in the user guide
 //! (docs/user/server.md).
 
@@ -21,6 +22,7 @@ use vajradb::snapshot::Snapshot;
 
 mod api;
 mod auth;
+mod mcp;
 mod sql;
 
 const USAGE: &str = "usage: vajradb-server [--dir DIR] [--listen ADDR] [--seal-every SECONDS] \
@@ -219,9 +221,9 @@ async fn serve(c: Config) -> Result<(), Box<dyn Error + Send + Sync>> {
         }
     });
 
-    let app = api::router(db.clone(), tokens.clone()).into_make_service();
     let listener = std::net::TcpListener::bind(&c.listen)?;
     let addr = listener.local_addr()?;
+    let app = api::router(db.clone(), tokens.clone(), addr.ip().is_loopback()).into_make_service();
     if tokens.is_none() && !addr.ip().is_loopback() {
         eprintln!(
             "vajradb-server: WARNING: listening on {addr} WITHOUT AUTHENTICATION: anyone who \
