@@ -65,7 +65,7 @@ Maintainers release from `main`; pushing a version tag does the rest (`.github/w
    git push origin vX.Y.Z
    ```
 
-The workflow runs CI's checks, refuses a tag that is not the workspace version, builds `vajradb-server`, `vajradb-cli`, `vajradb-mqtt` and `vajradb-opcua` for `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu` (on native runners), archives each target's binaries with the LICENSE and README as `vajradb-X.Y.Z-<target>.tar.gz` with a `.sha256` file, and publishes a GitHub release with them, its notes taken from the version's CHANGELOG section. If it fails, fix the cause on `main`, delete the tag (`git push origin :vX.Y.Z`, `git tag -d vX.Y.Z`), and tag again.
+The workflow runs CI's checks, refuses a tag that is not the workspace version, builds `vajradb-server`, `vajradb-cli`, `vajradb-mqtt` and `vajradb-opcua` for `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu` (on native runners), archives each target's binaries with the LICENSE and README as `vajradb-X.Y.Z-<target>.tar.gz` with a `.sha256` file, and publishes a GitHub release with them, its notes taken from the version's CHANGELOG section. A version with a suffix, such as `0.1.0-rc.1`, is published as a pre-release, and its image does not move `latest`: cut one first when the workflow has changed. If it fails, fix the cause on `main`, delete the tag (`git push origin :vX.Y.Z`, `git tag -d vX.Y.Z`), and tag again.
 
 ## Tracker
 

@@ -79,7 +79,10 @@ jobs:
             echo "CHANGELOG.md has no section for $version" >&2
             exit 1
           fi
-      - run: gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes-file notes.md dist/*
+      # A version with a suffix (0.1.0-rc.1) is a pre-release.
+      - run: |
+          pre=; case "$GITHUB_REF_NAME" in *-*) pre=--prerelease ;; esac
+          gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" $pre --notes-file notes.md dist/*
         env:
           GH_TOKEN: ${{ github.token }}
 
@@ -132,5 +135,7 @@ jobs:
       - run: |
           image=ghcr.io/vajradb/vajradb
           version=${GITHUB_REF_NAME#v}
-          docker buildx imagetools create -t "$image:$version" -t "$image:latest" \
+          # A pre-release (0.1.0-rc.1) gets its version tag only; latest stays on the last release.
+          latest="-t $image:latest"; case "$version" in *-*) latest= ;; esac
+          docker buildx imagetools create -t "$image:$version" $latest \
             "$image:$version-amd64" "$image:$version-arm64"
