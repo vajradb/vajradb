@@ -516,6 +516,119 @@ fn refused_nodes_are_asked_for_again() {
     let _ = std::fs::remove_dir_all(&s.dir);
 }
 
+/// Sends `signal` (`HUP`, `TERM`) to `p`.
+fn signal(p: &Process, signal: &str) {
+    let pid = p.0.id().to_string();
+    let sent = Command::new("kill")
+        .args([&format!("-{signal}"), &pid])
+        .status();
+    assert!(sent.unwrap().success());
+}
+
+#[test]
+fn sighup_rereads_the_node_list() {
+    let (s, ua, _server) = Setup::new("reload", None);
+    let list = |names: &[&str]| {
+        let lines = VARIABLES.iter().filter(|(n, _)| names.contains(n));
+        let lines = lines.map(|(n, tag)| format!("ns={};s={n}\t{tag}\n", ua.ns));
+        std::fs::write(&s.nodes, lines.collect::<String>()).unwrap();
+    };
+    list(&["Temp", "Count", "Name", "Unknown"]);
+    let connector = s.connector_saying("100", "subscribed to 4 of 4 nodes");
+    let t0 = now_ms() + 60_000;
+    let t = |i: i64| t0 + i * 1000;
+    ua.set("Temp", Some(1.0.into()), StatusCode::Good, t(1));
+    ua.set("Count", Some(1i32.into()), StatusCode::Good, t(1));
+    ua.set("Running", Some(true.into()), StatusCode::Good, t(1));
+    assert_eq!(s.expect("plant/count", t0, 1), [(t(1), 1.0, GOOD)]);
+
+    // A bad list is refused, and the old one kept.
+    std::fs::write(&s.nodes, "ns=2;s=Temp plant/TI-101\n").unwrap();
+    signal(&connector, "HUP");
+    std::thread::sleep(Duration::from_millis(500));
+    ua.set("Count", Some(2i32.into()), StatusCode::Good, t(2));
+    assert_eq!(s.expect("plant/count", t0, 2).len(), 2);
+
+    // Running added, Count removed, Temp kept: its values before, during and after the reload
+    // all arrive.
+    ua.set("Temp", Some(2.0.into()), StatusCode::Good, t(2));
+    list(&["Temp", "Running", "Name", "Unknown"]);
+    signal(&connector, "HUP");
+    ua.set("Temp", Some(3.0.into()), StatusCode::Good, t(3));
+    let got = set_until_stored(&s, &ua, "Running", "plant/running", t(100));
+    assert!(!got.is_empty(), "nothing stored for the node added");
+    ua.set("Temp", Some(4.0.into()), StatusCode::Good, t(4));
+    ua.set("Count", Some(3i32.into()), StatusCode::Good, t(3));
+    let temp: Vec<f64> = s
+        .expect("plant/TI-101", t0, 4)
+        .iter()
+        .map(|p| p.1)
+        .collect();
+    assert_eq!(temp, [1.0, 2.0, 3.0, 4.0]);
+    std::thread::sleep(Duration::from_secs(1));
+    let count = recorded(&s.addr, "plant/count", t0);
+    assert_eq!(
+        count,
+        [(t(1), 1.0, GOOD), (t(2), 2.0, GOOD)],
+        "removed, yet stored"
+    );
+    // Added, Running sent its current value first, set before it was listed.
+    assert_eq!(recorded(&s.addr, "plant/running", t0)[0], (t(1), 1.0, GOOD));
+    drop(connector);
+    drop(_server);
+    let _ = std::fs::remove_dir_all(&s.dir);
+}
+
+#[test]
+fn browse_lists_numeric_variables_as_a_node_list() {
+    let dir = std::env::temp_dir().join(format!("vajradb-opcua-browse-{}", std::process::id()));
+    let port = free_port();
+    let ua = UaServer::start(port, &dir.join("pki"));
+    let endpoint = format!("opc.tcp://127.0.0.1:{port}/");
+    let browse = |args: &[&str]| {
+        let out = Command::new(binaries().0)
+            .args(["browse", "--endpoint", &endpoint])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let err = String::from_utf8(out.stderr).unwrap();
+        (String::from_utf8(out.stdout).unwrap(), err)
+    };
+    let ns = ua.ns;
+    // `Name` is a string: left out. The server's own diagnostics are not browsed.
+    let (out, err) = browse(&[]);
+    assert_eq!(
+        out,
+        format!(
+            "# node id\ttag: the variables below i=85 on {endpoint}\n\
+             ns={ns};s=Count\tPlant/Count\n\
+             ns={ns};s=Running\tPlant/Running\n\
+             ns={ns};s=Temp\tPlant/Temp\n\
+             ns={ns};s=Unknown\tPlant/Unknown\n"
+        )
+    );
+    assert!(!err.contains("stopped"), "{err}");
+    // It is a node list the connector reads.
+    assert_eq!(vajradb_opcua::nodes(&out).unwrap().len(), 4);
+
+    let root = format!("ns={ns};s=Plant");
+    let (out, _) = browse(&["--root", &root]);
+    assert!(
+        out.ends_with(&format!("ns={ns};s=Unknown\tUnknown\n")),
+        "{out}"
+    );
+    // Limits stop it early, and say so.
+    let (out, err) = browse(&["--depth", "1"]);
+    assert_eq!(out.lines().count(), 1, "{out}");
+    assert!(err.contains("stopped"), "{err}");
+    let (out, err) = browse(&["--root", &root, "--max-nodes", "3"]);
+    assert!(out.lines().count() <= 3, "{out}");
+    assert!(err.contains("stopped"), "{err}");
+    drop(ua);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_stopped_connector_exits_0_and_loses_nothing() {
     // The server is in seconds: the connector reads its unit and converts.

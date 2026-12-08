@@ -11,6 +11,8 @@ Every notable change to VajraDB is listed here. The format follows [Keep a Chang
 - `vajradb-cli import` reads Parquet written by other tools: `tag` as any Arrow text type (Utf8, LargeUtf8, Utf8View or dictionary-encoded), `t` as a timestamp in any unit or Int64, and Snappy-compressed files (the default of pyarrow, pandas, DuckDB and Spark).
 
 - `vajradb-cli compact --dir DIR` compacts a stopped data directory on demand, after an offline import of late readings say, and prints how many late files it folded in; it refuses a directory a running server holds.
+- `vajradb-opcua browse` lists an OPC UA server's numeric and Boolean variables as a node list, each with a tag suggested from its browse path, within a depth and a count (`--root`, `--depth`, `--max-nodes`) (docs/user/opcua.md).
+- `vajradb-opcua` rereads its node list on SIGHUP (`systemctl reload`, with `ExecReload` in the unit file): it subscribes to the nodes added, drops the nodes removed and keeps the others without a gap; a bad list is refused with its line, and the old one kept.
 
 ### Changed
 

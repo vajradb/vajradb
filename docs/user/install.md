@@ -88,6 +88,7 @@ User=vajradb
 StateDirectory=vajradb-opcua
 ExecStart=/usr/local/bin/vajradb-opcua --endpoint opc.tcp://plc1:4840/ \
   --nodes /etc/vajradb/nodes.tsv --server http://127.0.0.1:8650 --buffer /var/lib/vajradb-opcua
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 
 [Install]

@@ -1,6 +1,7 @@
 //! The parts of the `vajradb-opcua` connector that need no connection: reading the node list
-//! ([`nodes`]) and turning an OPC UA data value into a reading ([`reading`]). Times are
-//! milliseconds since the Unix epoch. The binary (`src/main.rs`) subscribes, buffers and sends.
+//! ([`nodes`]), turning an OPC UA data value into a reading ([`reading`]), and what browsing
+//! keeps and suggests ([`maybe_number`], [`tag_for`]). Times are milliseconds since the Unix
+//! epoch. The binary (`src/main.rs`) subscribes, buffers and sends.
 
 use std::collections::HashSet;
 
@@ -95,10 +96,59 @@ fn number(v: &Variant) -> Option<f64> {
     })
 }
 
+/// Whether a variable of data type `t` may hold a number or a Boolean: `false` only for the
+/// standard (namespace 0) types that cannot, such as String, DateTime or a structure. The
+/// numeric types, Enumeration, the abstract Number, Integer and UInteger, Duration and
+/// BaseDataType (any value) are `true`, and so is every type of another namespace, which may be
+/// an enumeration or a subtype of a number: the connector skips its values at run time if not.
+pub fn maybe_number(t: &NodeId) -> bool {
+    use opcua::types::Identifier;
+    // Boolean 1, SByte to Double 2-11, BaseDataType 24, Number 26, Integer 27, UInteger 28,
+    // Enumeration 29, Duration 290.
+    t.namespace != 0
+        || matches!(
+            t.identifier,
+            Identifier::Numeric(1..=11 | 24 | 26..=29 | 290)
+        )
+}
+
+/// The tag suggested for a node at browse path `path` (browse names from below the root): the
+/// names joined by `/`, with tabs, line breaks and other control characters, which a node list
+/// cannot hold, as `_`.
+pub fn tag_for(path: &[String]) -> String {
+    path.join("/")
+        .chars()
+        .map(|c| if c.is_control() { '_' } else { c })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use opcua::types::{DateTime, StatusCode};
+
+    #[test]
+    fn browsed_types_and_tags() {
+        for (t, want) in [
+            (1u32, true), // Boolean
+            (11, true),   // Double
+            (29, true),   // Enumeration
+            (290, true),  // Duration
+            (24, true),   // BaseDataType
+            (12, false),  // String
+            (13, false),  // DateTime
+            (884, false), // Range
+        ] {
+            assert_eq!(maybe_number(&NodeId::new(0, t)), want, "i={t}");
+        }
+        assert!(maybe_number(&NodeId::new(2, 3000u32)));
+        assert!(maybe_number(&NodeId::new(2, "MyEnum")));
+        let path = ["Plant".to_string(), "Boiler 1".into(), "T\tI\n".into()];
+        assert_eq!(tag_for(&path), "Plant/Boiler 1/T_I_");
+        // A suggested tag is a valid one in a node list.
+        let list = format!("ns=2;s=x\t{}\n", tag_for(&path));
+        assert_eq!(nodes(&list).unwrap()[0].1, "Plant/Boiler 1/T_I_");
+    }
 
     #[test]
     fn node_lists() {

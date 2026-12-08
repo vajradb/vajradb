@@ -29,7 +29,7 @@ To the VajraDB server it connects as the MQTT connector does: over HTTPS with a 
 
 ### As a systemd service
 
-See [Install](install.md#as-systemd-services) for the unit file. `systemctl stop` sends SIGTERM; the connector stops within a second or so, with nothing it has taken lost, and systemd reports a clean stop. Running as a Windows service is planned.
+See [Install](install.md#as-systemd-services) for the unit file. `systemctl stop` sends SIGTERM; the connector stops within a second or so, with nothing it has taken lost, and systemd reports a clean stop. `systemctl reload` sends SIGHUP, which [rereads the node list](#change-the-list-while-it-runs), through the unit's `ExecReload=/bin/kill -HUP $MAINPID`. Running as a Windows service is planned.
 
 ## Nodes
 
@@ -42,7 +42,34 @@ ns=2;s=Boiler1.Running	plant/boiler1/running
 ns=3;i=1001	plant/line2/FI-7
 ```
 
-Node ids are in the OPC UA text form: `ns=<namespace index>;s=<name>`, `;i=<number>`, `;g=<guid>` or `;b=<base64>`. A node or tag listed twice is an error, so the connector does not start. The list is read once, at start: restart the connector to change it.
+Node ids are in the OPC UA text form: `ns=<namespace index>;s=<name>`, `;i=<number>`, `;g=<guid>` or `;b=<base64>`. A node or tag listed twice is an error, so the connector does not start.
+
+### Browse a server for its nodes
+
+`vajradb-opcua browse` connects to an OPC UA server and prints its variables as a node list, each with a tag suggested from its browse path (the browse names below the starting node, joined by `/`), sorted by tag:
+
+```sh
+vajradb-opcua browse --endpoint opc.tcp://plc1:4840/ > nodes.tsv
+```
+
+```text
+# node id	tag: the variables below i=85 on opc.tcp://plc1:4840/
+ns=2;s=Boiler1.Running	Boiler1/Running
+ns=2;s=Boiler1.Temperature	Boiler1/Temperature
+```
+
+| Option | Default | |
+|---|---|---|
+| `--endpoint` | `opc.tcp://127.0.0.1:4840/` | OPC UA server to browse |
+| `--root` | `i=85` (the Objects folder) | Node to start from; its own name is not part of the tags |
+| `--depth` | `10` | Levels to go down at most |
+| `--max-nodes` | `100000` | Objects and variables to visit at most |
+
+It follows the hierarchical references (Organizes, HasComponent and their subtypes) but not properties (such as a variable's EURange), visits each node once, and skips the server's own `Server` object (its diagnostics) unless it is `--root`. It leaves out variables whose data type the server says is not a number or a Boolean (strings, times, structures) and arrays; a variable of a type the server defines itself is kept, since it may be an enumeration or a number. When a limit stops it, it says so on standard error: browse a part with `--root`, or raise the limit. Edit the result before using it: drop what you do not want to keep, and rename the tags to your naming scheme (two variables with the same path get `_2`, `_3`, ...). It connects as the connector does, with security None and anonymous login.
+
+### Change the list while it runs
+
+On SIGHUP (`kill -HUP <pid>`, or `systemctl reload vajradb-opcua`) the connector rereads its node list: it subscribes to the nodes added, drops the nodes removed, and keeps the others subscribed as they are, so their values have no gap; a node whose tag changed stores its next values under the new tag. A node added sends its current value first, as at start. It logs each node added, removed or given another tag, and a line counting them. A list that cannot be read, or has a bad line, is refused with the reason (`line 3: ...`) and the connector keeps the list it had.
 
 The connector never creates tags: a reading is stored only if its tag is in the server's [catalog](tags.md). Add the tags you want to keep, with their codec and error bound, before or while the connector runs; readings of other tags are skipped, as for the [MQTT connector](mqtt.md#tags).
 
@@ -70,7 +97,6 @@ If the OPC UA server cannot be reached at start, or the connection is lost, the 
 ## Not yet
 
 - Encrypted sessions and user name or certificate login.
-- Browsing the server for nodes, or reloading the node list without a restart.
 - Reading the OPC UA server's history to fill an outage.
 - Strings, arrays and other non-numeric values; events and alarms.
 - Writing values back (output tags; see the [design](../design.md#around-the-core)).

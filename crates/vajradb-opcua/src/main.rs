@@ -9,11 +9,17 @@
 //! SIGTERM or Ctrl-C it stops taking data changes, syncs, closes the session and exits 0; the
 //! buffer keeps whatever the server has not taken yet for the next start.
 //!
-//! Usage: see `USAGE`, and the user guide (docs/user/opcua.md).
+//! On SIGHUP it rereads the node list: it subscribes to the nodes added, drops those removed
+//! and keeps the others as they are. `vajradb-opcua browse` lists a server's variables in the
+//! node-list format instead (`src/browse.rs`).
+//!
+//! Usage: see `USAGE` and `BROWSE_USAGE`, and the user guide (docs/user/opcua.md).
+
+mod browse;
 
 use std::collections::{HashMap, HashSet};
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
@@ -45,7 +51,18 @@ const USAGE: &str = "usage: vajradb-opcua --nodes FILE [--endpoint URL] [--serve
   --buffer         directory of the on-disk buffer, one per connector (default: vajradb-opcua-buffer)
   --buffer-mb      largest the buffer grows while the server is unreachable (default: 1024)
   --batch-size     readings per request to the server (default: 1000)
-  --batch-ms       longest a reading waits before it is sent, in milliseconds (default: 1000)";
+  --batch-ms       longest a reading waits before it is sent, in milliseconds (default: 1000)
+On SIGHUP it rereads the node list. To list a server's variables: vajradb-opcua browse --help";
+
+const BROWSE_USAGE: &str = "usage: vajradb-opcua browse [--endpoint URL] [--root NODE] \
+[--depth N] [--max-nodes N]
+Prints the variables below NODE as a node list (`node id<TAB>tag`), the tag suggested from each
+variable's browse path. Variables the server says are not numbers or Booleans, and arrays, are
+left out.
+  --endpoint   OPC UA server to browse (default: opc.tcp://127.0.0.1:4840/)
+  --root       node to start from (default: i=85, the Objects folder)
+  --depth      levels to go down at most (default: 10)
+  --max-nodes  nodes to visit at most, objects and variables (default: 100000)";
 
 /// The environment variable the server's token is read from when no file is given.
 const TOKEN_VAR: &str = "VAJRADB_TOKEN";
@@ -114,9 +131,12 @@ fn config() -> Result<Config, String> {
 }
 
 fn main() -> ExitCode {
-    match run() {
+    let browsing = std::env::args().nth(1).as_deref() == Some("browse");
+    match if browsing { run_browse() } else { run() } {
         Ok(()) => {
-            eprintln!("stopped; the buffer holds what the server has not taken");
+            if !browsing {
+                eprintln!("stopped; the buffer holds what the server has not taken");
+            }
             ExitCode::SUCCESS
         }
         Err(e) => {
@@ -155,18 +175,21 @@ fn run() -> Result<(), String> {
         .expect("runtime");
     rt.spawn(stop_on_signal(stop.clone()));
     let _guard = rt.enter();
-    let session = connect(&c)?;
+    // ponytail: with security None the client needs no certificate, but the stack still makes
+    // its PKI folders; they go in the buffer directory until encryption needs a `--pki` option.
+    let session = connect(&c.endpoint, &c.buffer.join("pki"))?;
     let (tx, rx) = std::sync::mpsc::channel();
-    let ids = nodes.iter().map(|(id, _)| id.clone()).collect();
+    // The node list, replaced as a whole when it is reloaded (SIGHUP).
+    let tags: Tags = Arc::new(Mutex::new(nodes.into_iter().collect()));
     rt.spawn(subscribe(
         session.clone(),
-        ids,
+        tags.clone(),
+        c.nodes.clone(),
         tx,
         c.sampling,
         c.publishing,
     ));
 
-    let tags: HashMap<NodeId, String> = nodes.into_iter().collect();
     let result = std::thread::scope(|s| {
         let sender = s.spawn(|| {
             let unreadable = "values not a number or a Boolean";
@@ -205,34 +228,90 @@ async fn stop_on_signal(stop: Arc<AtomicBool>) {
     stop.store(true, Relaxed);
 }
 
-/// A session with the endpoint (security policy None, anonymous), its event loop running on
-/// the current runtime: it connects, and reconnects whenever the connection is lost, forever.
-fn connect(c: &Config) -> Result<Arc<Session>, String> {
+/// `vajradb-opcua browse`: prints the variables below a node as a node list (see
+/// `BROWSE_USAGE`), and to standard error how many, and whether a limit stopped it early.
+fn run_browse() -> Result<(), String> {
+    let mut endpoint = "opc.tcp://127.0.0.1:4840/".to_string();
+    let mut root = NodeId::objects_folder_id();
+    let (mut depth, mut max) = (10, 100_000);
+    let mut args = std::env::args().skip(2);
+    while let Some(arg) = args.next() {
+        let mut value = || args.next().ok_or(format!("{arg} needs a value"));
+        let number = |s: String| s.parse::<usize>().map_err(|e| format!("{arg}: {e}"));
+        match arg.as_str() {
+            "--endpoint" => endpoint = value()?,
+            "--root" => {
+                let v = value()?;
+                root = v
+                    .parse()
+                    .map_err(|_| format!("--root: {v:?} is not a node id"))?;
+            }
+            "--depth" => depth = number(value()?)?,
+            "--max-nodes" => max = number(value()?)?,
+            "-h" | "--help" => {
+                println!("{BROWSE_USAGE}");
+                std::process::exit(0);
+            }
+            _ => return Err(format!("unknown argument {arg:?}\n{BROWSE_USAGE}")),
+        }
+    }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    rt.block_on(async {
+        let pki = std::env::temp_dir().join("vajradb-opcua-pki");
+        let session = connect(&endpoint, &pki)?;
+        tokio::time::timeout(CONNECT, session.wait_for_connection())
+            .await
+            .map_err(|_| format!("--endpoint {endpoint}: no connection within {CONNECT:?}"))?;
+        let found = browse::browse(&session, &root, depth, max).await;
+        let _ = tokio::time::timeout(GOODBYE, session.disconnect()).await;
+        let (found, stopped) = found?;
+        println!("# node id\ttag: the variables below {root} on {endpoint}");
+        for line in browse::lines(&found) {
+            println!("{line}");
+        }
+        eprintln!("{} variables", found.len());
+        if stopped {
+            eprintln!(
+                "stopped at --depth {depth} or --max-nodes {max}: there may be more; browse \
+                 further down with --root, or raise the limits"
+            );
+        }
+        Ok(())
+    })
+}
+
+/// Longest `browse` waits to connect.
+const CONNECT: Duration = Duration::from_secs(10);
+
+/// A session with `endpoint` (security policy None, anonymous), its event loop running on the
+/// current runtime: it connects, and reconnects whenever the connection is lost, forever. The
+/// client stack's certificate folders go in `pki`.
+fn connect(endpoint: &str, pki: &Path) -> Result<Arc<Session>, String> {
     let mut client = ClientBuilder::new()
         .application_name("VajraDB OPC UA connector")
         .application_uri("urn:vajradb-opcua")
         .product_uri("urn:vajradb-opcua")
-        // ponytail: with security None the client needs no certificate, but the stack still
-        // makes its PKI folders; they go in the buffer directory until encryption needs a
-        // `--pki` option.
-        .pki_dir(c.buffer.join("pki"))
+        .pki_dir(pki)
         .create_sample_keypair(false)
         .session_retry_limit(-1)
         .session_retry_initial(Duration::from_secs(1))
         .session_retry_max(Duration::from_secs(30))
         .client()
         .map_err(|e| e.join("; "))?;
-    let endpoint: EndpointDescription = (
-        c.endpoint.as_str(),
+    let description: EndpointDescription = (
+        endpoint,
         "None",
         MessageSecurityMode::None,
         UserTokenPolicy::anonymous(),
     )
         .into();
     let (session, event_loop) = client
-        .connect_to_endpoint_directly(endpoint, IdentityToken::Anonymous)
-        .map_err(|e| format!("--endpoint {}: {e}", c.endpoint))?;
-    tokio::spawn(watch(event_loop, session.clone(), c.endpoint.clone()));
+        .connect_to_endpoint_directly(description, IdentityToken::Anonymous)
+        .map_err(|e| format!("--endpoint {endpoint}: {e}"))?;
+    tokio::spawn(watch(event_loop, session.clone(), endpoint.to_string()));
     Ok(session)
 }
 
@@ -269,15 +348,20 @@ const RETRY_MIN: Duration = Duration::from_secs(5);
 /// The longest wait between two tries at refused nodes.
 const RETRY_MAX: Duration = Duration::from_secs(60);
 
-/// Keeps the subscription to `nodes` for as long as the connector runs: creates it once the
-/// OPC UA server takes it, and prints `subscribed to N of M nodes` after the first try at the
-/// nodes. Nodes the server refuses (an unknown node id, say) are logged and asked for again,
-/// after [`RETRY_MIN`] then doubling up to [`RETRY_MAX`], until the server takes them; and so
-/// are nodes the client stack could not subscribe to again after a reconnect. Data changes go
-/// to `tx`.
+/// The node list: each node's tag.
+type Tags = Arc<Mutex<HashMap<NodeId, String>>>;
+
+/// Keeps the subscription to the nodes in `tags` for as long as the connector runs: creates it
+/// once the OPC UA server takes it, and prints `subscribed to N of M nodes` after the first try
+/// at the nodes. Nodes the server refuses (an unknown node id, say) are logged and asked for
+/// again, after [`RETRY_MIN`] then doubling up to [`RETRY_MAX`], until the server takes them;
+/// and so are nodes the client stack could not subscribe to again after a reconnect. On SIGHUP
+/// it rereads the node list from `path` ([`reload`]) and subscribes at once to the nodes added
+/// and drops those removed. Data changes go to `tx`.
 async fn subscribe(
     session: Arc<Session>,
-    nodes: Vec<NodeId>,
+    tags: Tags,
+    path: PathBuf,
     tx: Sender<(NodeId, DataValue)>,
     sampling: u64,
     publishing: u64,
@@ -285,8 +369,11 @@ async fn subscribe(
     let mut refused = HashMap::new();
     let mut first = true;
     let mut wait = RETRY_MIN;
+    let mut hangup = hangups();
     loop {
         session.wait_for_connection().await;
+        let nodes: HashSet<NodeId> = tags.lock().unwrap().keys().cloned().collect();
+        refused.retain(|n, _| nodes.contains(n));
         match sync(&session, &nodes, &mut refused, &tx, sampling, publishing).await {
             Ok(()) if first => {
                 let n = nodes.len();
@@ -296,22 +383,88 @@ async fn subscribe(
             Ok(()) => {}
             Err(e) => eprintln!("subscribing: {e}; retrying in {wait:?}"),
         }
-        tokio::time::sleep(wait).await;
-        wait = if refused.is_empty() && !first {
-            RETRY_MIN
-        } else {
-            (wait * 2).min(RETRY_MAX)
-        };
+        tokio::select! {
+            _ = tokio::time::sleep(wait) => {
+                wait = if refused.is_empty() && !first {
+                    RETRY_MIN
+                } else {
+                    (wait * 2).min(RETRY_MAX)
+                };
+            }
+            _ = hangup.recv() => {
+                reload(&path, &tags);
+                wait = RETRY_MIN;
+            }
+        }
     }
 }
 
-/// One pass of [`subscribe`]: creates the subscription if the session has none, then asks for
-/// the monitored items of the nodes it lacks. `refused` holds the nodes the server refused, with
+/// A receiver of SIGHUPs: `recv` resolves on each. Never resolves where there are no signals.
+fn hangups() -> tokio::sync::mpsc::UnboundedReceiver<()> {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    #[cfg(unix)]
+    tokio::spawn(async move {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut hup = signal(SignalKind::hangup()).expect("SIGHUP handler");
+        while hup.recv().await.is_some() && tx.send(()).is_ok() {}
+    });
+    #[cfg(not(unix))]
+    std::mem::forget(tx);
+    rx
+}
+
+/// Rereads the node list from `path` into `tags`, logging each node added, removed or given
+/// another tag. A list that cannot be read or does not parse is refused, with the reason (the
+/// line, for a bad line), and `tags` is kept as it was.
+fn reload(path: &Path, tags: &Mutex<HashMap<NodeId, String>>) {
+    let new = std::fs::read_to_string(path)
+        .map_err(|e| e.to_string())
+        .and_then(|text| vajradb_opcua::nodes(&text));
+    let new: HashMap<NodeId, String> = match new {
+        Ok(new) => new.into_iter().collect(),
+        Err(e) => {
+            eprintln!(
+                "reloading {}: {e}; keeping the node list as it was",
+                path.display()
+            );
+            return;
+        }
+    };
+    let mut tags = tags.lock().unwrap();
+    let (mut added, mut retagged) = (0, 0);
+    for (node, tag) in &new {
+        match tags.get(node) {
+            None => {
+                eprintln!("node {node}: added, tag {tag:?}");
+                added += 1;
+            }
+            Some(old) if old != tag => {
+                eprintln!("node {node}: tag {old:?} is now {tag:?}");
+                retagged += 1;
+            }
+            Some(_) => {}
+        }
+    }
+    let removed = tags.keys().filter(|n| !new.contains_key(*n)).count();
+    for (node, tag) in tags.iter().filter(|(n, _)| !new.contains_key(*n)) {
+        eprintln!("node {node}: removed, tag {tag:?}");
+    }
+    eprintln!(
+        "reloaded {}: {} nodes, {added} added, {removed} removed, {retagged} with another tag",
+        path.display(),
+        new.len()
+    );
+    *tags = new;
+}
+
+/// One pass of [`subscribe`]: creates the subscription if the session has none, deletes the
+/// monitored items of nodes no longer listed, then asks for the monitored items of the nodes it
+/// lacks. `refused` holds the nodes the server refused, with
 /// why: a node is logged when it is first refused (or refused for a new reason) and when the
 /// server finally takes it.
 async fn sync(
     session: &Session,
-    nodes: &[NodeId],
+    nodes: &HashSet<NodeId>,
     refused: &mut HashMap<NodeId, StatusCode>,
     tx: &Sender<(NodeId, DataValue)>,
     sampling: u64,
@@ -325,9 +478,9 @@ async fn sync(
             .subscription_ids()
             .and_then(|ids| ids.first().copied());
         id.and_then(|id| state.get(id)).map(|s| {
-            let have: HashSet<NodeId> = s
+            let have: HashMap<NodeId, u32> = s
                 .monitored_items()
-                .map(|m| m.item_to_monitor().node_id.clone())
+                .map(|m| (m.item_to_monitor().node_id.clone(), m.id()))
                 .collect();
             (s.subscription_id(), have)
         })
@@ -336,10 +489,21 @@ async fn sync(
         Some(current) => current,
         None => (
             create_subscription(session, tx.clone(), publishing).await?,
-            HashSet::new(),
+            HashMap::new(),
         ),
     };
-    let missing: Vec<&NodeId> = nodes.iter().filter(|n| !have.contains(*n)).collect();
+    let dropped: Vec<u32> = have
+        .iter()
+        .filter(|(n, _)| !nodes.contains(*n))
+        .map(|(_, &item)| item)
+        .collect();
+    if !dropped.is_empty() {
+        session
+            .delete_monitored_items(id, &dropped)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    let missing: Vec<&NodeId> = nodes.iter().filter(|n| !have.contains_key(*n)).collect();
     if missing.is_empty() {
         return Ok(());
     }
@@ -411,7 +575,7 @@ fn now_ms() -> i64 {
 /// only if the buffer fails.
 fn receive(
     rx: &Receiver<(NodeId, DataValue)>,
-    tags: &HashMap<NodeId, String>,
+    tags: &Mutex<HashMap<NodeId, String>>,
     buffer: &Mutex<Buffer>,
     counts: &Counts,
     stop: &AtomicBool,
@@ -430,6 +594,7 @@ fn receive(
         };
         let now = now_ms();
         let mut readings = vec![];
+        let tags = tags.lock().unwrap();
         for (node, dv) in std::iter::once(first).chain(rx.try_iter().take(GROUP)) {
             let Some(tag) = tags.get(&node) else { continue };
             match vajradb_opcua::reading(tag, &dv, now) {
@@ -446,6 +611,7 @@ fn receive(
                 }
             }
         }
+        drop(tags);
         let n = readings.len() as u64;
         if n == 0 {
             continue;
