@@ -1,6 +1,6 @@
 //! `vajradb-cli`: admin and offline tools. Import CSV series into a server or into a new data
 //! directory, export tags as plain `(tag, t, value, quality)` files, inspect a data or summary
-//! file, and run the compression benchmark. The commands are described in the user guide
+//! file, run the compression benchmark, and make API tokens for the server. The commands are described in the user guide
 //! (docs/user/cli.md).
 
 use std::collections::HashMap;
@@ -29,8 +29,11 @@ const USAGE: &str = "usage:
   vajradb-cli export [--server URL] [--tag TAG] OUT
   vajradb-cli inspect FILE
   vajradb-cli bench [FILE]
+  vajradb-cli token --role read|write|admin [--name NAME] OUT
 
-  --server  the server's URL (default: http://127.0.0.1:8650)
+  --server  the server's URL, http:// or https:// (default: http://127.0.0.1:8650)
+  --ca      PEM file of the CA certificates to trust for https:// (default: the public CAs)
+  --token-file  file holding the server's API token (default: the VAJRADB_TOKEN variable)
   --dir     import into this new data directory instead of a server
   --tag     the tag (default for import: each file's name without extension; for export:
             every tag)
@@ -42,9 +45,13 @@ const USAGE: &str = "usage:
             none)
   --batch   points per write (default 10000)
   --format  file format of a new data directory (default: vortex)
-  OUT       ends in .csv or .parquet";
+  OUT       export: ends in .csv or .parquet; token: the new file the token goes in
+  --role    what the token may do: read, write (readings) or admin (tags too)
+  --name    who or what the token is for, kept in the tokens file";
 
 const DEFAULT_SERVER: &str = "http://127.0.0.1:8650";
+/// The environment variable holding the API token when `--token-file` is not given.
+const TOKEN_VAR: &str = "VAJRADB_TOKEN";
 
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
@@ -65,10 +72,13 @@ fn main() -> ExitCode {
                 "--max-gap",
                 "--batch",
                 "--format",
+                "--ca",
+                "--token-file",
             ],
             import,
         ),
-        "export" => run(&["--server", "--tag"], export),
+        "export" => run(&["--server", "--tag", "--ca", "--token-file"], export),
+        "token" => run(&["--role", "--name"], token),
         "inspect" => run(&[], |a| match &a.files[..] {
             [file] => inspect(file),
             _ => Err(format!("inspect takes one file\n{USAGE}").into()),
@@ -138,7 +148,19 @@ impl Args {
     }
 
     fn server(&self) -> Result<http::Server> {
-        http::Server::new(self.get("--server").unwrap_or(DEFAULT_SERVER))
+        let token = match self.get("--token-file") {
+            Some(file) => {
+                let t = fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
+                let t = t.trim();
+                if t.is_empty() {
+                    return Err(format!("{file}: empty").into());
+                }
+                Some(t.to_string())
+            }
+            None => std::env::var(TOKEN_VAR).ok().filter(|t| !t.is_empty()),
+        };
+        let url = self.get("--server").unwrap_or(DEFAULT_SERVER);
+        http::Server::new(url, self.get("--ca"), token)
     }
 }
 
@@ -282,6 +304,43 @@ fn import_offline(
         println!("{tag}: {} points", points.len());
     }
     snapshot.seal(|blocks| archive.write(blocks))
+}
+
+/// Makes a token: 32 random bytes in hex, written to a new file readable by its owner only;
+/// prints its line for the server's tokens file (its SHA-256, role and name).
+fn token(a: Args) -> Result<()> {
+    let [out] = &a.files[..] else {
+        return Err(format!("token takes one output file\n{USAGE}").into());
+    };
+    let role = a
+        .get("--role")
+        .ok_or("token needs --role read, write or admin")?;
+    if !["read", "write", "admin"].contains(&role) {
+        return Err(format!("--role: no role {role:?}; read, write or admin").into());
+    }
+    let name = a.get("--name").unwrap_or("");
+    if name.contains(['\n', '\r']) {
+        return Err("--name: one line only".into());
+    }
+    let mut bytes = [0u8; 32];
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut bytes)
+        .map_err(|_| "no random numbers from the operating system")?;
+    let token = hex(&bytes);
+    let hash =
+        hex(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, token.as_bytes()).as_ref());
+    let mut file = fs::OpenOptions::new();
+    file.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut file, 0o600);
+    let mut file = file.open(out).map_err(|e| format!("{out}: {e}"))?;
+    std::io::Write::write_all(&mut file, format!("{token}\n").as_bytes())?;
+    file.sync_all()?;
+    println!("{}", format!("{hash} {role} {name}").trim_end());
+    Ok(())
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn export(a: Args) -> Result<()> {

@@ -10,4 +10,7 @@ repository.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 twox-hash.workspace = true
-ureq.workspace = true
+ureq = { workspace = true, features = ["rustls"] }
+
+[dev-dependencies]
+rcgen.workspace = true

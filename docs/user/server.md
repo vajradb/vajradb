@@ -14,10 +14,12 @@ cargo run --release -p vajradb-server -- --dir data
 | `--listen` | `127.0.0.1:8650` | Address and port to serve HTTP on |
 | `--seal-every` | `600` | Seconds between seals |
 | `--format` | `vortex` | File format for new archive files: `vortex` or `parquet` |
+| `--tokens` | none | File of the API tokens it accepts (see [Authentication and TLS](#authentication-and-tls)); without it there is no authentication |
+| `--tls-cert`, `--tls-key` | none | Certificate chain and private key (PEM files) to serve HTTPS with instead of HTTP |
 
 It prints `listening on ADDRESS` once it is ready. Ctrl-C or SIGTERM stops it: it finishes the requests in flight, seals, and exits. If it is killed or the machine loses power instead, it replays its write-ahead log on the next start, so no acknowledged reading is lost.
 
-The HTTP API has no authentication or TLS yet, so the default address only accepts connections from the same machine.
+Without `--tokens` the API has no authentication, so the default address only accepts connections from the same machine. Before listening on any other address, set up [authentication and TLS](#authentication-and-tls); started on another address without `--tokens`, the server logs a `WARNING` at start.
 
 ### As a systemd service
 
@@ -35,6 +37,68 @@ WantedBy=multi-user.target
 ```
 
 Running as a Windows service is planned.
+
+## Authentication and TLS
+
+With `--tokens`, every request needs a bearer token, and each token has a role that says what it may do. With `--tls-cert` and `--tls-key`, the server speaks HTTPS only, so tokens and data are encrypted on the network. Use both whenever the server listens beyond `127.0.0.1`.
+
+| Role | May |
+|---|---|
+| `read` | Query: `GET /tags`, `/snapshot`, `/recorded`, `/interpolated`, `/plot`, `/time-weighted` |
+| `write` | What `read` may, and write readings: `POST /points`. For connectors and importers |
+| `admin` | What `write` may, and change tags: `PUT /tags` |
+
+A request without a token, or with one the server does not know, gets `401 Unauthorized`; a known token whose role is too low gets `403 Forbidden`. Writing output tags, when they come, will need a role of its own that none of these grants.
+
+### 1. Make tokens
+
+`vajradb-cli token` makes a token (32 random bytes, in hex), writes it to a new file only its owner can read, and prints the line for the server's tokens file:
+
+```sh
+vajradb-cli token --role admin --name "ops team" ops.token >> /etc/vajradb/tokens
+vajradb-cli token --role write --name "mqtt line 1" mqtt.token >> /etc/vajradb/tokens
+vajradb-cli token --role read --name grafana grafana.token >> /etc/vajradb/tokens
+```
+
+Hand each token file to the client that uses it, and keep the tokens file with the server. The tokens file holds one token per line: the token's SHA-256 hash, its role and a name for people; blank lines and lines starting with `#` are skipped:
+
+```text
+# hash role name
+3f0a...e91c admin ops team
+b77d...04a2 write mqtt line 1
+```
+
+It holds only hashes, so it does not reveal the tokens; still, keep it writable by root only, since whoever can change it can add a token. The server reads it at start: to add or revoke a token, change the file and restart the server. A file with an unreadable line, or with no tokens, stops the server at start with the line's number.
+
+### 2. Get a certificate
+
+Any certificate and key in PEM files work: from the plant's own CA, or from a public CA if the server has a public name. The certificate must name the host clients connect to (its DNS name or IP address). For a test, a self-signed one does:
+
+```sh
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 365 \
+  -subj /CN=historian -addext "subjectAltName=DNS:historian,IP:10.0.0.5" \
+  -keyout /etc/vajradb/key.pem -out /etc/vajradb/cert.pem
+```
+
+Clients then need that certificate (or the private CA's) as their CA file. Keep the key readable by the server's user only. Certificates are read at start: restart the server after renewing one.
+
+### 3. Start the server
+
+```sh
+vajradb-server --dir /var/lib/vajradb --listen 0.0.0.0:8650 --tokens /etc/vajradb/tokens \
+  --tls-cert /etc/vajradb/cert.pem --tls-key /etc/vajradb/key.pem
+```
+
+### 4. Use the tokens
+
+Each client sends its token in an `Authorization: Bearer TOKEN` header, over `https://`:
+
+```sh
+curl --cacert /etc/vajradb/cert.pem -H "Authorization: Bearer $(cat grafana.token)" \
+  'https://historian:8650/snapshot?tag=plant%2Farea1%2FTI-101'
+```
+
+The [command-line tool](cli.md) takes `--ca` and `--token-file` (or the `VAJRADB_TOKEN` variable), and the [MQTT connector](mqtt.md#tls-and-logins) `--server-ca` and `--token-file`. Tokens and passwords are never taken on a command line, where other users of the machine can see them.
 
 ## Tags
 

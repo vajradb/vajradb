@@ -2,8 +2,8 @@
 //! write-ahead log before acknowledging them, seals them into the archive periodically and on
 //! shutdown, and answers the historian queries over HTTP/JSON.
 //!
-//! Usage: `vajradb-server [--dir DIR] [--listen ADDR] [--seal-every SECONDS] [--format F]`.
-//! The HTTP API is in [`api`]; the endpoints are described in the user guide
+//! Usage: see `USAGE`. The HTTP API is in [`api`], its authentication in [`auth`]; the
+//! endpoints and how to set up tokens and TLS are described in the user guide
 //! (docs/user/server.md).
 
 use std::error::Error;
@@ -12,25 +12,35 @@ use std::process::ExitCode;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
+use axum_server::tls_rustls::RustlsConfig;
 use vajradb::archive::Archive;
 use vajradb::catalog::Catalog;
 use vajradb::file::Format;
 use vajradb::snapshot::Snapshot;
 
 mod api;
+mod auth;
 
 const USAGE: &str = "usage: vajradb-server [--dir DIR] [--listen ADDR] [--seal-every SECONDS] \
-[--format vortex|parquet]
+[--format vortex|parquet] [--tokens FILE] [--tls-cert FILE --tls-key FILE]
   --dir         data directory (default: data)
   --listen      address to serve HTTP on (default: 127.0.0.1:8650)
   --seal-every  seconds between seals (default: 600)
-  --format      file format for new archive files (default: vortex)";
+  --format      file format for new archive files (default: vortex)
+  --tokens      file of accepted tokens' hashes and roles (default: none, no authentication)
+  --tls-cert    certificate chain (PEM) to serve HTTPS with, together with --tls-key
+  --tls-key     the certificate's private key (PEM)";
+
+/// Longest a stop waits for requests in flight.
+const DRAIN: Duration = Duration::from_secs(30);
 
 struct Config {
     dir: PathBuf,
     listen: String,
     seal_every: Duration,
     format: Format,
+    tokens: Option<PathBuf>,
+    tls: Option<(PathBuf, PathBuf)>,
 }
 
 fn config() -> Result<Config, String> {
@@ -39,7 +49,10 @@ fn config() -> Result<Config, String> {
         listen: "127.0.0.1:8650".into(),
         seal_every: Duration::from_secs(600),
         format: Format::Vortex,
+        tokens: None,
+        tls: None,
     };
+    let (mut cert, mut key) = (None, None);
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
@@ -57,6 +70,9 @@ fn config() -> Result<Config, String> {
                     .find(|x| x.extension() == f)
                     .ok_or(format!("--format: no format {f:?}"))?;
             }
+            "--tokens" => c.tokens = Some(value()?.into()),
+            "--tls-cert" => cert = Some(value()?.into()),
+            "--tls-key" => key = Some(value()?.into()),
             "-h" | "--help" => {
                 println!("{USAGE}");
                 std::process::exit(0);
@@ -64,6 +80,11 @@ fn config() -> Result<Config, String> {
             _ => return Err(format!("unknown argument {arg:?}\n{USAGE}")),
         }
     }
+    c.tls = match (cert, key) {
+        (Some(cert), Some(key)) => Some((cert, key)),
+        (None, None) => None,
+        _ => return Err("--tls-cert and --tls-key go together".into()),
+    };
     Ok(c)
 }
 
@@ -107,6 +128,26 @@ async fn main() -> ExitCode {
 }
 
 async fn serve(c: Config) -> Result<(), Box<dyn Error + Send + Sync>> {
+    // Read the security settings first: a typo there should stop the server before it opens
+    // anything.
+    let tokens = match &c.tokens {
+        Some(path) => Some(Arc::new(auth::Tokens::load(path)?)),
+        None => None,
+    };
+    let tls = match &c.tls {
+        Some((cert, key)) => {
+            install_provider();
+            let config = RustlsConfig::from_pem_file(cert, key).await.map_err(|e| {
+                format!(
+                    "TLS certificate {} or key {}: {e}",
+                    cert.display(),
+                    key.display()
+                )
+            })?;
+            Some(config)
+        }
+        None => None,
+    };
     let catalog = Arc::new(RwLock::new(Catalog::open(&c.dir)?));
     let archive = Archive::open(&c.dir.join("archive"), c.format)?;
     let sealed: Vec<_> = catalog
@@ -142,12 +183,37 @@ async fn serve(c: Config) -> Result<(), Box<dyn Error + Send + Sync>> {
         }
     });
 
-    let app = api::router(db.clone());
-    let listener = tokio::net::TcpListener::bind(&c.listen).await?;
-    println!("listening on {}", listener.local_addr()?);
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown())
-        .await?;
+    let app = api::router(db.clone(), tokens.clone()).into_make_service();
+    let listener = std::net::TcpListener::bind(&c.listen)?;
+    let addr = listener.local_addr()?;
+    if tokens.is_none() && !addr.ip().is_loopback() {
+        eprintln!(
+            "vajradb-server: WARNING: listening on {addr} WITHOUT AUTHENTICATION: anyone who \
+             can reach this address can read, write and change tags. Give --tokens (see \
+             docs/user/server.md), or listen on 127.0.0.1."
+        );
+    }
+    let handle = axum_server::Handle::new();
+    let stop = handle.clone();
+    tokio::spawn(async move {
+        shutdown().await;
+        stop.graceful_shutdown(Some(DRAIN));
+    });
+    println!("listening on {addr}");
+    match tls {
+        Some(tls) => {
+            axum_server::from_tcp_rustls(listener, tls)?
+                .handle(handle)
+                .serve(app)
+                .await?
+        }
+        None => {
+            axum_server::from_tcp(listener)?
+                .handle(handle)
+                .serve(app)
+                .await?
+        }
+    }
     let sealer = db.clone();
     tokio::task::spawn_blocking(move || sealer.seal()).await??;
     Ok(())
@@ -166,4 +232,11 @@ async fn shutdown() {
     }
     #[cfg(not(unix))]
     let _ = tokio::signal::ctrl_c().await;
+}
+
+/// Makes aws-lc-rs rustls's crypto provider. It is the only one built in; installing it also
+/// covers a build where a dependency turns on another one, which would leave rustls without a
+/// default.
+fn install_provider() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }

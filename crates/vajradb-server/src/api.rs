@@ -16,13 +16,15 @@ use vajradb::query::Series;
 use vajradb::snapshot::Quality;
 
 use crate::Db;
+use crate::auth::{self, Tokens};
 
 /// Most values one query may return.
 const MAX_VALUES: i64 = 1_000_000;
 
-/// The API's routes, serving `db`.
-pub fn router(db: Arc<Db>) -> Router {
-    Router::new()
+/// The API's routes, serving `db`; with `tokens`, every request needs a bearer token whose
+/// role allows it.
+pub fn router(db: Arc<Db>, tokens: Option<Arc<Tokens>>) -> Router {
+    let router = Router::new()
         .route("/tags", get(tags).put(set_tag))
         .route("/points", post(write))
         .route("/snapshot", get(current))
@@ -30,8 +32,13 @@ pub fn router(db: Arc<Db>) -> Router {
         .route("/interpolated", get(interpolated))
         .route("/plot", get(plot))
         .route("/time-weighted", get(time_weighted))
-        .with_state(db)
+        .with_state(db);
+    match tokens {
+        Some(t) => router.layer(axum::middleware::from_fn_with_state(t, auth::check)),
+        None => router,
+    }
 }
+
 /// An error answer: its status and a message.
 struct ApiError(StatusCode, String);
 

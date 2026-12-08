@@ -1,7 +1,9 @@
 //! Runs an embedded MQTT broker, a `vajradb-server` and the connector, publishes readings in
 //! both styles (plain Unified Namespace JSON and Sparkplug B) and checks the server stored them
 //! under the right tags, skipping a tag not in its catalog. Then checks nothing is lost when the
-//! server is stopped mid-stream, when the connector is killed, and when it is stopped.
+//! server is stopped mid-stream, when the connector is killed, and when it is stopped. And
+//! runs it all secured: a TLS broker that requires a client certificate and a login, and an
+//! HTTPS server that requires a token.
 //!
 //! The server binary must be built: `cargo test` at the workspace root builds it; alone, run
 //! `cargo build -p vajradb-server` first.
@@ -33,8 +35,14 @@ impl Drop for Process {
 /// Starts `program` and returns it with the first line it prints. The rest of its output is
 /// read and dropped, so it can keep printing.
 fn start(program: PathBuf, args: &[&str]) -> (Process, String) {
+    start_env(program, args, &[])
+}
+
+/// [`start`] with these environment variables.
+fn start_env(program: PathBuf, args: &[&str], env: &[(&str, &str)]) -> (Process, String) {
     let mut child = Command::new(&program)
         .args(args)
+        .envs(env.iter().copied())
         .stdout(Stdio::piped())
         .spawn()
         .unwrap_or_else(|e| panic!("{}: {e}", program.display()));
@@ -469,4 +477,197 @@ fn a_stopped_connector_exits_0_and_loses_nothing() {
     let _connector = s.connector("50");
     s.expect(100);
     s.clean();
+}
+
+/// Writes a self-signed certificate for 127.0.0.1 and its key as `NAME.pem` and `NAME.key`
+/// in `dir`; returns their paths.
+fn certificate(dir: &std::path::Path, name: &str) -> (String, String) {
+    let c = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+    let (cert, key) = (
+        dir.join(format!("{name}.pem")),
+        dir.join(format!("{name}.key")),
+    );
+    std::fs::write(&cert, c.cert.pem()).unwrap();
+    std::fs::write(&key, c.signing_key.serialize_pem()).unwrap();
+    let s = |p: PathBuf| p.to_str().unwrap().to_string();
+    (s(cert), s(key))
+}
+
+fn sha256_hex(s: &str) -> String {
+    use std::fmt::Write;
+    let d = ring_sha256(s.as_bytes());
+    d.iter().fold(String::new(), |mut h, b| {
+        write!(h, "{b:02x}").unwrap();
+        h
+    })
+}
+
+fn ring_sha256(data: &[u8]) -> Vec<u8> {
+    aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, data)
+        .as_ref()
+        .to_vec()
+}
+
+#[test]
+fn a_tls_broker_with_a_login_and_an_https_server_with_tokens() {
+    let dir = std::env::temp_dir().join(format!("vajradb-mqtt-tls-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let d = |f: &str| dir.join(f).to_str().unwrap().to_string();
+    let (broker_cert, broker_key) = certificate(&dir, "broker");
+    let (client_cert, client_key) = certificate(&dir, "client");
+    let (server_cert, server_key) = certificate(&dir, "server");
+
+    // The broker: TLS, a client certificate signed by `client` (here, itself), and a login.
+    let port = free_port();
+    let connections = json!({
+        "connection_timeout_ms": 60000,
+        "max_payload_size": 1048576,
+        "max_inflight_count": 100,
+        "dynamic_filters": true,
+        "auth": {"historian": "broker-pass", "publisher": "pub-pass"}
+    });
+    let config = json!({
+        "id": 0,
+        "router": {
+            "max_connections": 100,
+            "max_outgoing_packet_count": 200,
+            "max_segment_size": 104857600,
+            "max_segment_count": 10
+        },
+        "v4": {"1": {
+            "name": "v4-tls",
+            "listen": format!("127.0.0.1:{port}"),
+            "next_connection_delay_ms": 1,
+            "tls": {"capath": client_cert, "certpath": broker_cert, "keypath": broker_key},
+            "connections": connections
+        }},
+        "connections": connections
+    });
+    let config: rumqttd::Config = serde_json::from_value(config).unwrap();
+    std::thread::spawn(move || rumqttd::Broker::new(config).start().unwrap());
+
+    // The server: HTTPS, and a token per role the test needs.
+    let (write, admin) = ("w".repeat(64), "a".repeat(64));
+    let tokens = format!(
+        "{} write mqtt\n{} admin test\n",
+        sha256_hex(&write),
+        sha256_hex(&admin)
+    );
+    std::fs::write(dir.join("tokens"), tokens).unwrap();
+    std::fs::write(dir.join("write.token"), format!("{write}\n")).unwrap();
+    let (bin, server_bin) = binaries();
+    let (_server, line) = start(
+        server_bin,
+        &[
+            "--dir",
+            &d("data"),
+            "--listen",
+            "127.0.0.1:0",
+            "--tokens",
+            &d("tokens"),
+            "--tls-cert",
+            &server_cert,
+            "--tls-key",
+            &server_key,
+        ],
+    );
+    let base = format!("https://{}", line.strip_prefix("listening on ").unwrap());
+    let ca = ureq::tls::Certificate::from_pem(&std::fs::read(&server_cert).unwrap()).unwrap();
+    let roots = ureq::tls::RootCerts::Specific(std::sync::Arc::new(vec![ca]));
+    let https: ureq::Agent = ureq::Agent::config_builder()
+        .tls_config(ureq::tls::TlsConfig::builder().root_certs(roots).build())
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let put = https
+        .put(format!("{base}/tags"))
+        .header("Authorization", format!("Bearer {admin}"))
+        .header("Content-Type", "application/json")
+        .send(json!({"tag": TI, "codec": "lossless"}).to_string())
+        .unwrap();
+    assert_eq!(put.status().as_u16(), 204);
+
+    // The connector: the password from the environment, the token from a file.
+    let broker_arg = format!("127.0.0.1:{port}");
+    let (_connector, line) = start_env(
+        bin,
+        &[
+            "--broker",
+            &broker_arg,
+            "--ca",
+            &broker_cert,
+            "--cert",
+            &client_cert,
+            "--key",
+            &client_key,
+            "--username",
+            "historian",
+            "--server",
+            &base,
+            "--server-ca",
+            &server_cert,
+            "--token-file",
+            &d("write.token"),
+            "--buffer",
+            &d("buffer"),
+            "--topic",
+            "plant/#",
+            "--batch-ms",
+            "100",
+        ],
+        &[("VAJRADB_MQTT_PASSWORD", "broker-pass")],
+    );
+    assert!(line.starts_with("subscribed"), "{line}");
+
+    let publisher = |password: &str| {
+        let mut options = MqttOptions::new("tls-publisher", "127.0.0.1", port);
+        options.set_transport(rumqttc::Transport::tls_with_config(
+            rumqttc::TlsConfiguration::Simple {
+                ca: std::fs::read(&broker_cert).unwrap(),
+                alpn: None,
+                client_auth: Some((
+                    std::fs::read(&client_cert).unwrap(),
+                    std::fs::read(&client_key).unwrap(),
+                )),
+            },
+        ));
+        options.set_credentials("publisher", password);
+        rumqttc::Client::new(options, 100)
+    };
+    // The broker refuses a wrong password, so the connector's login is what let it in.
+    let (_, mut refused) = publisher("wrong");
+    let first = refused
+        .iter()
+        .find(|e| !matches!(e, Ok(rumqttc::Event::Outgoing(_))));
+    assert!(matches!(first, Some(Err(_))), "{first:?}");
+
+    let (client, mut connection) = publisher("pub-pass");
+    std::thread::spawn(move || for _ in connection.iter() {});
+    let reading = json!({"value": 7.5, "timestamp": T0});
+    client
+        .publish(TI, QoS::AtLeastOnce, false, reading.to_string())
+        .unwrap();
+
+    let path = format!(
+        "{base}/recorded?tag={}&start=0&end=9999999999999",
+        TI.replace('/', "%2F")
+    );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let stored = loop {
+        let mut answer = https
+            .get(&path)
+            .header("Authorization", format!("Bearer {write}"))
+            .call()
+            .unwrap();
+        let points: Vec<Value> = answer.body_mut().read_json().unwrap_or_default();
+        if !points.is_empty() || Instant::now() > deadline {
+            break points;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(stored, [json!({"t": T0, "v": 7.5, "q": 0})]);
+    drop(_connector);
+    drop(_server);
+    std::fs::remove_dir_all(&dir).unwrap();
 }

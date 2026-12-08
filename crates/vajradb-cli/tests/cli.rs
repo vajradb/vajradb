@@ -1,6 +1,7 @@
 //! Runs `vajradb-cli` against the server binary: imports CSV series, reads them back through
 //! the server, exports every tag and checks the export bit for bit; imports into a new data
-//! directory offline; inspects archive files; runs the benchmark on a CSV.
+//! directory offline; inspects archive files; runs the benchmark on a CSV; makes tokens and
+//! imports and exports through a server that requires them, over HTTPS.
 //!
 //! Needs `vajradb-server` built next to `vajradb-cli`, as `cargo test` at the workspace root
 //! does (its own tests need it).
@@ -23,6 +24,10 @@ struct Server {
 
 impl Server {
     fn start(dir: &Path) -> Server {
+        Server::start_with(dir, &[])
+    }
+
+    fn start_with(dir: &Path, args: &[&str]) -> Server {
         let exe = Path::new(env!("CARGO_BIN_EXE_vajradb-cli"))
             .with_file_name(format!("vajradb-server{}", std::env::consts::EXE_SUFFIX));
         assert!(
@@ -32,6 +37,7 @@ impl Server {
         );
         let mut child = Command::new(exe)
             .args(["--dir", dir.to_str().unwrap(), "--listen", "127.0.0.1:0"])
+            .args(args)
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
@@ -89,6 +95,7 @@ impl Drop for Server {
 fn cli(args: &[&str]) -> (bool, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_vajradb-cli"))
         .args(args)
+        .env_remove("VAJRADB_TOKEN")
         .output()
         .unwrap();
     let text =
@@ -370,5 +377,118 @@ fn bench_runs_on_a_csv() {
     assert_eq!(text.lines().count(), 10, "{text}");
     let (success, _) = cli(&["bench", "/no/such/file.csv"]);
     assert!(!success);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn tokens_it_makes_open_an_https_server() {
+    let dir = temp_dir("https");
+    let p = |f: &str| dir.join(f).to_str().unwrap().to_string();
+    let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+    std::fs::write(dir.join("cert.pem"), cert.cert.pem()).unwrap();
+    std::fs::write(dir.join("key.pem"), cert.signing_key.serialize_pem()).unwrap();
+
+    // A token goes to its own file, owner-only; its line goes to the server's tokens file.
+    let admin = ok(&[
+        "token",
+        "--role",
+        "admin",
+        "--name",
+        "ops team",
+        &p("admin.token"),
+    ]);
+    let read = ok(&["token", "--role", "read", &p("read.token")]);
+    assert!(
+        admin.ends_with(" admin ops team\n") && read.ends_with(" read\n"),
+        "{admin}{read}"
+    );
+    let token = std::fs::read_to_string(dir.join("read.token")).unwrap();
+    assert_eq!(token.trim().len(), 64);
+    assert!(token.trim().bytes().all(|b| b.is_ascii_hexdigit()));
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(dir.join("read.token"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+    assert!(!admin.contains(token.trim()) && !read.contains(token.trim()));
+    let (made, text) = cli(&["token", "--role", "read", &p("read.token")]);
+    assert!(!made, "a token file is never overwritten: {text}");
+    assert!(!cli(&["token", "--role", "owner", &p("x.token")]).0);
+    std::fs::write(dir.join("tokens"), admin + &read).unwrap();
+
+    let data = dir.join("data");
+    let server = Server::start_with(
+        &data,
+        &[
+            "--tokens",
+            &p("tokens"),
+            "--tls-cert",
+            &p("cert.pem"),
+            "--tls-key",
+            &p("key.pem"),
+        ],
+    );
+    let url = format!("https://{}", server.addr);
+    let points: Vec<_> = (0..100).map(|t| (t, t as f64 * 0.25)).collect();
+    let file = csv(&dir, "flow.csv", &points);
+    let import = |token: &str| {
+        cli(&[
+            "import",
+            "--server",
+            &url,
+            "--ca",
+            &p("cert.pem"),
+            "--token-file",
+            &p(token),
+            "--codec",
+            "lossless",
+            &file,
+        ])
+    };
+    let (imported, text) = import("read.token");
+    assert!(!imported && text.contains("403"), "{text}");
+    let (imported, text) = import("admin.token");
+    assert!(imported, "{text}");
+
+    // The token from the environment; without one, 401; without the CA, no connection.
+    let out = |name: &str| dir.join(name);
+    let export = Command::new(env!("CARGO_BIN_EXE_vajradb-cli"))
+        .args([
+            "export",
+            "--server",
+            &url,
+            "--ca",
+            &p("cert.pem"),
+            &p("flow-out.csv"),
+        ])
+        .env("VAJRADB_TOKEN", token.trim())
+        .output()
+        .unwrap();
+    assert!(export.status.success(), "{export:?}");
+    let rows = read_csv(&out("flow-out.csv"));
+    assert_eq!(rows.len(), points.len());
+    for (row, (t, v)) in rows.iter().zip(&points) {
+        assert_eq!((row.0.as_str(), row.1, row.2), ("flow", *t, v.to_bits()));
+    }
+    let (exported, text) = cli(&[
+        "export",
+        "--server",
+        &url,
+        "--ca",
+        &p("cert.pem"),
+        &p("b.csv"),
+    ]);
+    assert!(!exported && text.contains("401"), "{text}");
+    let (exported, _) = cli(&[
+        "export",
+        "--server",
+        &url,
+        "--token-file",
+        &p("read.token"),
+        &p("c.csv"),
+    ]);
+    assert!(!exported);
+    server.stop();
     std::fs::remove_dir_all(&dir).unwrap();
 }

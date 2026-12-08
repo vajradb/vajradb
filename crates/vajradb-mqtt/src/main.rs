@@ -22,21 +22,37 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rumqttc::{
     Client, Event, MqttOptions, Outgoing, Packet, Publish, QoS, RecvTimeoutError, SubscribeFilter,
+    TlsConfiguration, Transport,
 };
 use vajradb_connect::{Buffer, Error, Reading};
 use vajradb_mqtt::sparkplug::Decoder;
 use vajradb_mqtt::uns;
 
 const USAGE: &str = "usage: vajradb-mqtt [--broker HOST:PORT] [--server URL] [--topic FILTER]... \
-[--client-id ID] [--buffer DIR] [--buffer-mb MB] [--batch-size N] [--batch-ms MS]
+[--client-id ID] [--buffer DIR] [--buffer-mb MB] [--batch-size N] [--batch-ms MS] \
+[--ca FILE [--cert FILE --key FILE]] [--username NAME [--password-file FILE]] \
+[--server-ca FILE] [--token-file FILE]
   --broker      MQTT broker to subscribe to (default: 127.0.0.1:1883)
-  --server      VajraDB server to send to (default: http://127.0.0.1:8650)
+  --ca          connect to the broker over TLS, trusting the CA certificates in this PEM file
+  --cert        client certificate (PEM) to present to the broker, with --key
+  --key         the client certificate's private key (PEM)
+  --username    user name to log in to the broker with
+  --password-file  file holding the broker password (default: the VAJRADB_MQTT_PASSWORD
+                variable)
+  --server      VajraDB server to send to, http:// or https:// (default: http://127.0.0.1:8650)
+  --server-ca   PEM file of the CA certificates to trust for an https:// server (default: the
+                public CAs)
+  --token-file  file holding the server's API token (default: the VAJRADB_TOKEN variable)
   --topic       topic filter to subscribe to, repeatable (default: #)
   --client-id   MQTT client id, which names the broker's session (default: vajradb-mqtt)
   --buffer      directory of the on-disk buffer, one per connector (default: vajradb-mqtt-buffer)
   --buffer-mb   largest the buffer grows while the server is unreachable (default: 1024)
   --batch-size  readings per request to the server (default: 1000)
   --batch-ms    longest a reading waits before it is sent, in milliseconds (default: 1000)";
+
+/// The environment variables secrets are read from when no file is given.
+const PASSWORD_VAR: &str = "VAJRADB_MQTT_PASSWORD";
+const TOKEN_VAR: &str = "VAJRADB_TOKEN";
 
 /// Messages accepted but not yet synced and acknowledged to the broker.
 const PENDING: usize = 512;
@@ -59,6 +75,12 @@ struct Config {
     buffer_max: u64,
     batch_size: usize,
     batch_wait: Duration,
+    /// TLS to the broker: its CA certificates, and the client certificate and key, if any.
+    tls: Option<TlsConfiguration>,
+    username: Option<String>,
+    password_file: Option<PathBuf>,
+    server_ca: Option<PathBuf>,
+    token_file: Option<PathBuf>,
 }
 
 fn config() -> Result<Config, String> {
@@ -72,7 +94,13 @@ fn config() -> Result<Config, String> {
         buffer_max: 1024 << 20,
         batch_size: 1000,
         batch_wait: Duration::from_secs(1),
+        tls: None,
+        username: None,
+        password_file: None,
+        server_ca: None,
+        token_file: None,
     };
+    let (mut ca, mut cert, mut key) = (None, None, None);
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
@@ -91,6 +119,13 @@ fn config() -> Result<Config, String> {
             "--buffer-mb" => c.buffer_max = number(value()?)?.max(1) << 20,
             "--batch-size" => c.batch_size = number(value()?)?.max(1) as usize,
             "--batch-ms" => c.batch_wait = Duration::from_millis(number(value()?)?),
+            "--ca" => ca = Some(value()?),
+            "--cert" => cert = Some(value()?),
+            "--key" => key = Some(value()?),
+            "--username" => c.username = Some(value()?),
+            "--password-file" => c.password_file = Some(value()?.into()),
+            "--server-ca" => c.server_ca = Some(value()?.into()),
+            "--token-file" => c.token_file = Some(value()?.into()),
             "-h" | "--help" => {
                 println!("{USAGE}");
                 std::process::exit(0);
@@ -100,6 +135,24 @@ fn config() -> Result<Config, String> {
     }
     if c.topics.is_empty() {
         c.topics.push("#".into());
+    }
+    let read = |f: String| std::fs::read(&f).map_err(|e| format!("{f}: {e}"));
+    let client_auth = match (cert, key) {
+        (Some(cert), Some(key)) => Some((read(cert)?, read(key)?)),
+        (None, None) => None,
+        _ => return Err("--cert and --key go together".into()),
+    };
+    c.tls = match (ca, client_auth) {
+        (Some(ca), client_auth) => Some(TlsConfiguration::Simple {
+            ca: read(ca)?,
+            alpn: None,
+            client_auth,
+        }),
+        (None, None) => None,
+        (None, Some(_)) => return Err("--cert needs --ca: a client certificate is for TLS".into()),
+    };
+    if c.password_file.is_some() && c.username.is_none() {
+        return Err("--password-file needs --username".into());
     }
     Ok(c)
 }
@@ -118,6 +171,25 @@ struct Counts {
 fn main() -> ExitCode {
     let c = match config() {
         Ok(c) => c,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    // aws-lc-rs is the only provider built in; installing it also covers a build where a
+    // dependency turns on another one, which would leave rustls without a default.
+    install_provider();
+    let secrets = (|| {
+        let password = match &c.username {
+            Some(_) => vajradb_connect::secret(PASSWORD_VAR, c.password_file.as_deref())?,
+            None => None,
+        };
+        let token = vajradb_connect::secret(TOKEN_VAR, c.token_file.as_deref())?;
+        let client = vajradb_connect::Client::secured(&c.server, token, c.server_ca.as_deref())?;
+        io::Result::Ok((password, client))
+    })();
+    let (password, client) = match secrets {
+        Ok(s) => s,
         Err(e) => {
             eprintln!("{e}");
             return ExitCode::FAILURE;
@@ -142,14 +214,13 @@ fn main() -> ExitCode {
     stop_on_signal(stop.clone());
     let result = std::thread::scope(|s| {
         let sender = s.spawn(|| {
-            let client = vajradb_connect::Client::new(&c.server);
             if let Err(e) = send(&buffer, client, c.batch_size, c.batch_wait, &counts, &stop) {
                 // Readings not synced were not acknowledged: the broker sends them again.
                 eprintln!("buffer {}: {e}", c.buffer.display());
                 std::process::exit(1);
             }
         });
-        let result = receive(&c, &buffer, &counts, &stop);
+        let result = receive(&c, password, &buffer, &counts, &stop);
         stop.store(true, Relaxed);
         sender.thread().unpark();
         result
@@ -164,6 +235,12 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Makes aws-lc-rs rustls's crypto provider, for TLS to the broker (the server's client names
+/// its provider itself).
+fn install_provider() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
 /// Sets `stop` on Ctrl-C, or SIGTERM (how systemd stops a service).
@@ -201,6 +278,7 @@ fn now_ms() -> i64 {
 /// only if the buffer fails.
 fn receive(
     c: &Config,
+    password: Option<String>,
     buffer: &Mutex<Buffer>,
     counts: &Counts,
     stop: &AtomicBool,
@@ -211,6 +289,12 @@ fn receive(
     // The broker keeps the subscriptions and the messages that arrive while we are down.
     options.set_clean_session(false);
     options.set_manual_acks(true);
+    if let Some(tls) = &c.tls {
+        options.set_transport(Transport::tls_with_config(tls.clone()));
+    }
+    if let Some(user) = &c.username {
+        options.set_credentials(user, password.unwrap_or_default());
+    }
     // Room for every pending ack: the requests are only read when the connection is polled.
     let (client, mut connection) = Client::new(options, 2 * PENDING);
     let mut sparkplug = Decoder::default();

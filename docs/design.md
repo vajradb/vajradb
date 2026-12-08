@@ -82,6 +82,7 @@ SQL may come through DataFusion, with these as custom functions.
   - **A listening application.** It learns aliases from births and never sends commands (no rebirth requests): writing to the field waits for output tags.
   - **Batches by count or time** (1000 readings or 1 second by default) over one HTTP request each; the message types are hand-written prost structs from the published `sparkplug_b.proto`, so building needs no `protoc`.
   - **Nothing acknowledged is lost.** QoS 1 with manual acks and a persistent session (clean session off): a message is acknowledged to the broker only once its readings are synced to the store-and-forward buffer, so a crash before that makes the broker send it again, and the broker keeps what arrives while the connector is down. Syncs are group commits: the receiver takes every message ready, syncs once and then acknowledges them all, so a burst costs one sync, not one per message.
+  - **TLS and logins to the broker** through rumqttc's rustls support: a CA file switches TLS on (no system store by default, so the trusted CAs are always explicit; a system bundle can be named), an optional client certificate, and a username with the password from a file or an environment variable.
   - **A clean stop needs no server.** On SIGTERM or Ctrl-C the connector stops reading, syncs and acknowledges what it accepted, disconnects and exits 0; what the server has not taken waits in the buffer. Waiting to send it would make a stop depend on the server being up.
 - **Store-and-forward** (`vajradb-connect`'s `Buffer`, shared by every connector): readings go to disk first, and a sender drains them to the server in order.
   - **The server's log record, in segments.** Each append is one record (length, xxh64 checksum, payload), as in the server's write-ahead log, so a record torn by a crash is cut off on open. Records go to numbered segment files (16 MB, or a quarter of the buffer if smaller); a `read` file holds how far the server has taken, written by rename after each batch. A segment is deleted once fully taken, so the buffer shrinks while it drains instead of only when it is empty. `vajradb-connect` does not use the `vajradb` library: that would put Arrow, Vortex and Parquet on every edge gateway for a few dozen lines of record code.
@@ -91,7 +92,7 @@ SQL may come through DataFusion, with these as custom functions.
   - **Off by default.** Writing is switched on per connector and marked per tag in the catalog; a tag not marked as an output is never written to a device.
   - **Only the server's value goes out.** A connector writes an output tag's value when it changes in VajraDB, from an authenticated API write or a calculation. No client command passes through to a device directly.
   - **Recorded and confirmed.** Every write is logged (who, what, when, old and new value), and the connector reads the value back to confirm the device took it; a failure is stored as Bad quality on the output tag.
-  - **Not before authentication.** Output tags wait until the server's API authenticates its clients.
+  - **Their own role.** The server's API authenticates its clients (see Security); writing an output tag will need a role of its own, which no existing role (`read`, `write`, `admin`) grants.
 - Asset hierarchy and event frames as metadata, in a separate relational store. Later, if at all.
 
 ## Deployment
@@ -105,7 +106,7 @@ VajraDB ships as separate binaries over one shared core library, each doing one 
 | `vajradb-connect` | library | Shared by connectors: the store-and-forward buffer and the client that sends to the server; it does not depend on `vajradb` |
 | `vajradb-mqtt` | binary | Connector for Unified Namespace topics and Sparkplug B |
 | `vajradb-opcua` | binary | Connector for OPC UA, keeping its protocol stack out of the other binaries |
-| `vajradb-cli` | binary | Admin and offline tools: CSV import, export to plain files, inspecting files, benchmarks |
+| `vajradb-cli` | binary | Admin and offline tools: CSV import, export to plain files, inspecting files, benchmarks, API tokens |
 
 - **One binary per protocol**, not one connector with protocols switched on by features: simpler to deploy and to reason about.
 - **Services, not apps.** The server and connectors run unattended as systemd or Windows services, on Linux and Windows, x86 and ARM, as single static executables with nothing else to install.
@@ -115,6 +116,17 @@ VajraDB ships as separate binaries over one shared core library, each doing one 
 - **Embedded use later.** Because the core is a library, an in-process mode (a Rust crate, then Python bindings) can follow; it does not lead, since a historian's first job is to keep collecting unattended.
 - **Not planned:** Postgres wire compatibility, clustering and replication, a GUI. Any of them can come later on the same core.
 - **When:** a crate exists only once it has code. The repository is a Cargo workspace with every crate under `crates/` (today `vajradb`, `vajradb-server`, `vajradb-connect`, `vajradb-mqtt` and `vajradb-cli`), sharing package fields and dependency versions from the root `Cargo.toml`. Library modules stay flat files until one gains a second part (`codec/` once more codecs arrive, say).
+
+## Security
+
+The server is meant to be reachable on a plant network, so its API authenticates clients and is served over TLS when configured, while a single-machine setup still needs no setup at all.
+
+- **Off unless configured, and loud about it.** Without a tokens file the server authenticates nobody, as before, and listens on `127.0.0.1` by default; told to listen elsewhere without one, it logs a warning at start. Requiring tokens always would make every first run and test generate them first, for no gain on a loopback address.
+- **Bearer tokens with roles**, not users and passwords: the clients are services (connectors, importers, dashboards), not people, and a token per client can be revoked alone. Roles are nested: `read` (every query and the catalog), `write` (and readings, what a connector needs), `admin` (and changing tags, which changes what is stored). The fourth power, writing output tags, gets its own role when output tags exist, since writing to the plant must not come with any existing token.
+- **Tokens are stored hashed with SHA-256**, in a file the server reads at start (`--tokens`; one `HASH ROLE NAME` line each), so the file can be read without revealing a token. A plain hash is enough because the tokens are 32 random bytes (`vajradb-cli token` makes them): with 2^256 candidates there is no dictionary to try and no brute force to slow down, which is what salted, deliberately slow hashes (bcrypt, Argon2) are for; those protect low-entropy passwords and would add milliseconds to every request. Each presented token is hashed and compared with every stored hash in constant time, so timing reveals neither a match nor which one. Changing tokens means editing the file and restarting; a reload can come when restarts hurt.
+- **401 and 403.** No token or an unknown one is `401`, a known token with too low a role `403`. A connector treats both as a setting to fix: it keeps the readings in its buffer and retries, instead of dropping them as it does a batch the server rejects with another 4xx.
+- **TLS through rustls**, with no OpenSSL to install or patch: the server serves HTTPS with a PEM certificate and key (axum-server), and the clients (`vajradb-connect`, the CLI) accept `https://` URLs, trusting the public CAs (webpki-roots, built in, so behaviour does not depend on the machine's store) or only the CAs in a file given for a private CA. The crypto provider is aws-lc-rs in every crate: it is rustls's and ureq's default, and has post-quantum key exchange, where ring's provider is deprecated in rustls for lacking it. Each binary installs it as the process default, so a dependency that turns on another provider cannot leave rustls without one.
+- **Secrets never on the command line**, where any user of the machine can read them in the process list: tokens and passwords come from a file named by an option or from an environment variable (`VAJRADB_TOKEN`, `VAJRADB_MQTT_PASSWORD`).
 
 ## Internals
 

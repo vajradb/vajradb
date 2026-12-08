@@ -12,13 +12,19 @@ cargo run --release -p vajradb-mqtt -- --broker 127.0.0.1:1883 --server http://1
 | Option | Default | |
 |---|---|---|
 | `--broker` | `127.0.0.1:1883` | MQTT broker, as `HOST:PORT` |
-| `--server` | `http://127.0.0.1:8650` | VajraDB server to send readings to |
+| `--server` | `http://127.0.0.1:8650` | VajraDB server to send readings to, `http://` or `https://` |
 | `--topic` | `#` | Topic filter to subscribe to; repeat it for several |
 | `--client-id` | `vajradb-mqtt` | MQTT client id, which names the connector's session on the broker; give each connector on a broker its own, and keep it across restarts |
 | `--buffer` | `vajradb-mqtt-buffer` | Directory of the on-disk buffer (see [Delivery](#delivery)); give each connector its own |
 | `--buffer-mb` | `1024` | Largest the buffer grows while the server is unreachable, in megabytes |
 | `--batch-size` | `1000` | Readings in one request to the server (a message with more goes in one request) |
 | `--batch-ms` | `1000` | Longest a reading waits before it is sent, in milliseconds |
+| `--ca` | none | Connect to the broker over TLS, trusting the CA certificates in this PEM file (see [TLS and logins](#tls-and-logins)) |
+| `--cert`, `--key` | none | Client certificate and its private key (PEM) to present to the broker; needs `--ca` |
+| `--username` | none | User name to log in to the broker with |
+| `--password-file` | the `VAJRADB_MQTT_PASSWORD` variable | File holding the broker password |
+| `--server-ca` | the public CAs | PEM file of the CA certificates to trust for an `https://` server |
+| `--token-file` | the `VAJRADB_TOKEN` variable | File holding the server's API token (a `write` token) |
 
 It prints `subscribed on HOST:PORT` each time it has connected and subscribed, and logs to standard error. If the broker goes away it reconnects every second. On SIGTERM or Ctrl-C it stops cleanly and exits 0 (see [Delivery](#delivery)).
 
@@ -41,7 +47,23 @@ WantedBy=multi-user.target
 
 `systemctl stop` sends SIGTERM; the connector stops within a second or so, with nothing lost, and systemd reports a clean stop. It does not wait for the server: what the server has not taken stays in the buffer for the next start. Running as a Windows service is planned.
 
-TLS and broker credentials are not supported yet: use a broker on the same machine or a trusted network.
+To keep the password and the token out of the unit file, put them in files readable by the service's user only and name them with `--password-file` and `--token-file`, or set the variables with systemd's `LoadCredential=` or an `EnvironmentFile=`.
+
+## TLS and logins
+
+A broker that requires TLS, a client certificate or a login, and a server that requires a token over HTTPS, are set up with options; secrets come from files or environment variables, never the command line:
+
+```sh
+VAJRADB_MQTT_PASSWORD=... vajradb-mqtt --broker broker.plant:8883 \
+  --ca /etc/vajradb-mqtt/broker-ca.pem --cert /etc/vajradb-mqtt/client.pem \
+  --key /etc/vajradb-mqtt/client.key --username historian \
+  --server https://historian:8650 --server-ca /etc/vajradb-mqtt/server-ca.pem \
+  --token-file /etc/vajradb-mqtt/server.token --topic 'plant/#' --buffer /var/lib/vajradb-mqtt
+```
+
+- **TLS to the broker.** `--ca` switches TLS on (usually port 8883) and is the CA that signed the broker's certificate; the certificate must name the host given in `--broker`. For a broker with a certificate from a public CA, give the system's bundle (`/etc/ssl/certs/ca-certificates.crt` on Debian and Ubuntu, `/etc/pki/tls/certs/ca-bundle.crt` on Red Hat). Add `--cert` and `--key` if the broker asks for a client certificate.
+- **A login.** `--username`, with the password from `--password-file` (surrounding whitespace dropped) or the `VAJRADB_MQTT_PASSWORD` variable. A broker that refuses the login makes the connector log the refusal and try again every second.
+- **The server.** Make a `write` token for the connector (see [Authentication and TLS](server.md#authentication-and-tls)) and give it with `--token-file` or the `VAJRADB_TOKEN` variable; `--server-ca` is the CA of the server's certificate, unless it is from a public CA. If the server refuses the token (401 or 403), the connector logs it and keeps the readings in its buffer, retrying, until the token is fixed: a wrong setting loses nothing.
 
 ## Tags
 

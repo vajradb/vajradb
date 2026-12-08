@@ -1,6 +1,6 @@
 [package]
 name = "vajradb-cli"
-description = "VajraDB's command-line tool: CSV import, export, inspecting files and the compression benchmark"
+description = "VajraDB's command-line tool: CSV import, export, inspecting files, the compression benchmark and API tokens"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,7 +9,11 @@ repository.workspace = true
 [dependencies]
 arrow-array.workspace = true
 serde.workspace = true
-ureq.workspace = true
+aws-lc-rs.workspace = true
+ureq = { workspace = true, features = ["rustls"] }
 # Exact float parsing, as the server does: an export of a lossless tag keeps every bit.
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 vajradb.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true

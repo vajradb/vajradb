@@ -1,26 +1,52 @@
-//! Talking to `vajradb-server` over HTTP: plain `http://`, through ureq.
+//! Talking to `vajradb-server` over HTTP or HTTPS, through ureq.
 
+use std::sync::Arc;
+
+use ureq::tls::{PemItem, RootCerts, TlsConfig};
 use vajradb::file::Result;
 
 /// A server, from a URL such as `http://127.0.0.1:8650`.
 pub struct Server {
     base: String,
     agent: ureq::Agent,
+    /// The `Authorization` header's value, if any.
+    bearer: Option<String>,
 }
 
 impl Server {
-    /// The server at `url`: `http://HOST[:PORT][/PREFIX]`. An error for any other scheme.
-    pub fn new(url: &str) -> Result<Server> {
-        if !url.starts_with("http://") {
-            return Err(format!("{url}: only http:// URLs are supported").into());
+    /// The server at `url`: `http://` or `https://HOST[:PORT][/PREFIX]`, an error for any
+    /// other scheme. Sends `token`, if any, as a bearer token. For `https://` it trusts the
+    /// CA certificates in the PEM file `ca` if given (an error if it holds none), else the
+    /// public CAs.
+    pub fn new(url: &str, ca: Option<&str>, token: Option<String>) -> Result<Server> {
+        if !url.starts_with("http://") && !url.starts_with("https://") {
+            return Err(format!("{url}: only http:// and https:// URLs are supported").into());
         }
+        let roots = match ca {
+            None => RootCerts::WebPki,
+            Some(file) => {
+                let pem = std::fs::read(file).map_err(|e| format!("{file}: {e}"))?;
+                let mut certs = vec![];
+                for item in ureq::tls::parse_pem(&pem) {
+                    if let PemItem::Certificate(c) = item.map_err(|e| format!("{file}: {e}"))? {
+                        certs.push(c);
+                    }
+                }
+                if certs.is_empty() {
+                    return Err(format!("{file}: no certificate").into());
+                }
+                RootCerts::Specific(Arc::new(certs))
+            }
+        };
         let agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
+            .tls_config(TlsConfig::builder().root_certs(roots).build())
             .build()
             .into();
         Ok(Server {
             base: url.trim_end_matches('/').to_string(),
             agent,
+            bearer: token.map(|t| format!("Bearer {t}")),
         })
     }
 
@@ -30,9 +56,15 @@ impl Server {
         let url = format!("{}{path}", self.base);
         let json = ("Content-Type", "application/json");
         let answer = match method {
-            "GET" => self.agent.get(&url).call(),
-            "PUT" => self.agent.put(&url).header(json.0, json.1).send(body),
-            "POST" => self.agent.post(&url).header(json.0, json.1).send(body),
+            "GET" => self.auth(self.agent.get(&url)).call(),
+            "PUT" => self
+                .auth(self.agent.put(&url))
+                .header(json.0, json.1)
+                .send(body),
+            "POST" => self
+                .auth(self.agent.post(&url))
+                .header(json.0, json.1)
+                .send(body),
             _ => return Err(format!("unsupported method {method}").into()),
         };
         let mut answer = answer.map_err(|e| format!("cannot reach {}: {e}", self.base))?;
@@ -49,6 +81,14 @@ impl Server {
             return Err(format!("{method} {path}: {status} {message}").into());
         }
         Ok(body)
+    }
+
+    /// `r` with the bearer token, if any.
+    fn auth<B>(&self, r: ureq::RequestBuilder<B>) -> ureq::RequestBuilder<B> {
+        match &self.bearer {
+            Some(b) => r.header("Authorization", b),
+            None => r,
+        }
     }
 }
 

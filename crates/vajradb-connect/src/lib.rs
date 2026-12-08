@@ -1,6 +1,7 @@
 //! Shared by the VajraDB connectors: the [`Buffer`] that keeps readings on disk until the
 //! server has them (store-and-forward), and the [`Client`] that sends batches of readings to a
-//! `vajradb-server` over its HTTP API (`POST /points`) and reads its catalog (`GET /tags`).
+//! `vajradb-server` over its HTTP API (`POST /points`) and reads its catalog (`GET /tags`),
+//! over HTTP or HTTPS, with a bearer token if the server asks for one.
 //!
 //! A connector appends what it receives to the buffer, syncs it, and only then acknowledges it
 //! to its source; a sender drains the buffer to the server in order, acking each batch the
@@ -12,8 +13,10 @@ mod buffer;
 pub use buffer::{Buffer, Mark};
 
 use std::collections::HashSet;
-use std::fmt;
+use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
+use std::{fmt, io};
 
 use serde::{Deserialize, Serialize};
 
@@ -33,8 +36,9 @@ pub enum Error {
     /// The server rejected the request (a 4xx answer, with its message): sending it again
     /// will not help. A rejected batch stored nothing.
     Rejected(String),
-    /// The server could not be reached or failed (a 5xx answer): the request may succeed if
-    /// sent again.
+    /// The server could not be reached or failed (a 5xx answer), or refused the client's
+    /// token (401 or 403: a setting to fix, not a bad batch): the request may succeed if sent
+    /// again.
     Failed(String),
 }
 
@@ -53,20 +57,45 @@ impl std::error::Error for Error {}
 pub struct Client {
     base: String,
     agent: ureq::Agent,
+    /// The `Authorization` header's value, if any.
+    bearer: Option<String>,
 }
 
 impl Client {
-    /// A client of the server at `base`, such as `http://127.0.0.1:8650`. Connects lazily:
-    /// nothing is sent until a request is made. Each request times out after 30 seconds.
+    /// A client of the server at `base`, such as `http://127.0.0.1:8650` or
+    /// `https://historian:8650` (a certificate from a public CA; see [`Client::secured`] for
+    /// a private one), without a token. Connects lazily: nothing is sent until a request is
+    /// made. Each request times out after 30 seconds.
     pub fn new(base: &str) -> Client {
+        Client::build(base, None, ureq::tls::RootCerts::WebPki)
+    }
+
+    /// Like [`Client::new`], sending `token` (if any) as a bearer token with each request and,
+    /// with `ca_file`, trusting only the CA certificates in that PEM file for `https://`.
+    /// An error if the file cannot be read or holds no certificate.
+    pub fn secured(
+        base: &str,
+        token: Option<String>,
+        ca_file: Option<&Path>,
+    ) -> io::Result<Client> {
+        let roots = match ca_file {
+            Some(f) => ureq::tls::RootCerts::Specific(Arc::new(certificates(f)?)),
+            None => ureq::tls::RootCerts::WebPki,
+        };
+        Ok(Client::build(base, token, roots))
+    }
+
+    fn build(base: &str, token: Option<String>, roots: ureq::tls::RootCerts) -> Client {
         let agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
             .timeout_global(Some(Duration::from_secs(30)))
+            .tls_config(ureq::tls::TlsConfig::builder().root_certs(roots).build())
             .build()
             .into();
         Client {
             base: base.trim_end_matches('/').to_string(),
             agent,
+            bearer: token.map(|t| format!("Bearer {t}")),
         }
     }
 
@@ -76,7 +105,11 @@ impl Client {
         struct Tag {
             tag: String,
         }
-        let body = self.answer(self.agent.get(format!("{}/tags", self.base)).call())?;
+        let mut request = self.agent.get(format!("{}/tags", self.base));
+        if let Some(b) = &self.bearer {
+            request = request.header("Authorization", b);
+        }
+        let body = self.answer(request.call())?;
         let tags: Vec<Tag> =
             serde_json::from_str(&body).map_err(|e| Error::Failed(format!("GET /tags: {e}")))?;
         Ok(tags.into_iter().map(|t| t.tag).collect())
@@ -87,12 +120,14 @@ impl Client {
     /// catalog or any value is not finite, so filter those out first.
     pub fn send(&self, readings: &[Reading]) -> Result<(), Error> {
         let body = serde_json::to_string(readings).expect("readings serialize");
-        let request = self
+        let mut request = self
             .agent
             .post(format!("{}/points", self.base))
-            .header("Content-Type", "application/json")
-            .send(body);
-        self.answer(request).map(drop)
+            .header("Content-Type", "application/json");
+        if let Some(b) = &self.bearer {
+            request = request.header("Authorization", b);
+        }
+        self.answer(request.send(body)).map(drop)
     }
 
     /// The body of a successful answer, or the error.
@@ -108,10 +143,50 @@ impl Client {
             .map_err(|e| Error::Failed(e.to_string()))?;
         match status.as_u16() {
             200..300 => Ok(body),
+            401 | 403 => Err(Error::Failed(format!("{status}: {body}"))),
             400..500 => Err(Error::Rejected(format!("{status}: {body}"))),
             _ => Err(Error::Failed(format!("{status}: {body}"))),
         }
     }
+}
+
+/// The certificates in a PEM file; an error if there are none.
+fn certificates(file: &Path) -> io::Result<Vec<ureq::tls::Certificate<'static>>> {
+    let bad = |e: String| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{}: {e}", file.display()),
+        )
+    };
+    let pem = std::fs::read(file).map_err(|e| bad(e.to_string()))?;
+    let mut certs = vec![];
+    for item in ureq::tls::parse_pem(&pem) {
+        if let ureq::tls::PemItem::Certificate(c) = item.map_err(|e| bad(e.to_string()))? {
+            certs.push(c);
+        }
+    }
+    if certs.is_empty() {
+        return Err(bad("no certificate".into()));
+    }
+    Ok(certs)
+}
+
+/// A secret such as a token or a password, never taken on the command line (where other
+/// users see it in the process list): the contents of `file` if given, with surrounding
+/// whitespace (a final newline) removed; else the environment variable `var`, if set and not
+/// empty; else `None`. An error if the file cannot be read or is empty.
+pub fn secret(var: &str, file: Option<&Path>) -> io::Result<Option<String>> {
+    if let Some(f) = file {
+        let s = std::fs::read_to_string(f)
+            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", f.display())))?;
+        let s = s.trim();
+        if s.is_empty() {
+            let e = format!("{}: empty", f.display());
+            return Err(io::Error::new(io::ErrorKind::InvalidData, e));
+        }
+        return Ok(Some(s.to_string()));
+    }
+    Ok(std::env::var(var).ok().filter(|s| !s.is_empty()))
 }
 
 #[cfg(test)]
@@ -130,5 +205,54 @@ mod tests {
             q: 0,
         };
         assert!(matches!(client.send(&[r]), Err(Error::Failed(_))));
+    }
+
+    #[test]
+    fn a_refused_token_fails_and_may_be_retried() {
+        // A server that answers each request with 401, then 403, then 400.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for status in ["401 Unauthorized", "403 Forbidden", "400 Bad Request"] {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut buf = [0; 4096];
+                let _ = std::io::Read::read(&mut s, &mut buf);
+                let answer = format!("HTTP/1.1 {status}\r\nContent-Length: 2\r\n\r\nno");
+                std::io::Write::write_all(&mut s, answer.as_bytes()).unwrap();
+            }
+        });
+        let client = Client::secured(&base, Some("t".into()), None).unwrap();
+        assert!(matches!(client.tags(), Err(Error::Failed(_))));
+        assert!(matches!(client.tags(), Err(Error::Failed(_))));
+        assert!(matches!(client.tags(), Err(Error::Rejected(_))));
+    }
+
+    #[test]
+    fn a_secret_comes_from_its_file_or_else_its_variable() {
+        let dir = std::env::temp_dir().join(format!("vajradb-secret-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("token");
+        std::fs::write(&f, "  s3cret\n").unwrap();
+        // PATH is set in any test environment; a name nobody sets is not.
+        assert_eq!(secret("PATH", Some(&f)).unwrap().as_deref(), Some("s3cret"));
+        assert_eq!(secret("VAJRADB_TEST_UNSET_42", None).unwrap(), None);
+        assert!(secret("PATH", None).unwrap().is_some());
+        std::fs::write(&f, "\n").unwrap();
+        assert!(secret("PATH", Some(&f)).is_err());
+        assert!(secret("PATH", Some(&dir.join("missing"))).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_ca_file_must_hold_a_certificate() {
+        let dir = std::env::temp_dir().join(format!("vajradb-ca-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("ca.pem");
+        std::fs::write(&f, "not a certificate").unwrap();
+        assert!(Client::secured("https://x", None, Some(&f)).is_err());
+        let cert = rcgen::generate_simple_self_signed(vec!["x".into()]).unwrap();
+        std::fs::write(&f, cert.cert.pem()).unwrap();
+        assert!(Client::secured("https://x", Some("t".into()), Some(&f)).is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

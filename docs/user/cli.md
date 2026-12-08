@@ -6,7 +6,13 @@
 cargo run --release -p vajradb-cli -- COMMAND [OPTIONS]
 ```
 
-Commands that talk to a server take `--server URL` (default `http://127.0.0.1:8650`; plain `http://` only). Run `vajradb-cli --help` for the full list of options.
+Commands that talk to a server take `--server URL` (default `http://127.0.0.1:8650`; `http://` or `https://`). For a server that requires a token (see [Authentication and TLS](server.md#authentication-and-tls)), give it with `--token-file FILE` or the `VAJRADB_TOKEN` variable, never on the command line; for an `https://` server whose certificate is not from a public CA, give its CA's certificate with `--ca FILE`:
+
+```sh
+vajradb-cli export --server https://historian:8650 --ca cert.pem --token-file ops.token all.parquet
+```
+
+`import` needs a `write` token, or `admin` with `--codec` (it defines the tag); `export` needs `read`. Run `vajradb-cli --help` for the full list of options.
 
 ## import
 
@@ -95,3 +101,13 @@ vajradb-cli bench my-tag.csv  # error bounds from 0.1% to 5% of the series' valu
 ```
 
 It also checks that every codec stays within its bound on every reading and that lossless storage gives back every value bit for bit, and fails if not.
+
+## token
+
+Makes an API token for a server that requires them:
+
+```sh
+vajradb-cli token --role write --name "mqtt line 1" mqtt.token >> /etc/vajradb/tokens
+```
+
+It writes a new token, 32 random bytes in hex, to the file given (which must not exist; on Unix it is made readable by its owner only), and prints the line for the server's tokens file: the token's SHA-256 hash, the role (`read`, `write` or `admin`) and the name, if given. The token itself is not printed. See [Authentication and TLS](server.md#authentication-and-tls) for the roles and the rest of the setup.

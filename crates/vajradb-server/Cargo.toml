@@ -8,8 +8,15 @@ repository.workspace = true
 
 [dependencies]
 axum.workspace = true
+axum-server.workspace = true
+aws-lc-rs.workspace = true
+rustls.workspace = true
 serde.workspace = true
 # Exact float parsing, which axum's JSON parsing uses too: a lossless tag keeps every bit.
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal", "time"] }
 vajradb.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true
+ureq = { workspace = true, features = ["rustls"] }
