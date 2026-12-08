@@ -18,7 +18,7 @@ By taking part you agree to follow the [Code of Conduct](CODE_OF_CONDUCT.md). To
 
 ## Development
 
-You need a recent stable Rust toolchain ([rustup](https://rustup.rs)). The crate uses the 2024 edition.
+You need a recent stable Rust toolchain ([rustup](https://rustup.rs)). The code is a Cargo workspace (2024 edition) with every crate under `crates/`: `vajradb`, the core library, and `vajradb-server`, the historian (see Layout in the [README](README.md)). Dependency versions are set once, in the root `Cargo.toml`; a crate lists what it uses with `workspace = true`. Commands below run from the root and cover every crate.
 
 ```sh
 cargo build

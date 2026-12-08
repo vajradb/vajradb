@@ -24,7 +24,7 @@ Read before changing anything non-trivial:
 - `crates/vajradb/examples/ratio.rs`: points kept and bytes per point at each error bound, on a synthetic signal or a CSV file.
 - `scripts/public-datasets.sh`: downloads the public datasets (cached in `target/datasets`) and runs the ratio example on each.
 - `book.toml`, `docs/SUMMARY.md`: the docs as an mdBook, published to vajradb.github.io/vajradb/ by `.github/workflows/docs.yml` together with `assets/` (the landing site at vajradb.github.io loads the logo from there). A new page in `docs/` goes in `SUMMARY.md`.
-- `docs/`: an mdBook (`book.toml` at the root, `docs/SUMMARY.md` lists the chapters): the user guide in `docs/user/`, and the design and compression docs; `docs/design.md` describes the binaries planned around this crate (Deployment) and the subsystems inside the server (Internals). `assets/`: logos (generated SVGs, PNGs rendered with `rsvg-convert`).
+- `docs/`: an mdBook (`book.toml` at the root, `docs/SUMMARY.md` lists the chapters): the user guide in `docs/user/`, and the design and compression docs; `docs/design.md` describes the crates planned around the core library (Deployment) and the subsystems inside the server (Internals). `assets/`: logos (generated SVGs, PNGs rendered with `rsvg-convert`).
 
 ## Commands
 
