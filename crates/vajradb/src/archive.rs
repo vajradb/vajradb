@@ -11,7 +11,7 @@
 //! | `v` | Int64 | the value as a whole number, decoded with the tag's summary |
 //! | `q` | UInt32 | quality, an OPC UA status code |
 //!
-//! `v` is `round(v / step)` for a bounded tag; for a lossless one, `round(v * 10^decimals)`
+//! `v` is `round(v / step)` for a bounded block; for an exact one, `round(v * 10^decimals)`
 //! with the fewest decimals that give every value back bit for bit, or the value's raw bits
 //! (`decimals` = -1) when there are none. A summary file beside it holds, per tag, how to
 //! decode `v`, the tag's rows, and the figures aggregates need without reading the points:
@@ -21,6 +21,13 @@
 //! Files are named by a hash of their contents and written to a temporary name, synced and
 //! renamed, the summary last: a file counts only once its summary exists, and writing the
 //! same blocks again (as the snapshot does after a crash mid-seal) finds them already there.
+//!
+//! A block that carries its lossless form ([`Block::raw`], for tags that are not lossless) is
+//! stored in whichever form is smaller: each form is encoded alone in the archive's format
+//! and the smaller kept, the lossless one on a tie. A block stored losslessly has `step` 0 in
+//! its summary and decodes like a lossless tag's; readers read it as the tag's codec says
+//! (interpolated, or held for step tags), and get every reading back exactly. The file name
+//! hashes the bounded form, so a block re-delivered after a crash is found whichever was kept.
 //!
 //! Late blocks ([`Block::late`]) go to a file of their own per seal, named by a sequence
 //! number rather than a hash, `<seq>.late.<ext>` with its summary, so their order is known:
@@ -50,9 +57,11 @@ use crate::snapshot::{Block, Quality, is_bad};
 #[derive(Clone, Debug, PartialEq)]
 pub struct Summary {
     pub tag: String,
-    /// Grid step (bounded tags) or 0 (lossless, decoded with `decimals`).
+    /// Grid step (bounded tags), or 0 for a block stored exactly (a lossless tag's, or one a
+    /// bounded tag stored in its lossless form because that was smaller), decoded with
+    /// `decimals`.
     pub step: f64,
-    /// For lossless tags: decimals of the whole numbers, or -1 for raw bits.
+    /// For step 0: decimals of the whole numbers, or -1 for raw bits.
     pub decimals: i64,
     /// Read by holding each value (step tags) rather than by linear interpolation.
     pub hold: bool,
@@ -144,7 +153,35 @@ impl Archive {
         {
             return Ok(()); // already stored, in whatever format was current then
         }
+        let blocks = blocks
+            .into_iter()
+            .map(|b| self.smaller(b))
+            .collect::<Result<Vec<_>>>()?;
         self.store(&name, &blocks)
+    }
+
+    /// `b` in the form that encodes smaller in the archive's format, measured alone: as it
+    /// is, or its lossless form ([`Block::raw`]) when that is no larger.
+    // ponytail: two extra encodes per block per seal; estimate from point counts first if
+    // sealing many tags gets slow.
+    fn smaller(&self, mut b: Block) -> Result<Block> {
+        let Some((points, quality)) = b.raw.take() else {
+            return Ok(b);
+        };
+        let lossless = Block {
+            step: 0.0,
+            points,
+            quality,
+            ..b.clone()
+        };
+        let size = |b: &Block| -> Result<usize> {
+            Ok(self.format.write(&encode(std::slice::from_ref(b)).0)?.len())
+        };
+        Ok(if size(&lossless)? <= size(&b)? {
+            lossless
+        } else {
+            b
+        })
     }
 
     /// Writes `blocks` as data file `name` and its summary, and indexes them.
@@ -630,6 +667,153 @@ mod tests {
         assert!(!adir.join(&data).exists());
         assert!(!adir.join(&tmp).exists());
         assert_eq!(archive.summaries("door").len(), 2);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn stores_each_block_in_its_smaller_form() {
+        for format in Format::ALL {
+            stores_each_block_in_its_smaller_form_in(format);
+        }
+    }
+
+    /// `door` is a smooth sine at dev 0.5, where the bounded form wins. `fine` has two
+    /// decimals and noise at its resolution, at dev 0.002 (step 0.001), below its resolution: the codec keeps most
+    /// points, at irregular times and on a finer grid than the data, so the lossless form
+    /// wins. Both have Uncertain and Bad stretches; `fine` writes its Bad readings as -1.
+    fn stores_each_block_in_its_smaller_form_in(format: Format) {
+        use crate::query::Series;
+        let settings = |tag: &str| {
+            Some(match tag {
+                "fine" => Settings {
+                    codec: Codec::SwingingDoor,
+                    dev: 0.002,
+                    step: 0.001,
+                },
+                _ => settings(tag).unwrap(),
+            })
+        };
+        let value = |tag: &str, i: i64| match tag {
+            "fine" if is_bad(quality(i)) => -1.0,
+            "fine" => {
+                let noise = ((i * 7919) % 7 - 3) as f64 / 100.0;
+                ((value("exact", i) + noise) * 100.0).round() / 100.0
+            }
+            _ => value(tag, i),
+        };
+        let dev = |tag: &str| settings(tag).unwrap().dev;
+        let dir = temp_dir(&format!("smaller-{format:?}"));
+        let open = || {
+            (
+                Snapshot::open(&dir.join("snapshot"), settings).unwrap(),
+                Archive::open(&dir.join("archive"), format).unwrap(),
+            )
+        };
+        let (mut snapshot, mut archive) = open();
+        let tags = ["door", "fine"];
+        let write = |s: &mut Snapshot, times: std::ops::Range<i64>| {
+            for i in times {
+                s.write(&tags.map(|t| (t, (i, value(t, i)), quality(i))))
+                    .unwrap();
+            }
+        };
+        let mut sealed = Vec::new();
+        for seal in 0..2 {
+            // Half of each block written before a restart: the lossless form comes from the log.
+            write(&mut snapshot, seal * 1000..seal * 1000 + 500);
+            drop(snapshot);
+            (snapshot, archive) = open();
+            write(&mut snapshot, seal * 1000 + 500..(seal + 1) * 1000);
+            snapshot
+                .seal(|b| {
+                    sealed.extend(b.clone());
+                    archive.write(b)
+                })
+                .unwrap();
+        }
+        // A late point in each block, after both seals.
+        snapshot
+            .write(&tags.map(|t| (t, (1234, 55.0), GOOD)))
+            .unwrap();
+        snapshot.seal(|b| archive.write(b)).unwrap();
+
+        // Each block is stored in the form that encodes smaller alone, recorded in its summary.
+        let size = |b: &Block| {
+            format
+                .write(&encode(std::slice::from_ref(b)).0)
+                .unwrap()
+                .len()
+        };
+        let mut lossless = Vec::new();
+        for b in &sealed {
+            let (points, quality) = b.raw.clone().unwrap();
+            let exact = Block {
+                step: 0.0,
+                points,
+                quality,
+                raw: None,
+                ..b.clone()
+            };
+            let won = size(&exact) <= size(b);
+            let summaries = archive.summaries(&b.tag);
+            let s = summaries
+                .iter()
+                .find(|s| s.first.0.0 == b.points[0].0)
+                .unwrap();
+            assert_eq!(s.step, if won { 0.0 } else { b.step }, "{}", b.tag);
+            lossless.push((b.tag.clone(), won));
+        }
+        // Bounded wins for `door` in every format; lossless wins for `fine` in Vortex, the
+        // default (Parquet's zstd, without delta coding, favours fewer rows).
+        assert!(lossless.iter().all(|(t, won)| (t == "fine") == *won) || format != Format::Vortex);
+        assert!(lossless.iter().all(|(t, won)| t == "fine" || !won));
+        if lossless.iter().any(|(t, won)| t == "fine" && *won) {
+            // A block stored losslessly reads back every reading as written, with value 0
+            // for Bad ones (written as -1).
+            let (points, q) = archive.read("fine").unwrap();
+            let written: Vec<Point> = (0..2000)
+                .map(|i| {
+                    (
+                        i,
+                        if is_bad(quality(i)) {
+                            0.0
+                        } else {
+                            value("fine", i)
+                        },
+                    )
+                })
+                .collect();
+            assert_eq!(points, written);
+            assert_eq!(q, (0..2000).map(quality).collect::<Vec<_>>());
+        }
+        // Reading either form, late point merged in, meets the tag's bound at every time.
+        for tag in tags {
+            let s = Series::of(&archive, &snapshot, tag, Codec::SwingingDoor).unwrap();
+            for t in 0..2000 {
+                let (v, q) = s.at(t).unwrap();
+                if is_bad(quality(t)) {
+                    assert_eq!(v, None, "{tag} at {t}");
+                } else if t == 1234 {
+                    assert_eq!(v, Some(55.0), "{tag}: the late point");
+                } else {
+                    let err = (v.unwrap() - value(tag, t)).abs();
+                    assert!(err <= dev(tag) + 1e-9, "{tag} at {t}: off by {err}");
+                    assert_eq!(q, quality(t), "{tag} at {t}");
+                }
+            }
+        }
+        // The file is named by the bounded form, so re-delivered blocks are found stored.
+        let files = || fs::read_dir(dir.join("archive")).unwrap().count();
+        let before = files();
+        archive
+            .write(
+                sealed
+                    .into_iter()
+                    .filter(|b| b.points[0].0 >= 1000)
+                    .collect(),
+            )
+            .unwrap();
+        assert_eq!(files(), before);
         fs::remove_dir_all(&dir).unwrap();
     }
 

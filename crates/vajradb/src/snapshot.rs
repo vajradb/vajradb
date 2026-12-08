@@ -9,7 +9,9 @@
 //!
 //! [`Snapshot::seal`] ends every tag's block and hands the blocks to the archive, and empties
 //! the log only once the archive has stored them. A crash between the two replays the log, so
-//! the archive must accept a block it already has.
+//! the archive must accept a block it already has. Memory holds only the codec's kept points,
+//! so for a tag that is not lossless, sealing reads the log once more for the block's raw
+//! readings ([`Block::raw`]); the archive stores them instead when that is smaller.
 //!
 //! A point not after its tag's current value is late: it is logged like any other, kept
 //! exactly and apart, and sealed into a block of its own, which readers merge in
@@ -26,7 +28,7 @@
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use twox_hash::XxHash64;
 
@@ -59,7 +61,16 @@ pub struct Block {
     pub late: bool,
     pub points: Vec<Point>,
     pub quality: Vec<Quality>,
+    /// For a block of a tag that is not lossless, its lossless form: every on-time reading
+    /// since the last seal, exactly as written, with its quality; a Bad reading's value is
+    /// 0, as in the bounded form, since it is not a measurement. The archive
+    /// stores whichever form is smaller; both are within the tag's `dev` of every reading.
+    /// `None` for lossless tags and late blocks.
+    pub raw: Option<Readings>,
 }
+
+/// Readings in time order, and the quality of each.
+pub type Readings = (Vec<Point>, Vec<Quality>);
 
 #[derive(Clone, Debug)]
 enum State {
@@ -121,6 +132,9 @@ struct Tag {
     kept_quality: Vec<Quality>,
     /// The last point written, sealed or not.
     current: (Point, Quality),
+    /// The time of the current value when the block began (`None` for a tag first seen in
+    /// it): with it, the log tells on-time readings from late ones as [`Snapshot::write`] did.
+    base: Option<i64>,
     /// Late points since the last seal, as written.
     late: Vec<(Point, Quality)>,
 }
@@ -131,6 +145,7 @@ type Lookup = Box<dyn Fn(&str) -> Option<Settings> + Send>;
 /// Each tag's current value and unsealed points, backed by a write-ahead log in a directory.
 pub struct Snapshot {
     wal: File,
+    dir: PathBuf,
     /// Each tag's settings, from the catalog; `None` for a tag it does not have.
     settings: Lookup,
     tags: HashMap<String, Tag>,
@@ -150,6 +165,7 @@ impl Snapshot {
         let log = fs::read(&path)?;
         let mut snapshot = Snapshot {
             wal,
+            dir: dir.to_path_buf(),
             settings: Box::new(settings),
             tags: HashMap::new(),
         };
@@ -217,6 +233,7 @@ impl Snapshot {
                 kept: Vec::new(),
                 kept_quality: Vec::new(),
                 current: last,
+                base: Some(last.0.0),
                 late: Vec::new(),
             },
         );
@@ -251,6 +268,7 @@ impl Snapshot {
     /// Ends every tag's block and passes the blocks to `archive`. Only if it returns `Ok` is
     /// the log emptied and each tag's codec started afresh; otherwise nothing changes.
     pub fn seal(&mut self, archive: impl FnOnce(Vec<Block>) -> Result<()>) -> Result<()> {
+        let mut raw = self.raw()?;
         let mut blocks = Vec::new();
         for (tag, g) in &self.tags {
             let mut points = g.kept.clone();
@@ -269,6 +287,7 @@ impl Snapshot {
                     late: false,
                     points,
                     quality,
+                    raw: raw.remove(tag),
                 });
             }
             if !g.late.is_empty() {
@@ -283,6 +302,7 @@ impl Snapshot {
                     late: true,
                     points: late.iter().map(|x| x.0).collect(),
                     quality: late.iter().map(|x| x.1).collect(),
+                    raw: None,
                 });
             }
         }
@@ -296,8 +316,42 @@ impl Snapshot {
             g.kept.clear();
             g.kept_quality.clear();
             g.late.clear();
+            g.base = Some(g.current.0.0);
         }
         Ok(())
+    }
+
+    /// The on-time readings in the log of each tag that is not lossless, and their qualities.
+    /// A reading is on time when it is after the tag's current value, as in [`Snapshot::apply`].
+    // ponytail: reads the whole log at each seal, one seal's worth; keep raw points in memory
+    // instead if the extra read shows up next to the seal's encoding.
+    fn raw(&self) -> Result<HashMap<String, Readings>> {
+        let log = fs::read(self.dir.join("wal"))?;
+        let mut raw: HashMap<String, (Option<i64>, Readings)> = HashMap::new();
+        let mut at = 0;
+        while let Some((points, next)) = record(&log, at) {
+            for (tag, p, q) in points {
+                let Some(g) = self.tags.get(&tag) else {
+                    continue;
+                };
+                if g.settings.codec == Codec::Lossless {
+                    continue;
+                }
+                let (last, (points, quality)) =
+                    raw.entry(tag).or_insert((g.base, Readings::default()));
+                if last.is_none_or(|t| p.0 > t) {
+                    *last = Some(p.0);
+                    points.push((p.0, if is_bad(q) { 0.0 } else { p.1 }));
+                    quality.push(q);
+                }
+            }
+            at = next;
+        }
+        Ok(raw
+            .into_iter()
+            .filter(|(_, (_, r))| !r.0.is_empty())
+            .map(|(tag, (_, r))| (tag, r))
+            .collect())
     }
 
     fn settings_of(&self, tag: &str) -> Result<Settings> {
@@ -317,6 +371,7 @@ impl Snapshot {
             kept: Vec::new(),
             kept_quality: Vec::new(),
             current: (p, q),
+            base: None,
             late: Vec::new(),
         });
         if late {
@@ -376,7 +431,6 @@ mod tests {
     use super::*;
     use crate::codec::swinging_door;
     use std::io::{BufRead, BufReader};
-    use std::path::PathBuf;
     use std::process::{Command, Stdio};
 
     /// Tag `exact` is lossless, `pla` and `band` use those codecs, and every other tag is
@@ -475,6 +529,9 @@ mod tests {
         .unwrap();
         assert_eq!(blocks[0].points, swinging_door(&raw, 0.5, 0.1));
         assert_eq!(blocks[1].points, raw);
+        // The lossless form comes from the log, so it survives the kill too.
+        assert_eq!(blocks[0].raw, Some((raw.clone(), vec![GOOD; raw.len()])));
+        assert_eq!(blocks[1].raw, None); // a lossless tag's block is its lossless form
         // Writing goes on after recovery and sealing.
         s.write(&batch(n)).unwrap();
         drop(s);
@@ -529,8 +586,23 @@ mod tests {
             }
             if b.tag == "exact" {
                 assert_eq!(b.points.len(), 1000); // lossless keeps every point, Bad ones too
+                assert_eq!(b.raw, None);
                 continue;
             }
+            // The lossless form is every reading as written, with its quality, and a Bad
+            // reading's value (NaN here) is 0.
+            let (raw, raw_q) = b.raw.clone().unwrap();
+            let bits = |p: &[Point]| p.iter().map(|p| (p.0, p.1.to_bits())).collect::<Vec<_>>();
+            let written: Vec<Point> = (0..1000)
+                .map(|i| (i, if is_bad(quality(i)) { 0.0 } else { value(i) }))
+                .collect();
+            assert_eq!(bits(&raw), bits(&written), "{}", b.tag);
+            assert_eq!(
+                raw_q,
+                (0..1000).map(quality).collect::<Vec<_>>(),
+                "{}",
+                b.tag
+            );
             // A Bad stretch is stored as its status changes only, with value 0.
             let bad: Vec<Point> = b
                 .points
@@ -657,6 +729,8 @@ mod tests {
         s.seal(|blocks| {
             let tags: Vec<_> = blocks.iter().map(|b| (&b.tag[..], b.late)).collect();
             assert_eq!(tags, [("a", false), ("a", true)]);
+            // The point at the resumed time was late, so it is not an on-time reading.
+            assert_eq!(blocks[0].raw, Some((vec![(11, 2.0)], vec![GOOD])));
             Ok(())
         })
         .unwrap();
@@ -689,6 +763,11 @@ mod tests {
         assert_eq!(s.late("door").len(), 5);
         s.seal(|blocks| {
             let late = blocks.iter().find(|b| b.late).unwrap();
+            assert_eq!(late.raw, None);
+            // The lossless form holds the on-time readings only: late ones are apart.
+            let on_time = blocks.iter().find(|b| !b.late).unwrap();
+            let readings: Vec<Point> = (10..20).map(|t| (t, 1.0)).collect();
+            assert_eq!(on_time.raw, Some((readings, vec![GOOD; 10])));
             assert_eq!(late.step, 0.0);
             // Time order, the last written at 12, and a Bad value stored as 0.
             assert_eq!(late.points, [(3, 5.0), (12, 8.0), (15, 0.0), (19, 9.0)]);

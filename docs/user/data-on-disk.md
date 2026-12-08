@@ -30,7 +30,7 @@ Sealed data is stored in [Vortex](https://github.com/vortex-data/vortex), an ope
 To keep files small, values are stored as whole numbers and decoded with the tag's row in the summary file:
 
 - If `step` is above 0, the value is `v × step`.
-- Otherwise the tag is lossless: if `decimals` is 0 or more, the value is `v / 10^decimals`; if it is -1, `v` holds the raw bits of a 64-bit float.
+- Otherwise the block holds the readings exactly: if `decimals` is 0 or more, the value is `v / 10^decimals`; if it is -1, `v` holds the raw bits of a 64-bit float. That is every block of a lossless tag, and any block of a compressed tag that was smaller stored exactly.
 
 The summary file also gives, per tag, the first and last reading, the minimum and maximum, and the time-weighted integral with the time it covers.
 
