@@ -202,6 +202,9 @@ struct In<'a> {
 /// A tag's readings to import: its name, points and their qualities.
 type Readings = (String, Vec<Point>, Vec<Quality>);
 
+/// A page of an export: points and their qualities.
+type Page = Vec<(Point, Quality)>;
+
 /// About how many points `export` reads at a time, unless `--page` says otherwise.
 const PAGE: usize = 100_000;
 
@@ -648,63 +651,72 @@ impl Source {
     }
 
     /// Calls `f` with `tag`'s stored points over all time and their qualities, as
-    /// `GET /recorded` gives them (sealed and unsealed, late points merged in), `page` points
-    /// at a time (fewer in the last page), in time order.
+    /// `GET /recorded` gives them (sealed and unsealed, late points merged in), in pages of at
+    /// most `page` points, in time order, so memory is bounded by a page.
     ///
-    /// From a server, each page is one `/recorded` answer with `limit` set to `page` (at most
-    /// the server's 1,000,000), starting where the last one said the next page starts, so
-    /// memory is bounded by a page. Points written meanwhile are in the export if their page is
-    /// read after.
+    /// Each page is what `/recorded` answers with `limit` set to `page` (at most the server's
+    /// 1,000,000), starting where the last one said the next page starts: from a server, one
+    /// request; from a directory, the same query, read as the server reads it (only as far as
+    /// the archive's blocks hold one point more than the page). Points written to a server
+    /// meanwhile are in the export if their page is read after.
     fn pages(
         &self,
         tag: &str,
         page: usize,
         mut f: impl FnMut(&[(Point, Quality)]) -> Result<()>,
     ) -> Result<()> {
-        let server = match self {
-            Source::Server(server) => server,
-            Source::Dir(d) => {
-                // ponytail: offline, a tag is read whole (`Series::of` over all time), so
-                // memory is one tag's history; the output is still written a page at a time.
-                let codec = d
-                    .catalog
-                    .get(tag)
-                    .ok_or_else(|| format!("no tag {tag:?}"))?
-                    .codec;
-                let s = Series::of(&d.archive, &d.snapshot, tag, codec, i64::MIN, i64::MAX)?;
-                for (p, q) in s.points.chunks(page).zip(s.quality.chunks(page)) {
-                    let rows: Vec<_> = p.iter().copied().zip(q.iter().copied()).collect();
-                    f(&rows)?;
-                }
-                return Ok(());
-            }
-        };
-        #[derive(Deserialize)]
-        struct Page {
-            points: Vec<Out>,
-            next: Option<i64>,
-        }
-        let (tag_q, limit, end) = (http::encode(tag), page.min(1_000_000), i64::MAX);
         let mut start = i64::MIN;
         loop {
-            let path = format!("/recorded?tag={tag_q}&start={start}&end={end}&limit={limit}");
-            let answer: Page = serde_json::from_slice(&server.send("GET", &path, b"")?)?;
-            let points = answer
-                .points
-                .into_iter()
-                .map(|p| match (p.v, p.q) {
-                    (Some(v), Some(q)) => Ok(((p.t, v), q)),
-                    _ => Err(format!("{tag}: no value at {}", p.t)),
-                })
-                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let (points, next) = match self {
+                Source::Server(server) => Self::server_page(server, tag, start, page)?,
+                Source::Dir(d) => {
+                    let codec = d
+                        .catalog
+                        .get(tag)
+                        .ok_or_else(|| format!("no tag {tag:?}"))?
+                        .codec;
+                    let end = d.archive.end_for(tag, start, page + 1).unwrap_or(i64::MAX);
+                    let s = Series::of(&d.archive, &d.snapshot, tag, codec, start, end)?;
+                    let mut points = s.recorded(start, end);
+                    let next = points.get(page).map(|p| p.0.0);
+                    points.truncate(page);
+                    (points, next)
+                }
+            };
             if !points.is_empty() {
                 f(&points)?;
             }
-            match answer.next {
+            match next {
                 Some(t) => start = t,
                 None => return Ok(()),
             }
         }
+    }
+
+    /// One `/recorded` page of `tag` from `start` on, and where the next one starts.
+    fn server_page(
+        server: &http::Server,
+        tag: &str,
+        start: i64,
+        page: usize,
+    ) -> Result<(Page, Option<i64>)> {
+        #[derive(Deserialize)]
+        struct Answer {
+            points: Vec<Out>,
+            next: Option<i64>,
+        }
+        let (tag_q, limit, end) = (http::encode(tag), page.min(1_000_000), i64::MAX);
+        let path = format!("/recorded?tag={tag_q}&start={start}&end={end}&limit={limit}");
+        let answer: Answer = serde_json::from_slice(&server.send("GET", &path, b"")?)?;
+        let points = answer
+            .points
+            .into_iter()
+            .map(|p| match (p.v, p.q) {
+                (Some(v), Some(q)) => Ok(((p.t, v), q)),
+                _ => Err(format!("{tag}: no value at {}", p.t)),
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok((points, answer.next))
     }
 }
 

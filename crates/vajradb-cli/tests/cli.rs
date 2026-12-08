@@ -742,3 +742,89 @@ fn an_export_imports_back_with_its_qualities_bit_for_bit() {
     server.stop();
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn offline_export_in_pages_matches_a_whole_read() {
+    let dir = temp_dir("pages");
+    let data = dir.join("data");
+    let d = data.to_str().unwrap();
+    // Three seals per tag: sparse, then dense, then late points between the sparse ones.
+    let sparse: Vec<_> = (0..50).map(|i| (i * 1000, reading(i * 1000))).collect();
+    let dense: Vec<_> = (0..300)
+        .map(|i| (60_000 + i, reading(60_000 + i)))
+        .collect();
+    let late: Vec<_> = (0..40).map(|i| (i * 1000 + 500, 7.0 + i as f64)).collect();
+    let files = [
+        csv(&dir, "sparse.csv", &sparse),
+        csv(&dir, "dense.csv", &dense),
+        csv(&dir, "late.csv", &late),
+    ];
+    for (tag, codec) in [(DOOR, "swinging_door"), (EXACT, "lossless")] {
+        let dev = DEV.to_string();
+        for f in &files {
+            let mut args = vec!["import", "--dir", d, "--tag", tag, f];
+            if f == &files[0] {
+                args.extend(["--codec", codec, "--dev", &dev]);
+            }
+            ok(&args);
+        }
+    }
+    assert!(
+        std::fs::read_dir(data.join("archive")).unwrap().any(|e| e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains(".late.")),
+        "no late file"
+    );
+    let whole = dir.join("whole.csv");
+    let text = ok(&[
+        "export",
+        "--dir",
+        d,
+        "--page",
+        "1000000",
+        whole.to_str().unwrap(),
+    ]);
+    assert!(
+        text.contains("2 tags") && text.contains("in 2 pages"),
+        "{text}"
+    );
+    let rows = read_csv(&whole);
+    let exact = rows.iter().filter(|r| r.0 == EXACT).count();
+    assert_eq!(exact, sparse.len() + dense.len() + late.len());
+    for page in ["1", "7", "64"] {
+        let paged = dir.join(format!("paged-{page}.csv"));
+        let text = ok(&[
+            "export",
+            "--dir",
+            d,
+            "--page",
+            page,
+            paged.to_str().unwrap(),
+        ]);
+        // Every page full but each tag's last.
+        let n: usize = page.parse().unwrap();
+        let door = rows.len() - exact;
+        let pages = exact.div_ceil(n) + door.div_ceil(n);
+        assert!(
+            text.contains(&format!("in {pages} pages")),
+            "{page}: {text}"
+        );
+        assert_eq!(
+            std::fs::read(&paged).unwrap(),
+            std::fs::read(&whole).unwrap()
+        );
+        let parquet = dir.join(format!("paged-{page}.parquet"));
+        ok(&[
+            "export",
+            "--dir",
+            d,
+            "--page",
+            page,
+            parquet.to_str().unwrap(),
+        ]);
+        assert_eq!(read_parquet(&parquet), rows, "{page}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}

@@ -15,7 +15,7 @@ The first release, 0.1.0. Linux x86_64 and aarch64.
 - **`vajradb-mqtt`**, the MQTT connector: Unified Namespace topics with JSON payloads and Sparkplug B, TLS and logins to the broker, acknowledging messages once they are on disk.
 - **`vajradb-opcua`**, the OPC UA connector: subscriptions to a list of nodes, status codes kept as quality, reconnecting forever.
 - **Store-and-forward**: both connectors buffer readings on disk and send them to the server in order, retrying until it takes them.
-- **`vajradb-cli`**: `import` (CSV, to a server or offline into a stopped data directory), `export` (CSV or Parquet, through a server or from a stopped data directory), `inspect` (a file's schema and summaries), `token` (API tokens) and `bench` (the compression benchmark, on a synthetic signal or a CSV file).
+- **`vajradb-cli`**: `import` (CSV, to a server or offline into a stopped data directory), `export` (CSV or Parquet, through a server or from a stopped data directory, in pages of a bounded number of points), `inspect` (a file's schema and summaries), `token` (API tokens) and `bench` (the compression benchmark, on a synthetic signal or a CSV file).
 - **Releases**: binaries for Linux x86_64 and aarch64 with SHA-256 checksums, and a container image of the server, `ghcr.io/vajradb/vajradb`.
 - **Docs**: a user guide and the design and compression notes, at <https://vajradb.github.io/vajradb/>.
 
