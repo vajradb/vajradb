@@ -9,7 +9,11 @@
 //! `cargo build -p vajradb-server` first.
 #![cfg(unix)]
 
-use std::io::{BufRead, BufReader, Read, Write};
+#[path = "../../../tests/first_lines.rs"]
+mod first_lines;
+use first_lines::first_lines;
+
+use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -46,11 +50,8 @@ fn start_env(program: PathBuf, args: &[&str], env: &[(&str, &str)]) -> (Process,
         .stdout(Stdio::piped())
         .spawn()
         .unwrap_or_else(|e| panic!("{}: {e}", program.display()));
-    let mut out = BufReader::new(child.stdout.take().unwrap());
-    let mut line = String::new();
-    out.read_line(&mut line).unwrap();
-    std::thread::spawn(move || std::io::copy(&mut out, &mut std::io::sink()));
-    (Process(child), line.trim().to_string())
+    let line = first_lines(&mut child, 1).remove(0);
+    (Process(child), line)
 }
 
 /// Sends an HTTP request and returns the status and the body.

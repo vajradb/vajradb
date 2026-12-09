@@ -3,7 +3,11 @@
 //! and that with tokens and TLS a call needs a valid token.
 #![cfg(unix)]
 
-use std::io::{BufRead, BufReader, Read};
+#[path = "../../../tests/first_lines.rs"]
+mod first_lines;
+use first_lines::first_lines;
+
+use std::io::Read;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 
@@ -25,14 +29,7 @@ fn start(dir: &Path, args: &[&str]) -> (Child, String, String) {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let mut out = BufReader::new(child.stdout.take().unwrap());
-    let mut line = || {
-        let mut l = String::new();
-        out.read_line(&mut l).unwrap();
-        l.trim().to_string()
-    };
-    let flight = line();
-    let http = line();
+    let [flight, http] = <[String; 2]>::try_from(first_lines(&mut child, 2)).unwrap();
     let flight = flight.strip_prefix("flight sql listening on ").unwrap();
     let http = http.strip_prefix("listening on ").unwrap();
     (child, http.to_string(), flight.to_string())

@@ -7,6 +7,10 @@
 //! does.
 #![cfg(unix)]
 
+#[path = "../../../tests/first_lines.rs"]
+mod first_lines;
+use first_lines::first_lines;
+
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -118,10 +122,7 @@ fn the_relay_serves_the_servers_tools_on_stdio() {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    let mut line = String::new();
-    BufReader::new(server.stdout.take().unwrap())
-        .read_line(&mut line)
-        .unwrap();
+    let line = first_lines(&mut server, 1).remove(0);
     let url = format!(
         "http://{}",
         line.trim().strip_prefix("listening on ").unwrap()

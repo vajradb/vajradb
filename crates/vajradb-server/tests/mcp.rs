@@ -6,7 +6,10 @@
 //! tags.
 #![cfg(unix)]
 
-use std::io::{BufRead, BufReader};
+#[path = "../../../tests/first_lines.rs"]
+mod first_lines;
+use first_lines::first_lines;
+
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 
@@ -24,10 +27,7 @@ fn start(dir: &Path, args: &[&str]) -> (Child, String) {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    let mut line = String::new();
-    BufReader::new(child.stdout.take().unwrap())
-        .read_line(&mut line)
-        .unwrap();
+    let line = first_lines(&mut child, 1).remove(0);
     let addr = line.trim().strip_prefix("listening on ").unwrap();
     (child, format!("http://{addr}"))
 }

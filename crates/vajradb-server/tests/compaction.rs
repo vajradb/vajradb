@@ -8,7 +8,11 @@
 //! sixteenth late file, after which the server compacts.
 #![cfg(unix)]
 
-use std::io::{BufRead, BufReader, Read, Write};
+#[path = "../../../tests/first_lines.rs"]
+mod first_lines;
+use first_lines::first_lines;
+
+use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -30,10 +34,7 @@ impl Server {
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
-        let mut line = String::new();
-        BufReader::new(child.stdout.take().unwrap())
-            .read_line(&mut line)
-            .unwrap();
+        let line = first_lines(&mut child, 1).remove(0);
         let addr = line.trim().strip_prefix("listening on ").unwrap().into();
         Server { child, addr }
     }
