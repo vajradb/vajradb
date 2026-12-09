@@ -19,11 +19,10 @@ mod browse;
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
-use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -37,7 +36,7 @@ use opcua::types::{
     StatusCode, TimestampsToReturn, UserTokenPolicy,
 };
 use tokio::sync::Notify;
-use vajradb_connect::{Buffer, Counts};
+use vajradb_connect::{Buffer, Counts, Reading};
 
 const USAGE: &str = "usage: vajradb-opcua --nodes FILE [--endpoint URL] [--server URL] \
 [--sampling-ms MS] [--publishing-ms MS] [--buffer DIR] [--buffer-mb MB] [--batch-size N] \
@@ -71,10 +70,6 @@ left out.
 
 /// The environment variable the server's token is read from when no file is given.
 const TOKEN_VAR: &str = "VAJRADB_TOKEN";
-/// Most data changes taken from the client stack before one sync.
-const GROUP: usize = 4096;
-/// How often the receiver checks for a stop while nothing changes.
-const POLL: Duration = Duration::from_millis(100);
 /// Longest a stop waits for the OPC UA server to close the session.
 const GOODBYE: Duration = Duration::from_secs(5);
 
@@ -207,7 +202,10 @@ fn run() -> Result<(), String> {
                 std::process::exit(1);
             }
         });
-        let result = receive(&rx, &tags, &buffer, &counts, &stop, c.buffer_max);
+        let mut reported = HashSet::new();
+        let result = vajradb_connect::receive(&rx, &buffer, &counts, &stop, |changes| {
+            readings(changes, &tags, &mut reported, &counts)
+        });
         stop.store(true, Relaxed);
         sender.thread().unpark();
         result
@@ -671,72 +669,34 @@ fn now_ms() -> i64 {
         .map_or(0, |d| d.as_millis() as i64)
 }
 
-/// Appends the data changes from `rx` to the buffer as readings, syncing once per group, until
-/// `stop`. Values that are not readings are counted, and logged once per tag. Returns an error
-/// only if the buffer fails.
-fn receive(
-    rx: &Receiver<(NodeId, DataValue)>,
+/// The readings among data changes, as of `now` for those without a time. Values that are not
+/// readings are counted, and logged once per tag (`reported`).
+fn readings(
+    changes: Vec<(NodeId, DataValue)>,
     tags: &Mutex<HashMap<NodeId, String>>,
-    buffer: &Mutex<Buffer>,
+    reported: &mut HashSet<String>,
     counts: &Counts,
-    stop: &AtomicBool,
-    buffer_max: u64,
-) -> io::Result<()> {
-    let mut reported = HashSet::new();
-    let mut full = false;
-    while !stop.load(Relaxed) {
-        let first = match rx.recv_timeout(POLL) {
-            Ok(first) => first,
-            Err(RecvTimeoutError::Timeout) => continue,
-            Err(RecvTimeoutError::Disconnected) => {
-                std::thread::sleep(POLL);
-                continue;
-            }
-        };
-        let now = now_ms();
-        let mut readings = vec![];
-        let tags = tags.lock().unwrap();
-        for (node, dv) in std::iter::once(first).chain(rx.try_iter().take(GROUP)) {
-            let Some(tag) = tags.get(&node) else { continue };
-            match vajradb_opcua::reading(tag, &dv, now) {
-                Some(r) => readings.push(r),
-                None => {
-                    counts.unreadable.fetch_add(1, Relaxed);
-                    if reported.insert(tag.clone()) {
-                        eprintln!(
-                            "skipping values of node {node} (tag {tag:?}) that are not a number \
-                             or a Boolean, such as {:?}",
-                            dv.value
-                        );
-                    }
+) -> Vec<Reading> {
+    let now = now_ms();
+    let mut readings = vec![];
+    let tags = tags.lock().unwrap();
+    for (node, dv) in changes {
+        let Some(tag) = tags.get(&node) else { continue };
+        match vajradb_opcua::reading(tag, &dv, now) {
+            Some(r) => readings.push(r),
+            None => {
+                counts.unreadable.fetch_add(1, Relaxed);
+                if reported.insert(tag.clone()) {
+                    eprintln!(
+                        "skipping values of node {node} (tag {tag:?}) that are not a number \
+                         or a Boolean, such as {:?}",
+                        dv.value
+                    );
                 }
             }
         }
-        drop(tags);
-        let n = readings.len() as u64;
-        if n == 0 {
-            continue;
-        }
-        let mut b = buffer.lock().unwrap();
-        if b.append(&readings)? {
-            b.sync()?;
-            counts.received.fetch_add(n, Relaxed);
-            if full {
-                eprintln!("the buffer has room again");
-                full = false;
-            }
-        } else {
-            counts.dropped.fetch_add(n, Relaxed);
-            if !full {
-                eprintln!(
-                    "BUFFER FULL ({} MB): dropping new readings until the server takes some",
-                    buffer_max >> 20
-                );
-                full = true;
-            }
-        }
     }
-    Ok(())
+    readings
 }
 
 #[cfg(test)]

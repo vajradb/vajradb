@@ -18,7 +18,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -46,10 +46,6 @@ On SIGHUP it rereads the map.";
 
 /// The environment variable the server's token is read from when no file is given.
 const TOKEN_VAR: &str = "VAJRADB_TOKEN";
-/// Most polls taken from the channel before one sync.
-const GROUP: usize = 4096;
-/// How often the receiver checks for a stop while no poll comes.
-const POLL: Duration = Duration::from_millis(100);
 
 struct Config {
     map: PathBuf,
@@ -170,7 +166,9 @@ fn run() -> Result<(), String> {
                 std::process::exit(1);
             }
         });
-        let result = receive(&rx, &buffer, &counts, &stop, c.buffer_max);
+        let result = vajradb_connect::receive(&rx, &buffer, &counts, &stop, |polls| {
+            polls.into_iter().flatten().collect()
+        });
         stop.store(true, Relaxed);
         sender.thread().unpark();
         result
@@ -488,50 +486,4 @@ fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as i64)
-}
-
-/// Appends the polls from `rx` to the buffer, syncing once per group, until `stop`. Returns an
-/// error only if the buffer fails.
-fn receive(
-    rx: &Receiver<Vec<Reading>>,
-    buffer: &Mutex<Buffer>,
-    counts: &Counts,
-    stop: &AtomicBool,
-    buffer_max: u64,
-) -> io::Result<()> {
-    let mut full = false;
-    while !stop.load(Relaxed) {
-        let first = match rx.recv_timeout(POLL) {
-            Ok(first) => first,
-            Err(RecvTimeoutError::Timeout) => continue,
-            Err(RecvTimeoutError::Disconnected) => {
-                std::thread::sleep(POLL);
-                continue;
-            }
-        };
-        let readings: Vec<Reading> = std::iter::once(first)
-            .chain(rx.try_iter().take(GROUP))
-            .flatten()
-            .collect();
-        let n = readings.len() as u64;
-        let mut b = buffer.lock().unwrap();
-        if b.append(&readings)? {
-            b.sync()?;
-            counts.received.fetch_add(n, Relaxed);
-            if full {
-                eprintln!("the buffer has room again");
-                full = false;
-            }
-        } else {
-            counts.dropped.fetch_add(n, Relaxed);
-            if !full {
-                eprintln!(
-                    "BUFFER FULL ({} MB): dropping new readings until the server takes some",
-                    buffer_max >> 20
-                );
-                full = true;
-            }
-        }
-    }
-    Ok(())
 }

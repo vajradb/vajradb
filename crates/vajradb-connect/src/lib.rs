@@ -3,15 +3,17 @@
 //! `vajradb-server` over its HTTP API (`POST /points`) and reads its catalog and time
 //! [`Unit`] (`GET /tags`), over HTTP or HTTPS, with a bearer token if the server asks for one.
 //!
-//! A connector appends what it receives to the buffer, syncs it, and only then acknowledges it
-//! to its source; a sender thread ([`send`]) drains the buffer to the server in order, acking each batch the
+//! A connector appends what it receives to the buffer ([`receive`], or [`append`] for one that
+//! groups its messages itself), syncs it, and only then acknowledges it to its source; a sender thread ([`send`]) drains the buffer to the server in order, acking each batch the
 //! server has taken (or rejected). Delivery is at least once: a batch sent when the connector
 //! is killed, or the server before it answers, is sent again.
 
 mod buffer;
+mod receiver;
 mod sender;
 
 pub use buffer::{Buffer, Mark};
+pub use receiver::{append, receive};
 pub use sender::{Counts, send};
 
 use std::collections::HashSet;

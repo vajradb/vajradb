@@ -39,7 +39,7 @@ pub struct Buffer {
     dir: PathBuf,
     /// The open `lock` file, locked; closing it (or the process dying) releases the lock.
     _lock: File,
-    max: u64,
+    pub(crate) max: u64,
     segment_max: u64,
     /// Each segment's number and length, oldest first; never empty.
     segments: VecDeque<(u64, u64)>,

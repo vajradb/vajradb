@@ -305,23 +305,9 @@ fn receive(
                 }
                 Ok(Event::Incoming(Packet::Publish(p))) => {
                     let readings = readings(&p, &mut sparkplug, counts);
-                    let n = readings.len() as u64;
-                    if n > 0 && buffer.lock().unwrap().append(&readings)? {
-                        counts.received.fetch_add(n, Relaxed);
-                        if full {
-                            eprintln!("the buffer has room again");
-                            full = false;
-                        }
-                    } else if n > 0 {
-                        counts.dropped.fetch_add(n, Relaxed);
-                        if !full {
-                            eprintln!(
-                                "BUFFER FULL ({} MB): dropping new readings until the server \
-                                 takes some",
-                                c.buffer_max >> 20
-                            );
-                            full = true;
-                        }
+                    if !readings.is_empty() {
+                        let mut b = buffer.lock().unwrap();
+                        vajradb_connect::append(&mut b, &readings, counts, &mut full)?;
                     }
                     pending.push(p);
                 }
