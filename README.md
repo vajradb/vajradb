@@ -11,7 +11,7 @@ An open-source time-series historian for industrial data: sensors, PLCs and plan
 - **Small on disk, with a guaranteed error.** Each tag sets how far a stored value may stray from what the sensor reported. Error-bounded compression (swinging door and optimal line segments today, mixed and merged segments next) drops what isn't needed, and an open columnar format packs what's left. Tags that need every reading are stored losslessly, bit for bit.
 - **Tag-centric storage.** One series per tag (timestamp, value, and quality as an OPC UA status code), written to a write-ahead log and sealed into immutable compressed files. Late and out-of-order data are merged in, not dropped.
 - **Queries plant engineers expect.** Recorded and interpolated values, plot values (min, max, first and last per pixel interval), time-weighted averages and totals, and snapshots, served from per-block summaries where possible.
-- **Connectors.** MQTT (Unified Namespace topics and Sparkplug B) and OPC UA, with store-and-forward buffering at the edge, and later output tags that write values back to PLCs and controllers.
+- **Connectors.** MQTT (Unified Namespace topics and Sparkplug B) and OPC UA, with store-and-forward buffering at the edge.
 - **Open formats.** Data is stored in Vortex or Parquet files that other tools can read, locally or on object storage.
 - **Separate binaries.** A historian server, one connector per protocol and a command-line tool, built on one shared library.
 

@@ -99,5 +99,4 @@ If the OPC UA server cannot be reached at start, or the connection is lost, the 
 - Encrypted sessions and user name or certificate login.
 - Reading the OPC UA server's history to fill an outage.
 - Strings, arrays and other non-numeric values; events and alarms.
-- Writing values back (output tags; see the [design](../design.md#around-the-core)).
 - Running as a Windows service.

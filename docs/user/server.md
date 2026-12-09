@@ -26,7 +26,7 @@ Without `--tokens` the API has no authentication, so the default address only ac
 
 ### Threads
 
-The server answers requests on a pool of worker threads, one per CPU core by default, started whatever the load. Disk work and queries run on further threads, started as needed and ended after 10 seconds idle, so an idle server holds none of them. One server rarely needs `--threads`. Hosting many servers on one machine, one per site or customer, does: each would start a thread per core (25 on a 24-core machine, so 25,000 for 1,000 servers, nearly all idle). Give each `--threads 1` or `2`: a server's queries and writes take turns on its data directory's lock anyway, so its throughput depends little on its workers.
+The server answers requests on a pool of worker threads, one per CPU core by default, started whatever the load. Disk work and queries run on further threads, started as needed and ended after 10 seconds idle, so an idle server holds none of them. One server rarely needs `--threads`. Running many servers on one machine does: each would start a thread per core (25 on a 24-core machine, so 25,000 for 1,000 servers, nearly all idle). Give each `--threads 1` or `2`: a server's queries and writes take turns on its data directory's lock anyway, so its throughput depends little on its workers.
 
 ### As a systemd service
 
@@ -61,7 +61,7 @@ With `--tokens`, every request needs a bearer token, and each token has a role t
 | `write` | What `read` may, and write readings (all tags, or [those starting with a prefix](#1-make-tokens)): `POST /points` and MCP's `write_readings`. For connectors and importers |
 | `admin` | What `write` may, and change and delete tags: `PUT /tags`, `DELETE /tags` and MCP's `define_tag` and `delete_tag` |
 
-A request without a token, or with one the server does not know, gets `401 Unauthorized`; a known token whose role is too low gets `403 Forbidden`. Writing output tags, when they come, will need a role of its own that none of these grants.
+A request without a token, or with one the server does not know, gets `401 Unauthorized`; a known token whose role is too low gets `403 Forbidden`.
 
 ### 1. Make tokens
 
