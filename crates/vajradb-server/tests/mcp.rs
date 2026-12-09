@@ -495,15 +495,17 @@ fn mcp_tools_follow_the_token_role() {
     const READ: &str = "read-token-0123456789abcdef0123456789abcdef";
     const WRITE: &str = "write-token-0123456789abcdef0123456789abcdef";
     const ADMIN: &str = "admin-token-0123456789abcdef0123456789abcdef";
+    const LIMITED: &str = "limited-token-0123456789abcdef0123456789abcdef";
     let tmp = std::env::temp_dir().join(format!("vajradb-mcp-auth-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
     let tokens = tmp.join("tokens");
     let lines = format!(
-        "{} read\n{} write\n{} admin\n",
+        "{} read\n{} write\n{} admin\n{} write:plant/\n",
         hex_sha256(READ),
         hex_sha256(WRITE),
-        hex_sha256(ADMIN)
+        hex_sha256(ADMIN),
+        hex_sha256(LIMITED)
     );
     std::fs::write(&tokens, lines).unwrap();
     let (server, base) = start(&tmp.join("data"), &["--tokens", tokens.to_str().unwrap()]);
@@ -584,6 +586,53 @@ fn mcp_tools_follow_the_token_role() {
     }
     let snap = call_as(&base, READ, "snapshot", json!({"tags": ["flow"]}));
     assert_eq!(snap["structuredContent"]["values"][0]["t"], 20);
+
+    // A token limited to tags starting with "plant/" is told so, and writes only those.
+    let tools = rpc(&base, Some(LIMITED), "tools/list", json!({}));
+    let write = &tools["tools"][0];
+    assert_eq!(write["name"], "write_readings");
+    assert!(
+        write["description"]
+            .as_str()
+            .unwrap()
+            .contains(r#"start with "plant/""#),
+        "{write}"
+    );
+    let full = rpc(&base, Some(WRITE), "tools/list", json!({}));
+    assert!(
+        !full["tools"][0]["description"]
+            .as_str()
+            .unwrap()
+            .contains("only write")
+    );
+    let r = call_as(
+        &base,
+        ADMIN,
+        "define_tag",
+        json!({"tag": "plant/x", "codec": "lossless"}),
+    );
+    assert_eq!(r["isError"], false, "{r}");
+    let batch = json!({"readings": [{"tag": "plant/x", "t": 1, "v": 1.0}, {"tag": "flow", "t": 40, "v": 4.0}]});
+    let r = call_as(&base, LIMITED, "write_readings", batch);
+    assert_eq!(r["isError"], true, "{r}");
+    let text = r["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("\"flow\"") && text.contains("nothing was written"),
+        "{text}"
+    );
+    let snap = call_as(&base, READ, "snapshot", json!({"tags": ["plant/x"]}));
+    assert_eq!(snap["structuredContent"]["missing"], json!(["plant/x"]));
+    let one = json!({"readings": [{"tag": "plant/x", "t": 1, "v": 1.0}]});
+    let r = call_as(&base, LIMITED, "write_readings", one);
+    assert_eq!(r["structuredContent"], json!({"written": 1}), "{r}");
+    // Reads are not limited.
+    let r = call_as(
+        &base,
+        LIMITED,
+        "recorded",
+        json!({"tag": "flow", "start": 0, "end": 100}),
+    );
+    assert_eq!(r["isError"], false, "{r}");
 
     stop(server);
     std::fs::remove_dir_all(&tmp).unwrap();

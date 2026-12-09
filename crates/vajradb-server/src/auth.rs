@@ -49,14 +49,42 @@ impl fmt::Display for Role {
     }
 }
 
-/// The tokens the server accepts: each one's SHA-256 hash and role.
+/// The tags a token may write and define: those whose names start with its prefix, or every
+/// tag. Reads are not limited.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Tags(Option<Arc<str>>);
+
+impl Tags {
+    /// The prefix, or `None` for every tag.
+    pub fn prefix(&self) -> Option<&str> {
+        self.0.as_deref()
+    }
+
+    /// `Ok` if the token may write every one of `tags`; otherwise a message naming the first
+    /// it may not.
+    pub fn check<'a>(&self, mut tags: impl Iterator<Item = &'a str>) -> Result<(), String> {
+        let Some(prefix) = self.prefix() else {
+            return Ok(());
+        };
+        match tags.find(|t| !t.starts_with(prefix)) {
+            None => Ok(()),
+            Some(t) => Err(format!(
+                "the token may only write tags starting with {prefix:?}, and {t:?} does not"
+            )),
+        }
+    }
+}
+
+/// The tokens the server accepts: each one's SHA-256 hash, role and tags.
 #[derive(Debug)]
-pub struct Tokens(Vec<([u8; 32], Role)>);
+pub struct Tokens(Vec<([u8; 32], Role, Tags)>);
 
 impl Tokens {
     /// Reads a tokens file: one token per line, as `HASH ROLE NAME`: the token's SHA-256 in
     /// 64 hex digits, `read`, `write` or `admin`, and a name for people (optional, may hold
-    /// spaces). Blank lines and lines starting with `#` are skipped. An error, naming the
+    /// spaces). `write` and `admin` may be followed by `:PREFIX`, limiting the tags the token
+    /// may write and define to those starting with it ([`Tags`]); a `read` token may not, since
+    /// reads are not limited. Blank lines and lines starting with `#` are skipped. An error, naming the
     /// line, for anything else; a file with no tokens is an error too, since it would lock
     /// every client out.
     pub fn load(path: &Path) -> Result<Tokens, String> {
@@ -80,27 +108,39 @@ impl Tokens {
             let hash = fields.next().unwrap_or_default();
             let hash =
                 hex32(hash).ok_or_else(|| bad("expected a SHA-256 hash in 64 hex digits"))?;
-            let role = fields.next().unwrap_or_default();
+            let field = fields.next().unwrap_or_default();
+            let (role, prefix) = match field.split_once(':') {
+                Some((role, prefix)) => (role, Some(prefix)),
+                None => (field, None),
+            };
             let role = Role::ALL
                 .into_iter()
                 .find(|r| r.name() == role)
                 .ok_or_else(|| bad("expected a role: read, write or admin"))?;
-            tokens.push((hash, role));
+            let tags = match prefix {
+                None => Tags(None),
+                Some("") => return Err(bad("expected a tag prefix after the role's ':'")),
+                Some(_) if role == Role::Read => {
+                    return Err(bad("a read token cannot be limited to tags: reads are not"));
+                }
+                Some(p) => Tags(Some(p.into())),
+            };
+            tokens.push((hash, role, tags));
         }
         Ok(Tokens(tokens))
     }
 
-    /// The role of `token`, or `None` if it is not one of these. Takes the same time
-    /// whichever token matches, or none: every hash is compared, each in constant time.
-    pub fn role(&self, token: &str) -> Option<Role> {
+    /// The role and tags of `token`, or `None` if it is not one of these. Takes the same
+    /// time whichever token matches, or none: every hash is compared, each in constant time.
+    pub fn role(&self, token: &str) -> Option<(Role, Tags)> {
         let hash = sha256(token.as_bytes());
-        let mut role = None;
-        for (h, r) in &self.0 {
+        let mut found = None;
+        for (h, r, t) in &self.0 {
             if equal(h, &hash) {
-                role = Some(*r);
+                found = Some((*r, t));
             }
         }
-        role
+        found.map(|(r, t)| (r, t.clone()))
     }
 }
 
@@ -128,8 +168,8 @@ fn hex32(s: &str) -> Option<[u8; 32]> {
 }
 
 /// Middleware: 401 without a known bearer token, 403 if its role is too low for the request.
-/// A request let through carries the token's [`Role`] in its extensions (MCP's tools are
-/// listed and allowed by it).
+/// A request let through carries the token's [`Role`] and [`Tags`] in its extensions (MCP's
+/// tools are listed and allowed by the role; writes check the tags).
 pub async fn check(
     State(tokens): State<Arc<Tokens>>,
     mut request: Request,
@@ -148,13 +188,14 @@ pub async fn check(
             "a valid token is needed (Authorization: Bearer TOKEN)",
         )
             .into_response(),
-        Some(role) if role < need => (
+        Some((role, _)) if role < need => (
             StatusCode::FORBIDDEN,
             format!("this needs the {need} role; the token's role is {role}"),
         )
             .into_response(),
-        Some(role) => {
+        Some((role, tags)) => {
             request.extensions_mut().insert(role);
+            request.extensions_mut().insert(tags);
             next.run(request).await
         }
     }
@@ -176,8 +217,8 @@ mod tests {
             hex(sha256(b"a")).to_uppercase()
         );
         let t = Tokens::parse(&text).unwrap();
-        assert_eq!(t.role("r"), Some(Role::Read));
-        assert_eq!(t.role("a"), Some(Role::Admin));
+        assert_eq!(t.role("r"), Some((Role::Read, Tags(None))));
+        assert_eq!(t.role("a"), Some((Role::Admin, Tags(None))));
         assert_eq!(t.role("x"), None);
         assert_eq!(t.role(""), None);
     }
@@ -197,6 +238,35 @@ mod tests {
         );
         assert!(Tokens::parse(&h).is_err());
         assert!(Tokens::parse(&format!("{}é read", &h[..62])).is_err());
+    }
+
+    #[test]
+    fn a_token_can_be_limited_to_a_prefix_for_writes() {
+        let text = format!(
+            "{} write:plant/area1/ line 1\n{} admin:derived/\n",
+            hex(sha256(b"w")),
+            hex(sha256(b"a"))
+        );
+        let t = Tokens::parse(&text).unwrap();
+        let (role, tags) = t.role("w").unwrap();
+        assert_eq!(role, Role::Write);
+        assert_eq!(tags.prefix(), Some("plant/area1/"));
+        assert!(
+            tags.check(["plant/area1/TI-101", "plant/area1/x"].into_iter())
+                .is_ok()
+        );
+        let e = tags
+            .check(["plant/area1/a", "plant/area2/b"].into_iter())
+            .unwrap_err();
+        assert!(e.contains("plant/area2/b"), "{e}");
+        assert_eq!(t.role("a").unwrap().1.prefix(), Some("derived/"));
+        assert!(Tags(None).check(["anything"].into_iter()).is_ok());
+
+        let h = hex(sha256(b"r"));
+        for bad in ["read:plant/", "write:", "owner:plant/"] {
+            let e = Tokens::parse(&format!("{h} {bad}")).unwrap_err();
+            assert!(e.starts_with("line 1:"), "{bad}: {e}");
+        }
     }
 
     #[test]

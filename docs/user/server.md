@@ -53,7 +53,7 @@ With `--tokens`, every request needs a bearer token, and each token has a role t
 | Role | May |
 |---|---|
 | `read` | Query: `GET /tags`, `/server`, `/snapshot`, `/recorded`, `/interpolated`, `/plot`, `/time-weighted`, [SQL](sql.md) and [MCP](mcp.md) (`/mcp`) |
-| `write` | What `read` may, and write readings: `POST /points` and MCP's `write_readings`. For connectors and importers |
+| `write` | What `read` may, and write readings (all tags, or [those starting with a prefix](#1-make-tokens)): `POST /points` and MCP's `write_readings`. For connectors and importers |
 | `admin` | What `write` may, and change tags: `PUT /tags` and MCP's `define_tag` |
 
 A request without a token, or with one the server does not know, gets `401 Unauthorized`; a known token whose role is too low gets `403 Forbidden`. Writing output tags, when they come, will need a role of its own that none of these grants.
@@ -75,6 +75,15 @@ Hand each token file to the client that uses it, and keep the tokens file with t
 3f0a...e91c admin ops team
 b77d...04a2 write mqtt line 1
 ```
+
+A `write` or `admin` token can be limited to the tags whose names start with a prefix, by adding `:PREFIX` to its role: it may then write readings and define tags only for those. A batch with any other tag is refused whole with `403 Forbidden`, naming the tag, and nothing is written. The limit is on writes only: a limited token still reads every tag, as any token with its role does. To limit a token `vajradb-cli token` made, edit its line:
+
+```text
+b77d...04a2 write:plant/area1/ mqtt line 1
+9c41...7f3b admin:derived/ analytics agent
+```
+
+The prefix is plain text, compared character for character with no wildcards, so end it with the separator (`plant/area1/`, not `plant/area1`, which also matches `plant/area10/...`); it cannot hold spaces. A `read` token cannot be limited, and `write:` with no prefix is an error. Lines without a limit keep access to every tag, as before.
 
 It holds only hashes, so it does not reveal the tokens; still, keep it writable by root only, since whoever can change it can add a token. The server reads it at start: to add or revoke a token, change the file and restart the server. A file with an unreadable line, or with no tokens, stops the server at start with the line's number.
 

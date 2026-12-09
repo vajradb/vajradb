@@ -28,7 +28,7 @@ use vajradb::snapshot::{Quality, is_bad};
 
 use crate::Db;
 use crate::api;
-use crate::auth::Role;
+use crate::auth::{Role, Tags};
 use crate::sql::{self, Round, Sql};
 
 /// Rows a tool answers with when the call gives no `limit`: a page an agent's context holds.
@@ -79,18 +79,26 @@ impl Historian {
         self.db.catalog.read().unwrap().unit()
     }
 
-    /// The tools `role` may call, their descriptions naming the data directory's time unit.
-    fn tools(&self, role: Role) -> Vec<Tool> {
-        self.all_tools()
+    /// The tools `role` may call, their descriptions naming the data directory's time unit
+    /// and the tags the token may write.
+    fn tools(&self, role: Role, tags: &Tags) -> Vec<Tool> {
+        self.all_tools(tags)
             .into_iter()
             .filter(|(need, _)| *need <= role)
             .map(|(_, t)| t)
             .collect()
     }
 
-    /// Every tool and the role it needs.
-    fn all_tools(&self) -> Vec<(Role, Tool)> {
+    /// Every tool and the role it needs; the writes' descriptions name `tags`' limit.
+    fn all_tools(&self, tags: &Tags) -> Vec<(Role, Tool)> {
         let unit = self.unit();
+        let limit_note = match tags.prefix() {
+            None => String::new(),
+            Some(p) => format!(
+                " This token may only write and define tags whose names start with {p:?}: \
+                 a call naming another tag is refused, and nothing is written."
+            ),
+        };
         let times = format!(
             "Times in answers are whole numbers of {} since the Unix epoch (UTC), the data \
              directory's unit ({}). Times in arguments are those numbers, or RFC 3339 \
@@ -159,7 +167,8 @@ impl Historian {
                 Role::Admin,
                 Tool::new(
                     "define_tag",
-                    "Adds a tag to the catalog, or changes its settings (from its next sealed \
+                    format!(
+                        "Adds a tag to the catalog, or changes its settings (from its next sealed \
                      block on), as `PUT /tags` does; readings are only accepted for tags in the \
                      catalog. `codec`: `swinging_door` or `pla` for a continuous signal, \
                      `deadband` for a step signal (a setpoint, a state), `lossless` to keep \
@@ -168,8 +177,8 @@ impl Historian {
                      rounded to, from 0 to 2 × `dev` (0: values kept as written). `max_gap`: \
                      most time between stored points, in the data directory's unit (0: none). \
                      `dev`, `step` and `max_gap` default to 0 and are ignored for `lossless`. \
-                     Answers `defined`, the tag."
-                        .to_string(),
+                     Answers `defined`, the tag.{limit_note}"
+                    ),
                     schema(
                         json!({
                             "tag": {"type": "string", "description": "The tag's name."},
@@ -195,7 +204,7 @@ impl Historian {
                          a value that is not finite), none is written. A reading at a time \
                          the tag already has replaces it; writing the same readings again \
                          changes nothing. `t`: a whole number of {} since the Unix epoch, or \
-                         an RFC 3339 timestamp no finer than that unit.",
+                         an RFC 3339 timestamp no finer than that unit.{limit_note}",
                         unit_words(unit)
                     ),
                     schema(
@@ -324,7 +333,7 @@ impl Historian {
         ]
     }
 
-    async fn call(&self, name: &str, args: Value) -> Result<Value, String> {
+    async fn call(&self, name: &str, args: Value, tags: Tags) -> Result<Value, String> {
         let unit = self.unit();
         let db = self.db.clone();
         match name {
@@ -405,7 +414,7 @@ impl Historian {
                     step: a.step,
                     max_gap: a.max_gap,
                 };
-                tokio::task::spawn_blocking(move || api::define(&db, &t).map(|()| t.tag))
+                tokio::task::spawn_blocking(move || api::define(&db, &tags, &t).map(|()| t.tag))
                     .await
                     .map_err(|e| e.to_string())?
                     .map(|tag| json!({"defined": tag}))
@@ -447,7 +456,7 @@ impl Historian {
                         .iter()
                         .map(|(tag, p, q)| (tag.as_str(), *p, *q))
                         .collect();
-                    api::write_points(&db, &points)
+                    api::write_points(&db, &tags, &points)
                 })
                 .await
                 .map_err(|e| e.to_string())?
@@ -619,11 +628,12 @@ impl ServerHandler for Historian {
         _request: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        Ok(ListToolsResult::with_all_items(self.tools(role(&context))))
+        let (role, tags) = access(&context);
+        Ok(ListToolsResult::with_all_items(self.tools(role, &tags)))
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
-        self.all_tools()
+        self.all_tools(&Tags::default())
             .into_iter()
             .map(|(_, t)| t)
             .find(|t| t.name == name)
@@ -635,11 +645,12 @@ impl ServerHandler for Historian {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let name = request.name.as_ref();
-        let Some((need, _)) = self.all_tools().into_iter().find(|(_, t)| t.name == name) else {
+        let tools = self.all_tools(&Tags::default());
+        let Some((need, _)) = tools.into_iter().find(|(_, t)| t.name == name) else {
             return Err(ErrorData::invalid_params(format!("no tool {name:?}"), None));
         };
         // Refused as a protocol error, as an unknown tool is: `tools/list` does not offer it.
-        let role = role(&context);
+        let (role, tags) = access(&context);
         if role < need {
             return Err(ErrorData::invalid_params(
                 format!("the tool {name:?} needs the {need} role; the token's role is {role}"),
@@ -648,7 +659,7 @@ impl ServerHandler for Historian {
         }
         let args = Value::Object(request.arguments.unwrap_or_default());
         // A query's mistake goes back to the agent as a tool error, which it can read and fix.
-        Ok(match self.call(name, args).await {
+        Ok(match self.call(name, args, tags).await {
             Ok(v) => CallToolResult::structured(v),
             Err(e) => CallToolResult::error(vec![ContentBlock::text(e)]),
         }
@@ -656,14 +667,14 @@ impl ServerHandler for Historian {
     }
 }
 
-/// The caller's role: its token's, which the token middleware put in the HTTP request's
-/// extensions; without tokens there is none, and every tool is allowed, as over HTTP.
-fn role(context: &RequestContext<RoleServer>) -> Role {
-    context
-        .extensions
-        .get::<axum::http::request::Parts>()
-        .and_then(|p| p.extensions.get::<Role>().copied())
-        .unwrap_or(Role::Admin)
+/// The caller's role and the tags it may write: its token's, which the token middleware put
+/// in the HTTP request's extensions; without tokens there are none, and every tool and tag is
+/// allowed, as over HTTP.
+fn access(context: &RequestContext<RoleServer>) -> (Role, Tags) {
+    let parts = context.extensions.get::<axum::http::request::Parts>();
+    let role = parts.and_then(|p| p.extensions.get::<Role>().copied());
+    let tags = parts.and_then(|p| p.extensions.get::<Tags>().cloned());
+    (role.unwrap_or(Role::Admin), tags.unwrap_or_default())
 }
 
 #[cfg(test)]

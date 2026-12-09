@@ -223,3 +223,77 @@ fn listening_beyond_the_machine_without_tokens_warns() {
     assert!(stop(server).contains("WITHOUT AUTHENTICATION"));
     std::fs::remove_dir_all(&tmp).unwrap();
 }
+
+#[test]
+fn a_token_limited_to_tags_writes_only_those() {
+    let tmp = std::env::temp_dir().join(format!("vajradb-auth-tags-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let tokens = format!(
+        "{} admin ops\n{} write:plant/area1/ line 1\n{} admin:derived/ agent\n",
+        hex_sha256(ADMIN),
+        hex_sha256(WRITE),
+        hex_sha256(READ)
+    );
+    std::fs::write(tmp.join("tokens"), tokens).unwrap();
+    let (server, addr) = start(
+        &tmp.join("data"),
+        &[
+            "--listen",
+            "127.0.0.1:0",
+            "--tokens",
+            tmp.join("tokens").to_str().unwrap(),
+        ],
+    );
+    let (base, a) = (format!("http://{addr}"), agent(None));
+    let send = |method: &str, path: &str, token: &str, body: &str| {
+        let url = format!("{base}{path}");
+        let r = match method {
+            "PUT" => a.put(&url),
+            _ => a.post(&url),
+        };
+        let mut answer = r
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Content-Type", "application/json")
+            .send(body)
+            .unwrap();
+        let text = answer.body_mut().read_to_string().unwrap();
+        (answer.status().as_u16(), text)
+    };
+    let get = |path: &str, token: &str| {
+        a.get(format!("{base}{path}"))
+            .header("Authorization", format!("Bearer {token}"))
+            .call()
+            .unwrap()
+            .status()
+            .as_u16()
+    };
+    let tag = |t: &str| format!(r#"{{"tag": "{t}", "codec": "lossless"}}"#);
+    for t in ["plant/area1/TI-101", "plant/area2/TI-201", "derived/avg"] {
+        assert_eq!(send("PUT", "/tags", ADMIN, &tag(t)).0, 204);
+    }
+
+    // A batch with one tag outside the prefix is refused whole.
+    let (status, text) = send(
+        "POST",
+        "/points",
+        WRITE,
+        r#"[{"tag": "plant/area1/TI-101", "t": 1, "v": 1}, {"tag": "plant/area2/TI-201", "t": 1, "v": 2}]"#,
+    );
+    assert_eq!(status, 403, "{text}");
+    assert!(text.contains("plant/area2/TI-201"), "{text}");
+    assert_eq!(get("/snapshot?tag=plant%2Farea1%2FTI-101", WRITE), 404);
+    let ok = r#"[{"tag": "plant/area1/TI-101", "t": 1, "v": 1}]"#;
+    assert_eq!(send("POST", "/points", WRITE, ok).0, 204);
+    assert_eq!(get("/snapshot?tag=plant%2Farea1%2FTI-101", WRITE), 200);
+
+    // Defining tags is limited the same way; reads are not limited.
+    assert_eq!(send("PUT", "/tags", READ, &tag("plant/area1/x")).0, 403);
+    assert_eq!(send("PUT", "/tags", READ, &tag("derived/max")).0, 204);
+    assert_eq!(send("POST", "/points", READ, ok).0, 403);
+    assert_eq!(get("/snapshot?tag=plant%2Farea1%2FTI-101", READ), 200);
+    assert_eq!(get("/tags", READ), 200);
+
+    stop(server);
+    std::fs::remove_dir_all(&tmp).unwrap();
+}

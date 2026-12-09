@@ -36,7 +36,7 @@ The tools an agent is offered (`tools/list`) are the ones its token's role allow
 | also record readings (a backfill from a file, a derived value, an operator note as a tag) | `write` | and `write_readings` |
 | also set up or change tags | `admin` | and `define_tag` |
 
-Give an agent the lowest role that does the job, in a token of its own so it can be revoked alone. **An agent with `write` can write any tag in the catalog**, including ones fed by connectors, and a reading at an existing time replaces the recorded one: there are no per-tag permissions. Without `--tokens` every tool is offered.
+Give an agent the lowest role that does the job, in a token of its own so it can be revoked alone. **An agent with `write` can write any tag in the catalog**, including ones fed by connectors, and a reading at an existing time replaces the recorded one, unless its token is [limited to tags starting with a prefix](server.md#1-make-tokens) (`write:derived/`, say): then `write_readings` and `define_tag` say so in their descriptions, and a call naming another tag is a tool error, with nothing written. The limit is on writes: the agent still reads every tag. Without `--tokens` every tool is offered.
 
 ## Connect Claude Code
 
@@ -108,4 +108,4 @@ curl -s --cacert ca.pem https://historian.example.com:8650/mcp \
 - Without `--tokens`, anyone who can reach the server can query it over MCP, as over HTTP; the server listens on `127.0.0.1` unless told otherwise, and warns at start when it is told to listen beyond it without tokens.
 - With `--tokens`, every request needs a token of any role (`401` without one); with `--tls-cert` and `--tls-key`, `/mcp` is served over HTTPS only.
 - A request from a web browser (one with an `Origin` header) is refused (`403`), so a web page cannot use an agent's access. On a loopback address the server also refuses a `Host` other than `localhost`, `127.0.0.1` or `::1`, against DNS rebinding.
-- An agent can read every tag, and with a `write` token write any tag. Give it a token of its own with the lowest role that does the job, so it can be revoked alone.
+- An agent can read every tag, and with a `write` token write any tag, or only those under a prefix if the token is limited to them. Give it a token of its own with the lowest role that does the job, so it can be revoked alone.

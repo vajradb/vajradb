@@ -4,6 +4,7 @@
 use std::error::Error;
 use std::sync::Arc;
 
+use axum::Extension;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -18,7 +19,7 @@ use vajradb::query::{self, Series};
 use vajradb::snapshot::{Quality, Snapshot};
 
 use crate::Db;
-use crate::auth::{self, Tokens};
+use crate::auth::{self, Tags, Tokens};
 
 /// Most values one query may return.
 pub(crate) const MAX_VALUES: i64 = 1_000_000;
@@ -68,6 +69,10 @@ pub(crate) fn bad_request(message: impl Into<String>) -> ApiError {
     ApiError(StatusCode::BAD_REQUEST, message.into())
 }
 
+fn forbidden(message: String) -> ApiError {
+    ApiError(StatusCode::FORBIDDEN, message)
+}
+
 pub(crate) type Answer<T> = Result<T, ApiError>;
 
 /// Runs `f` on a thread that may block (on disk I/O or the lock), not on the async runtime.
@@ -115,17 +120,28 @@ async fn tags(State(db): State<Arc<Db>>) -> impl IntoResponse {
     (unit, tags)
 }
 
-async fn set_tag(State(db): State<Arc<Db>>, Json(t): Json<TagSettings>) -> Answer<StatusCode> {
+/// The token's [`Tags`], which the token middleware put on the request; every tag without
+/// tokens.
+type Limit = Option<Extension<Tags>>;
+
+async fn set_tag(
+    State(db): State<Arc<Db>>,
+    limit: Limit,
+    Json(t): Json<TagSettings>,
+) -> Answer<StatusCode> {
+    let tags = limit.map(|e| e.0).unwrap_or_default();
     blocking(db, move |db| {
-        define(db, &t)?;
+        define(db, &tags, &t)?;
         Ok(StatusCode::NO_CONTENT)
     })
     .await
 }
 
 /// Defines `t.tag` or changes its settings, on disk before it returns; an error (and nothing
-/// changed) for an unknown codec or settings the catalog refuses. Blocks on disk I/O.
-pub(crate) fn define(db: &Db, t: &TagSettings) -> Answer<()> {
+/// changed) for a tag outside `tags` (403), an unknown codec or settings the catalog refuses.
+/// Blocks on disk I/O.
+pub(crate) fn define(db: &Db, tags: &Tags, t: &TagSettings) -> Answer<()> {
+    (tags.check(std::iter::once(t.tag.as_str()))).map_err(forbidden)?;
     let codec =
         Codec::from_name(&t.codec).ok_or_else(|| bad_request(format!("no codec {:?}", t.codec)))?;
     let settings = Settings {
@@ -148,21 +164,28 @@ struct In {
 }
 
 /// Answers once every point is on disk; rejects the whole batch if any point is invalid.
-async fn write(State(db): State<Arc<Db>>, Json(points): Json<Vec<In>>) -> Answer<StatusCode> {
+async fn write(
+    State(db): State<Arc<Db>>,
+    limit: Limit,
+    Json(points): Json<Vec<In>>,
+) -> Answer<StatusCode> {
+    let tags = limit.map(|e| e.0).unwrap_or_default();
     blocking(db, move |db| {
         let points: Vec<_> = points
             .iter()
             .map(|p| (p.tag.as_str(), (p.t, p.v), p.q))
             .collect();
-        write_points(db, &points)?;
+        write_points(db, &tags, &points)?;
         Ok(StatusCode::NO_CONTENT)
     })
     .await
 }
 
 /// Writes readings and returns once they are on disk; writes none if any is invalid (see
-/// `Snapshot::write`). Blocks on disk I/O and the store's lock.
-pub(crate) fn write_points(db: &Db, points: &[(&str, Point, Quality)]) -> Answer<()> {
+/// `Snapshot::write`) or for a tag outside `tags` (403). Blocks on disk I/O and the store's
+/// lock.
+pub(crate) fn write_points(db: &Db, tags: &Tags, points: &[(&str, Point, Quality)]) -> Answer<()> {
+    tags.check(points.iter().map(|p| p.0)).map_err(forbidden)?;
     db.store.lock().unwrap().snapshot.write(points)?;
     Ok(())
 }
