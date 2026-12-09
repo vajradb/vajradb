@@ -635,8 +635,9 @@ impl Archive {
         step()?;
 
         self.late.clear();
+        // A rewritten file can come out as it was, under its old name: indexed once.
         for files in self.index.values_mut() {
-            files.retain(|(f, _)| !old.contains(f));
+            files.retain(|(f, _)| !old.contains(f) && !added.iter().any(|(n, _)| n == f));
         }
         for (name, summaries) in added {
             self.add(&name, summaries);
@@ -1419,6 +1420,42 @@ mod tests {
         let q = vec![GOOD; 3];
         let exact = runs_of("x", true, 0.0, vec![(0, 0.1), (1, 0.2), (2, 0.3)], q);
         assert_eq!((exact.len(), exact[0].step, exact[0].hold), (1, 0.0, true));
+    }
+
+    /// The late point changes the first file; compaction also rewrites the second, which it
+    /// reads for the merge, and that comes out as it was, under its old name.
+    #[test]
+    fn compaction_keeps_an_unchanged_file_once() {
+        for format in Format::ALL {
+            let dir = temp_dir(&format!("unchanged-{format:?}"));
+            let mut archive = Archive::open(&dir, format).unwrap();
+            let block = |times: std::ops::Range<i64>, late: bool| {
+                let points: Vec<Point> =
+                    times.map(|t| (t, t as f64 + late as i64 as f64)).collect();
+                Block {
+                    tag: "exact".into(),
+                    step: 0.0,
+                    hold: false,
+                    late,
+                    quality: vec![GOOD; points.len()],
+                    points,
+                    raw: None,
+                }
+            };
+            archive.write(vec![block(0..100, false)]).unwrap();
+            archive
+                .write(vec![block(100..200, false), block(50..51, true)])
+                .unwrap();
+            archive.write(vec![block(200..300, false)]).unwrap();
+            archive.compact(|_| Some(Codec::Lossless)).unwrap();
+            let want: Vec<Point> = (0..300)
+                .map(|t| (t, t as f64 + (t == 50) as i64 as f64))
+                .collect();
+            assert_eq!(archive.read("exact").unwrap().0, want, "{format:?}");
+            let archive = Archive::open(&dir, format).unwrap();
+            assert_eq!(archive.read("exact").unwrap().0, want, "{format:?}");
+            fs::remove_dir_all(&dir).unwrap();
+        }
     }
 
     /// Reading one tag's block from seals of many tags, whole files then the tag's rows only

@@ -18,6 +18,7 @@ Every notable change to VajraDB is listed here. The format follows [Keep a Chang
 ### Fixed
 
 - `vajradb-opcua` deletes a second subscription, or a second monitored item for a node, should a reconnect leave one, so a node's values are not received twice.
+- After a compaction that rewrote a data file with the same contents, queries no longer return that file's readings twice until the server restarts.
 
 ## [0.1.1] - 2026-12-08
 
