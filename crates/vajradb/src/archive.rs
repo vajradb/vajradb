@@ -110,6 +110,9 @@ pub struct Archive {
     late: HashMap<String, Vec<(String, Summary)>>,
     /// The sequence number of the next late file.
     next_late: u64,
+    /// Calls to [`Archive::read_late`], for tests.
+    #[cfg(test)]
+    pub(crate) late_reads: std::sync::atomic::AtomicUsize,
 }
 
 impl Archive {
@@ -124,6 +127,8 @@ impl Archive {
             index: HashMap::new(),
             late: HashMap::new(),
             next_late: 0,
+            #[cfg(test)]
+            late_reads: Default::default(),
         };
         archive.finish_compaction()?;
         let mut names: Vec<String> = fs::read_dir(dir)?
@@ -301,6 +306,9 @@ impl Archive {
     /// in time order (with any of its points outside the range), and the quality of each
     /// point. Other late files are not opened.
     pub fn read_late(&self, tag: &str, start: i64, end: i64) -> Result<(Vec<Point>, Vec<Quality>)> {
+        #[cfg(test)]
+        self.late_reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let files: Vec<_> = self
             .late
             .get(tag)

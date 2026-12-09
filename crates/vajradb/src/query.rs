@@ -56,10 +56,11 @@ impl Series {
         Ok(Self::of_with(archive, snapshot, tag, codec, start, end, None)?.0)
     }
 
-    /// [`Series::of`], but with `summarized`, each archive block that it accepts, and that no late
-    /// point comes within one time unit of, is not read: it stands as the points
+    /// [`Series::of`], but with `summarized`, each archive block inside `start..=end` that it
+    /// accepts, and that no late point comes within one time unit of, is not read: it stands as the points
     /// [`Archive::read_around_with`] gives for it, and its summary is returned. The series
     /// is then right only outside those blocks, and only at the points standing for them.
+    /// The late files are read once either way.
     fn of_with(
         archive: &Archive,
         snapshot: &Snapshot,
@@ -72,20 +73,52 @@ impl Series {
         let end = end.max(start);
         let hold = codec == Codec::Deadband;
         let snapshot_late = snapshot.late(tag);
-        // A late point within a block, or a bracket one unit outside it, changes its points.
-        // Blocks taken from summaries lie inside the range, so the late points near them do.
-        // ponytail: the late files overlapping the range are read twice, here and for the
-        // merge below; compaction empties them.
-        let mut near = Vec::new();
+        let blocks = archive.summaries(tag);
+        let sealed = blocks.last().map(|s| s.last.0.0);
+        let (p, q) = snapshot.unsealed(tag);
+        // The current value can be the last sealed point as well.
+        let unsealed: Vec<_> = p
+            .into_iter()
+            .zip(q)
+            .filter(|(p, _)| sealed.is_none_or(|s| p.0 > s))
+            .collect();
+        // A late point within a block, or a bracket one unit outside it, changes its points,
+        // so with summaries the late points are read first, to tell which blocks they leave
+        // alone, and once: over all the merge below needs, from `a - 1` to `b + 1`. `a` and
+        // `b` are known only once the stored points are read, so they are bounded from the
+        // summaries: the block holding `a` is read (it is not inside the range), and its
+        // first point is at or before `a`, or its last is `a` if it ends before the range;
+        // likewise for `b`. An unsealed point is known exactly.
+        let mut early = None;
         if summarized.is_some() {
-            let (lo, hi) = (start.saturating_sub(1), end.saturating_add(1));
-            near = archive
-                .read_late(tag, lo, hi)?
-                .0
-                .iter()
-                .map(|p| p.0)
-                .collect();
+            let i = blocks.partition_point(|s| s.first.0.0 < start);
+            let a = i.checked_sub(1).map(|i| {
+                let s = blocks[i];
+                if s.last.0.0 < start { s.last } else { s.first }.0.0
+            });
+            let a = a.max(
+                unsealed
+                    .iter()
+                    .rev()
+                    .find(|(p, _)| p.0 < start)
+                    .map(|p| p.0.0),
+            );
+            let j = blocks.partition_point(|s| s.last.0.0 <= end);
+            let b = blocks
+                .get(j)
+                .map(|s| if s.first.0.0 > end { s.first } else { s.last }.0.0);
+            let b = match (b, unsealed.iter().find(|(p, _)| p.0 > end)) {
+                (Some(b), Some((p, _))) => Some(b.min(p.0)),
+                (b, p) => b.or(p.map(|p| p.0.0)),
+            };
+            let lo = a.map_or(i64::MIN, |a| a.saturating_sub(1));
+            let hi = b.map_or(i64::MAX, |b| b.saturating_add(1));
+            early = Some(archive.read_late(tag, lo, hi)?);
         }
+        let mut near: Vec<i64> = early
+            .iter()
+            .flat_map(|(p, _)| p.iter().map(|p| p.0))
+            .collect();
         near.extend(snapshot_late.iter().map(|(p, _)| p.0));
         near.sort_unstable();
         let untouched = |s: &Summary| {
@@ -93,17 +126,15 @@ impl Series {
             let i = near.partition_point(|&t| t < lo);
             near.get(i).is_none_or(|&t| t > hi)
         };
+        // Only blocks inside the range: the points nearest outside it are then all read.
         let (mut points, mut quality, spans) = archive.read_around_with(tag, start, end, &|s| {
-            summarized.is_some_and(|f| s.hold == hold && f(s) && untouched(s))
+            summarized.is_some_and(|f| {
+                s.hold == hold && start <= s.first.0.0 && s.last.0.0 <= end && f(s) && untouched(s)
+            })
         })?;
-        let sealed = archive.summaries(tag).last().map(|s| s.last.0.0);
-        let (p, q) = snapshot.unsealed(tag);
-        for (p, q) in p.into_iter().zip(q) {
-            // The current value can be the last sealed point as well.
-            if sealed.is_none_or(|s| p.0 > s) {
-                points.push(p);
-                quality.push(q);
-            }
+        for (p, q) in unsealed {
+            points.push(p);
+            quality.push(q);
         }
         let mut series = Series {
             points,
@@ -121,9 +152,12 @@ impl Series {
             .points
             .get(series.points.partition_point(|p| p.0 <= end))
             .map(|p| p.0);
-        let lo = a.map_or(i64::MIN, |a| a - 1); // a < start, so a - 1 doesn't overflow
+        let lo = a.map_or(i64::MIN, |a| a.saturating_sub(1));
         let hi = b.map_or(i64::MAX, |b| b.saturating_add(1));
-        let (p, q) = archive.read_late(tag, lo, hi)?;
+        let (p, q) = match early {
+            Some(late) => late,
+            None => archive.read_late(tag, lo, hi)?,
+        };
         let mut late: Vec<_> = p.into_iter().zip(q).collect();
         late.extend(snapshot_late);
         late.retain(|(p, _)| (lo..=hi).contains(&p.0));
@@ -938,6 +972,31 @@ mod tests {
             }
         }
         summarized
+    }
+
+    #[test]
+    fn late_files_are_read_once() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let dir = std::env::temp_dir().join(format!("vajradb-query-once-{}", std::process::id()));
+        let (snapshot, archive) = fill_with_late(&dir, crate::file::Format::Vortex, 12);
+        let reads = |f: &dyn Fn()| {
+            let before = archive.late_reads.load(Relaxed);
+            f();
+            archive.late_reads.load(Relaxed) - before
+        };
+        for tag in RANGE_TAGS {
+            let codec = settings(tag).unwrap().codec;
+            for (start, end) in [(0, 11_999), (750, 950), (2000, 8999), (-100, 20_000)] {
+                let at = format!("{tag} {start}..={end}");
+                let plot = || drop(plot(&archive, &snapshot, tag, codec, start, end, 3).unwrap());
+                let tw = || drop(time_weighted(&archive, &snapshot, tag, codec, start, end));
+                let of = || drop(Series::of(&archive, &snapshot, tag, codec, start, end));
+                assert_eq!(reads(&plot), 1, "{at}");
+                assert_eq!(reads(&tw), 1, "{at}");
+                assert_eq!(reads(&of), 1, "{at}");
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// How far a time-weighted integral from summaries may be from the decoding path's,
