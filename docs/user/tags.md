@@ -58,7 +58,7 @@ A tag can also say what it measures, for the people and AI agents looking for it
 - a **unit**, the engineering unit of its values, such as `m3/h` or `degC`;
 - **labels**, `key=value` pairs, such as `area=1` and `kind=pump`.
 
-All three are optional, and none may hold control characters (tabs, line breaks); a label's key is not empty and has no `=`. They are set with `PUT /tags` or MCP's `define_tag` (on their own, without the settings, see [Running the server](server.md#tags)), loaded from a file with [`vajradb-cli metadata`](cli.md#metadata) (which [`vajradb-opcua browse --metadata`](opcua.md#browse-a-server-for-its-nodes) writes from what the OPC UA server knows), and returned by `GET /tags`, the [SQL](sql.md) `tags` table and MCP. MCP's `find_tags` searches names, descriptions, units and labels.
+All three are optional, and none may hold control characters (tabs, line breaks); a label's key is not empty and has no `=`. They are set with `PUT /tags` or MCP's `define_tag` (on their own, without the settings, see [Running the server](server.md#tags)), loaded from a file with [`vajradb-cli metadata`](cli.md#metadata) (which [`vajradb-opcua browse --metadata`](opcua.md#browse-a-server-for-its-nodes) writes from what the OPC UA server knows), and returned by `GET /tags`, the [SQL](sql.md) `tags` table and MCP. `GET /tags?search=...` and MCP's `find_tags` search names, descriptions, units and labels ([Finding tags](server.md#finding-tags)).
 
 In `catalog.tsv` they follow `max_gap`, only on the lines of tags that have them: the description, the unit, then a column per label:
 

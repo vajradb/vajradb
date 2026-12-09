@@ -621,6 +621,32 @@ b"}))
     );
     assert!(fails(&base, "find_tags", json!({"text": "", "limit": 0})).contains("limit"));
 
+    // GET /tags with a search answers as `find_tags`.
+    for (query, args) in [
+        ("search=PUMP", json!({"text": "PUMP"})),
+        ("search=m3%2Fh", json!({"text": "m3/h"})),
+        (
+            "search=flow&path=plant%2Farea2",
+            json!({"text": "flow", "path": "plant/area2"}),
+        ),
+        (
+            "path=plant%2Farea1%2Fpump3%2F",
+            json!({"text": "", "path": "plant/area1/pump3/"}),
+        ),
+        ("search=plant&limit=2", json!({"text": "plant", "limit": 2})),
+        ("limit=3", json!({"text": "", "limit": 3})),
+        ("search=nothing", json!({"text": "nothing"})),
+    ] {
+        let http = get(&base, &format!("/tags?{query}"));
+        assert_eq!(http, call(&base, "find_tags", args), "{query}");
+    }
+    assert_eq!(get(&base, "/tags?search=plant&limit=2")["truncated"], true);
+    assert_eq!(status("GET", &format!("{base}/tags?limit=0"), "").0, 400);
+    assert_eq!(
+        status("GET", &format!("{base}/tags?limit=10001"), "").0,
+        400
+    );
+
     // Describing: settings, metadata and the current value.
     http(
         "POST",

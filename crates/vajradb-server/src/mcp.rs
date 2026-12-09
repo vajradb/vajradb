@@ -34,10 +34,10 @@ use crate::sql::{self, Round, Sql};
 /// Rows a tool answers with when the call gives no `limit`: a page an agent's context holds.
 const DEFAULT_LIMIT: usize = 1000;
 /// Most rows one call may ask for.
-const MAX_LIMIT: usize = 10_000;
+pub(crate) const MAX_LIMIT: usize = 10_000;
 /// Tags or paths `find_tags` and `browse` answer with when the call gives no `limit`: each is
 /// a line of metadata, so fewer than points.
-const TAG_LIMIT: usize = 100;
+pub(crate) const TAG_LIMIT: usize = 100;
 
 /// The MCP service, to mount at `/mcp`. `local`: the server listens on a loopback address,
 /// so a request must name a loopback host (against DNS rebinding); otherwise the tokens and
@@ -449,27 +449,8 @@ impl Historian {
                 }
                 let a: Args = parse(args)?;
                 let limit = tag_limit(a.limit)?;
-                let path = a.path.trim_end_matches('/');
-                let prefix = if path.is_empty() {
-                    String::new()
-                } else {
-                    format!("{path}/")
-                };
-                let text = a.text.to_lowercase();
-                let has = |s: &str| s.to_lowercase().contains(&text);
-                let catalog = db.catalog.read().unwrap();
-                let mut tags: Vec<_> = api::tags_under(&catalog, &prefix)
-                    .filter(|t| {
-                        has(&t.tag)
-                            || t.description.as_deref().is_some_and(has)
-                            || t.unit.as_deref().is_some_and(has)
-                            || (t.labels.iter().flatten()).any(|(k, v)| has(k) || has(v))
-                    })
-                    .take(limit + 1)
-                    .collect();
-                let truncated = tags.len() > limit;
-                tags.truncate(limit);
-                Ok(json!({"tags": tags, "truncated": truncated}))
+                let found = api::find_tags(&db.catalog.read().unwrap(), &a.text, &a.path, limit);
+                serde_json::to_value(found).map_err(|e| e.to_string())
             }
             "describe_tag" => {
                 #[derive(Deserialize)]
@@ -667,7 +648,9 @@ struct RangeArgs {
 }
 
 /// A `limit` argument of a tool answering with tags.
-fn tag_limit(limit: Option<usize>) -> Result<usize, String> {
+/// `limit` of a tag search or browse: [`TAG_LIMIT`] when not given, refused outside
+/// 1..=[`MAX_LIMIT`].
+pub(crate) fn tag_limit(limit: Option<usize>) -> Result<usize, String> {
     match limit {
         None => Ok(TAG_LIMIT),
         Some(n @ 1..=MAX_LIMIT) => Ok(n),

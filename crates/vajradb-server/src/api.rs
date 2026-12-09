@@ -142,11 +142,59 @@ pub(crate) fn tags_under<'a>(
 /// `ns`); a server without it is older, and in milliseconds.
 const UNIT_HEADER: &str = "vajradb-time-unit";
 
-async fn tags(State(db): State<Arc<Db>>) -> impl IntoResponse {
+#[derive(Deserialize)]
+struct TagsQuery {
+    search: Option<String>,
+    path: Option<String>,
+    limit: Option<usize>,
+}
+
+/// Every tag as a list; with `search`, `path` or `limit`, [`find_tags`]' answer, as MCP's
+/// `find_tags` gives it.
+async fn tags(State(db): State<Arc<Db>>, Query(q): Query<TagsQuery>) -> Answer<Response> {
     let catalog = db.catalog.read().unwrap();
     let unit = [(UNIT_HEADER, catalog.unit().name())];
-    let tags = Json(tags_under(&catalog, "").collect::<Vec<_>>());
-    (unit, tags)
+    if q.search.is_none() && q.path.is_none() && q.limit.is_none() {
+        let tags = Json(tags_under(&catalog, "").collect::<Vec<_>>());
+        return Ok((unit, tags).into_response());
+    }
+    let limit = crate::mcp::tag_limit(q.limit).map_err(bad_request)?;
+    let text = q.search.unwrap_or_default();
+    let path = q.path.unwrap_or_default();
+    Ok((unit, Json(find_tags(&catalog, &text, &path, limit))).into_response())
+}
+
+/// Tags found by [`find_tags`], and whether more than its `limit` matched.
+#[derive(Serialize)]
+pub(crate) struct Found {
+    pub(crate) tags: Vec<TagSettings>,
+    pub(crate) truncated: bool,
+}
+
+/// The first `limit` tags (by name) under `path` (as [`browse_of`] takes it) whose name,
+/// description, unit or a label's key or value contains `text`, ignoring case; `""` matches
+/// every tag.
+pub(crate) fn find_tags(catalog: &Catalog, text: &str, path: &str, limit: usize) -> Found {
+    let path = path.trim_end_matches('/');
+    let prefix = if path.is_empty() {
+        String::new()
+    } else {
+        format!("{path}/")
+    };
+    let text = text.to_lowercase();
+    let has = |s: &str| s.to_lowercase().contains(&text);
+    let mut tags: Vec<_> = tags_under(catalog, &prefix)
+        .filter(|t| {
+            has(&t.tag)
+                || t.description.as_deref().is_some_and(has)
+                || t.unit.as_deref().is_some_and(has)
+                || (t.labels.iter().flatten()).any(|(k, v)| has(k) || has(v))
+        })
+        .take(limit.saturating_add(1))
+        .collect();
+    let truncated = tags.len() > limit;
+    tags.truncate(limit);
+    Found { tags, truncated }
 }
 
 /// The token's [`Tags`], which the token middleware put on the request; every tag without

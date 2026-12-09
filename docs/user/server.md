@@ -145,6 +145,15 @@ curl -X PUT localhost:8650/tags -H 'Content-Type: application/json' \
 
 `GET /tags` gives each tag's settings, and the metadata fields that are set.
 
+### Finding tags
+
+`GET /tags?search=TEXT` finds the tags whose name, description, unit or labels (keys or values) contain `TEXT`, ignoring case; `path` keeps only the tags under a path. It answers as MCP's `find_tags` does: an object with the `tags` found, as `GET /tags` gives them, by name, and `truncated`, true if more than `limit` matched (default 100, at most 10000; narrow the text or the path). Any of `search`, `path` or `limit` makes this answer; `GET /tags` with none of them lists every tag, as above.
+
+```sh
+curl 'localhost:8650/tags?search=pump&path=plant%2Farea1'
+# {"tags":[{"tag":"plant/area1/pump3/flow",...},{"tag":"plant/area1/pump3/speed",...}],"truncated":false}
+```
+
 ### Browsing
 
 `GET /browse?path=plant/area1` lists what is directly beneath a path (tag names are paths separated by `/`): the `paths` one level down, each with the number of `tags` anywhere under it, then the `tags` directly in it, as `GET /tags` gives them. Without `path`, the root. `limit` caps the paths and tags together (paths first), and `truncated` is true if it left some out:
