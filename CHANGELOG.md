@@ -6,6 +6,7 @@ Every notable change to VajraDB is listed here. The format follows [Keep a Chang
 
 ### Added
 
+- **The server as a Rust library**: `vajradb-server` has a library target (`Config`, `Server::open`, `with_router`, `serve`) that runs the same server with routes and middleware of a program's own, behind the same token check; the binary is unchanged. The library's API is not yet promised across versions (docs/design.md, Where the server can be extended).
 - **`GET /server` and MCP's `server` tool** (role `read`): how the server runs, read-only: the version, the time unit, `--seal-every` and when the last seal ended, `--format`, Flight SQL's address, whether TLS and tokens are on, and the data directory's size and data, late and summary file counts; never a path or a secret (docs/user/server.md, How the server runs).
 - **Deleting a tag**: `DELETE /tags?tag=...` and MCP's `delete_tag` tool (role `admin`; a token limited to tags deletes only those) remove a tag from the catalog and its history, current value and unsealed readings from every query, the SQL tables and MCP at once; the archive files keep the data, unreachable. A tag defined again starts empty. The deletion is recorded in a new file, `archive/deleted`; directories without it open as before (docs/user/server.md, Deleting a tag).
 - **`vajradb-server --threads N`**: the number of worker threads (default unchanged, one per CPU core), for running many servers on one machine; disk work and queries still start threads as needed, which end when idle (docs/user/server.md, Threads).

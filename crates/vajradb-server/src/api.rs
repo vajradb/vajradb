@@ -19,15 +19,16 @@ use vajradb::query::{self, Series};
 use vajradb::snapshot::{Quality, Snapshot};
 
 use crate::Db;
-use crate::auth::{self, Tags, Tokens};
+use crate::auth::Tags;
 
 /// Most values one query may return.
 pub(crate) const MAX_VALUES: i64 = 1_000_000;
 
 /// The API's routes, serving `db`, and MCP at `/mcp` (see [`crate::mcp::service`] for
-/// `local`); with `tokens`, every request needs a bearer token whose role allows it.
-pub fn router(db: Arc<Db>, tokens: Option<Arc<Tokens>>, local: bool) -> Router {
-    let router = Router::new()
+/// `local`). Without [`crate::auth::check`] in front: [`crate::Server::serve`] adds it, around the
+/// caller's routes too.
+pub fn router(db: Arc<Db>, local: bool) -> Router {
+    Router::new()
         .route_service("/mcp", crate::mcp::service(db.clone(), local))
         .route("/tags", get(tags).put(set_tag).delete(delete_tag))
         .route("/points", post(write))
@@ -37,11 +38,7 @@ pub fn router(db: Arc<Db>, tokens: Option<Arc<Tokens>>, local: bool) -> Router {
         .route("/plot", get(plot))
         .route("/time-weighted", get(time_weighted))
         .route("/server", get(server))
-        .with_state(db);
-    match tokens {
-        Some(t) => router.layer(axum::middleware::from_fn_with_state(t, auth::check)),
-        None => router,
-    }
+        .with_state(db)
 }
 
 /// An error answer: its status and a message.
