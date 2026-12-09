@@ -9,10 +9,11 @@
 
 use std::collections::HashMap;
 use std::error::Error;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::{Duration, SystemTime};
 
 use axum_server::tls_rustls::RustlsConfig;
 use vajradb::archive::Archive;
@@ -115,6 +116,20 @@ struct Db {
     // ponytail: one lock over snapshot and archive, so a long query holds up writes; split
     // it (queries read the archive's immutable files without it) when that shows.
     store: Mutex<Store>,
+    running: Running,
+}
+
+/// How the server runs, for `GET /server` and MCP's `server` tool. `dir` is never answered.
+struct Running {
+    dir: PathBuf,
+    seal_every: Duration,
+    format: Format,
+    tls: bool,
+    tokens: bool,
+    /// The address Flight SQL listens on, once it does.
+    flight: OnceLock<SocketAddr>,
+    /// When the last seal since the server started ended.
+    last_seal: Mutex<Option<SystemTime>>,
 }
 
 struct Store {
@@ -125,7 +140,9 @@ struct Store {
 impl Db {
     fn seal(&self) -> vajradb::file::Result<()> {
         let Store { snapshot, archive } = &mut *self.store.lock().unwrap();
-        snapshot.seal(|blocks| archive.write(blocks))
+        snapshot.seal(|blocks| archive.write(blocks))?;
+        *self.running.last_seal.lock().unwrap() = Some(SystemTime::now());
+        Ok(())
     }
 
     /// Folds the late files into the data files once there are [`COMPACT_AT`] of them. Run
@@ -201,6 +218,15 @@ async fn serve(c: Config) -> Result<(), Box<dyn Error + Send + Sync>> {
     let db = Arc::new(Db {
         catalog,
         store: Mutex::new(Store { snapshot, archive }),
+        running: Running {
+            dir: c.dir.clone(),
+            seal_every: c.seal_every,
+            format: c.format,
+            tls: c.tls.is_some(),
+            tokens: tokens.is_some(),
+            flight: OnceLock::new(),
+            last_seal: Mutex::new(None),
+        },
     });
 
     let sealer = db.clone();
@@ -234,6 +260,7 @@ async fn serve(c: Config) -> Result<(), Box<dyn Error + Send + Sync>> {
     if let Some(flight) = &c.flight {
         let (addr, server) =
             sql::listen(flight, db.clone(), tokens.clone(), c.tls.as_ref()).await?;
+        let _ = db.running.flight.set(addr);
         if tokens.is_none() && !addr.ip().is_loopback() {
             eprintln!(
                 "vajradb-server: WARNING: serving Flight SQL on {addr} WITHOUT AUTHENTICATION: \

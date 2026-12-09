@@ -225,6 +225,7 @@ fn mcp_answers_as_the_http_api() {
             "define_tag",
             "write_readings",
             "tags",
+            "server",
             "snapshot",
             "recorded",
             "interpolated",
@@ -256,6 +257,24 @@ fn mcp_answers_as_the_http_api() {
     let tags = call(&base, "tags", json!({}));
     assert_eq!(tags["unit"], "ms");
     assert_eq!(tags["tags"], get(&base, "/tags"));
+
+    // How the server runs, as GET /server answers it, with no path in it.
+    let running = call(&base, "server", json!({}));
+    assert_eq!(running, get(&base, "/server"));
+    assert_eq!(running["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(running["unit"], "ms");
+    assert_eq!(running["seal_every"], 100000);
+    assert_eq!(running["format"], "vortex");
+    assert_eq!(running["flight"], Value::Null);
+    assert_eq!(running["tls"], false);
+    assert_eq!(running["tokens"], false);
+    assert_eq!(running["last_seal"], Value::Null); // none since this start
+    assert_eq!(running["data_files"], 1); // the seal on the way out
+    assert_eq!(running["late_files"], 0);
+    assert_eq!(running["summary_files"], 1);
+    assert!(running["bytes"].as_u64().unwrap() > 1000, "{running}");
+    assert!(!running.to_string().contains(tmp.to_str().unwrap()));
+    assert!(fails(&base, "server", json!({"verbose": true})).contains("arguments"));
 
     // The 2026-07-28 revision: no handshake, each request carries its version.
     let meta = json!({"io.modelcontextprotocol/protocolVersion": "2026-07-28",
@@ -495,7 +514,8 @@ fn mcp_tools_follow_the_token_role() {
 
     // Each role sees the tools it may call, and is refused the ones above it.
     let read = names(&rpc(&base, Some(READ), "tools/list", json!({})));
-    assert_eq!(read.len(), 7);
+    assert_eq!(read.len(), 8);
+    assert!(read.iter().any(|n| n == "server"));
     assert!(
         !read
             .iter()
@@ -503,7 +523,7 @@ fn mcp_tools_follow_the_token_role() {
     );
     let write = names(&rpc(&base, Some(WRITE), "tools/list", json!({})));
     assert_eq!(write[0], "write_readings");
-    assert_eq!(write.len(), 8);
+    assert_eq!(write.len(), 9);
     assert_eq!(
         names(&rpc(&base, Some(ADMIN), "tools/list", json!({})))[..2],
         ["define_tag", "write_readings"]
@@ -565,6 +585,58 @@ fn mcp_tools_follow_the_token_role() {
     let snap = call_as(&base, READ, "snapshot", json!({"tags": ["flow"]}));
     assert_eq!(snap["structuredContent"]["values"][0]["t"], 20);
 
+    stop(server);
+    std::fs::remove_dir_all(&tmp).unwrap();
+}
+
+#[test]
+fn server_counts_seals_and_files() {
+    let tmp = std::env::temp_dir().join(format!("vajradb-mcp-server-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let (server, base) = start(&tmp, &["--seal-every", "1", "--format", "parquet"]);
+    http(
+        "PUT",
+        &format!("{base}/tags"),
+        r#"{"tag":"exact","codec":"lossless"}"#,
+    );
+    let before = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    http(
+        "POST",
+        &format!("{base}/points"),
+        r#"[{"tag":"exact","t":10,"v":1},{"tag":"exact","t":20,"v":2}]"#,
+    );
+    let mut s = Value::Null;
+    for _ in 0..100 {
+        s = call(&base, "server", json!({}));
+        if s["data_files"] == 1 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert_eq!(s["seal_every"], 1, "{s}");
+    assert_eq!(s["format"], "parquet");
+    assert_eq!(s["data_files"], 1, "{s}");
+    assert_eq!(s["summary_files"], 1);
+    assert!(s["last_seal"].as_i64().unwrap() >= before, "{s}");
+
+    // A late reading goes to a late file, with its summary.
+    http(
+        "POST",
+        &format!("{base}/points"),
+        r#"[{"tag":"exact","t":5,"v":0.5}]"#,
+    );
+    for _ in 0..100 {
+        s = call(&base, "server", json!({}));
+        if s["late_files"] == 1 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert_eq!(s["late_files"], 1, "{s}");
+    assert_eq!(s["summary_files"], 2);
     stop(server);
     std::fs::remove_dir_all(&tmp).unwrap();
 }

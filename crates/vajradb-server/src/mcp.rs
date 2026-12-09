@@ -225,6 +225,21 @@ impl Historian {
                 schema(json!({}), &[]),
             ),
             tool(
+                "server",
+                format!(
+                    "How the server runs, as `GET /server` answers it: `version`, the data \
+                     directory's time `unit`, `seal_every` (seconds between seals: readings \
+                     reach archive files at a seal, and are answered from the write-ahead log \
+                     until then), `last_seal` (when the last seal since the server started \
+                     ended; null before the first), the `format` of new archive files, \
+                     `flight` (the Flight SQL address, null when off), whether `tls` is on \
+                     and `tokens` are required, and the data directory's size in `bytes` \
+                     and its `data_files`, `late_files` and `summary_files`. Read-only: the \
+                     settings change only on the server's command line. {times}"
+                ),
+                schema(json!({}), &[]),
+            ),
+            tool(
                 "snapshot",
                 format!(
                     "The current value of each of the given tags: its time `t`, value `v` and \
@@ -322,6 +337,14 @@ impl Historian {
                     })
                     .collect();
                 Ok(json!({"unit": catalog.unit().name(), "tags": tags}))
+            }
+            "server" => {
+                parse::<Empty>(args)?;
+                let s = tokio::task::spawn_blocking(move || api::server_of(&db))
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .map_err(|e| e.1)?;
+                serde_json::to_value(s).map_err(|e| e.to_string())
             }
             "snapshot" => {
                 #[derive(Deserialize)]
@@ -457,6 +480,11 @@ impl Historian {
         }
     }
 }
+
+/// No arguments.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Empty {}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -11,8 +11,9 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use vajradb::archive::Archive;
-use vajradb::catalog::{Codec, Settings};
+use vajradb::catalog::{Codec, Settings, Unit};
 use vajradb::codec::Point;
+use vajradb::file::Format;
 use vajradb::query::{self, Series};
 use vajradb::snapshot::{Quality, Snapshot};
 
@@ -34,6 +35,7 @@ pub fn router(db: Arc<Db>, tokens: Option<Arc<Tokens>>, local: bool) -> Router {
         .route("/interpolated", get(interpolated))
         .route("/plot", get(plot))
         .route("/time-weighted", get(time_weighted))
+        .route("/server", get(server))
         .with_state(db);
     match tokens {
         Some(t) => router.layer(axum::middleware::from_fn_with_state(t, auth::check)),
@@ -375,4 +377,103 @@ async fn time_weighted(
         }))
     })
     .await
+}
+
+/// How the server runs, as `GET /server` and MCP's `server` tool answer it: no secrets and no
+/// paths.
+#[derive(Serialize)]
+pub(crate) struct Server {
+    version: &'static str,
+    /// The data directory's time unit.
+    unit: &'static str,
+    /// `--seal-every`, in seconds.
+    seal_every: u64,
+    /// `--format`: the file format of new archive files.
+    format: &'static str,
+    /// The address Flight SQL listens on, or null when it is off.
+    flight: Option<String>,
+    tls: bool,
+    /// Whether every request needs a token.
+    tokens: bool,
+    /// The data directory's size in bytes, every file in it counted.
+    bytes: u64,
+    /// Archive files: data files, late files and summary files (of both).
+    data_files: u64,
+    late_files: u64,
+    summary_files: u64,
+    /// When the last seal since the server started ended, in the data directory's unit
+    /// since the Unix epoch; null before the first.
+    last_seal: Option<i64>,
+}
+
+async fn server(State(db): State<Arc<Db>>) -> Answer<Json<Server>> {
+    blocking(db, |db| Ok(Json(server_of(db)?))).await
+}
+
+/// How the server runs; the directory is walked for its size and files. Blocks on disk I/O.
+pub(crate) fn server_of(db: &Db) -> Answer<Server> {
+    let r = &db.running;
+    let unit = db.catalog.read().unwrap().unit();
+    let last_seal = r.last_seal.lock().unwrap().map(|t| {
+        let d = t.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        let n = match unit {
+            Unit::Seconds => d.as_secs() as u128,
+            Unit::Milliseconds => d.as_millis(),
+            Unit::Microseconds => d.as_micros(),
+            Unit::Nanoseconds => d.as_nanos(),
+        };
+        n as i64
+    });
+    let mut s = Server {
+        version: env!("CARGO_PKG_VERSION"),
+        unit: unit.name(),
+        seal_every: r.seal_every.as_secs(),
+        format: r.format.extension(),
+        flight: r.flight.get().map(|a| a.to_string()),
+        tls: r.tls,
+        tokens: r.tokens,
+        bytes: 0,
+        data_files: 0,
+        late_files: 0,
+        summary_files: 0,
+        last_seal,
+    };
+    let io = |e: std::io::Error| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    s.bytes = size(&r.dir).map_err(io)?;
+    // ponytail: counted by name (see the archive module's file names), not from the
+    // archive's index, so a query never waits on the store's lock for it.
+    for e in std::fs::read_dir(r.dir.join("archive"))
+        .map_err(io)?
+        .flatten()
+    {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        let Some((stem, ext)) = name.rsplit_once('.') else {
+            continue;
+        };
+        if !Format::ALL.iter().any(|f| f.extension() == ext) {
+            continue; // the compaction journal, a file being written
+        }
+        if stem.ends_with(".summary") {
+            s.summary_files += 1;
+        } else if stem.ends_with(".late") {
+            s.late_files += 1;
+        } else {
+            s.data_files += 1;
+        }
+    }
+    Ok(s)
+}
+
+/// The bytes of every file under `dir`. A file removed while it is walked (by a compaction)
+/// is skipped.
+fn size(dir: &std::path::Path) -> std::io::Result<u64> {
+    let mut bytes = 0;
+    for e in std::fs::read_dir(dir)?.flatten() {
+        match e.file_type() {
+            Ok(t) if t.is_dir() => bytes += size(&e.path()).unwrap_or(0),
+            _ => bytes += e.metadata().map_or(0, |m| m.len()),
+        }
+    }
+    Ok(bytes)
 }

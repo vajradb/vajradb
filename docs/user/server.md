@@ -52,7 +52,7 @@ With `--tokens`, every request needs a bearer token, and each token has a role t
 
 | Role | May |
 |---|---|
-| `read` | Query: `GET /tags`, `/snapshot`, `/recorded`, `/interpolated`, `/plot`, `/time-weighted`, [SQL](sql.md) and [MCP](mcp.md) (`/mcp`) |
+| `read` | Query: `GET /tags`, `/server`, `/snapshot`, `/recorded`, `/interpolated`, `/plot`, `/time-weighted`, [SQL](sql.md) and [MCP](mcp.md) (`/mcp`) |
 | `write` | What `read` may, and write readings: `POST /points` and MCP's `write_readings`. For connectors and importers |
 | `admin` | What `write` may, and change tags: `PUT /tags` and MCP's `define_tag` |
 
@@ -182,3 +182,32 @@ curl 'localhost:8650/recorded?tag=plant%2Farea1%2FTI-101&start=0&end=92233720368
 ```
 
 The same queries, and ordinary SQL on top of them, are available over [Arrow Flight SQL](sql.md), and to AI agents over [MCP](mcp.md).
+
+## How the server runs
+
+`GET /server` (role `read`) says how the server runs, for a person or an agent explaining the setup, or why recent readings are not in archive files yet:
+
+```sh
+curl localhost:8650/server
+```
+
+```json
+{"version": "0.1.1", "unit": "ms", "seal_every": 600, "format": "vortex",
+ "flight": "127.0.0.1:8651", "tls": false, "tokens": false,
+ "bytes": 18734120, "data_files": 42, "late_files": 3, "summary_files": 45,
+ "last_seal": 1765190400000}
+```
+
+| Field | |
+|---|---|
+| `version` | The server's version |
+| `unit` | The data directory's [time unit](#time-unit) |
+| `seal_every` | `--seal-every`: seconds between seals. Readings are answered from the write-ahead log until a seal puts them in archive files |
+| `last_seal` | When the last seal since the server started ended, in the time unit since the Unix epoch; `null` before the first |
+| `format` | `--format`: the file format of new archive files |
+| `flight` | The address [Flight SQL](sql.md) listens on, `null` when it is off |
+| `tls`, `tokens` | Whether the server speaks HTTPS, and whether every request needs a token |
+| `bytes` | The data directory's size, every file in it counted |
+| `data_files`, `late_files`, `summary_files` | Archive files: one data file per seal, a late file per seal that had [late readings](#writing-readings) until a compaction folds them in, and a summary file beside each (see [Data on disk](data-on-disk.md)) |
+
+It never gives a path or a secret: not the data directory, nor the tokens file, certificate or key. The options change only on the command line, with a restart. Agents get the same answer from MCP's `server` tool.

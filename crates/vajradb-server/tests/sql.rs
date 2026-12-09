@@ -200,6 +200,8 @@ fn sql_answers_as_the_http_api() {
     let (server, base, flight) = start(&tmp, &[]);
     let base = format!("http://{base}");
     write(&base, 1000..1100);
+    let running: Value = serde_json::from_str(&http("GET", &format!("{base}/server"), "")).unwrap();
+    assert_eq!(running["flight"], flight.as_str());
 
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {

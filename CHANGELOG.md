@@ -4,6 +4,10 @@ Every notable change to VajraDB is listed here. The format follows [Keep a Chang
 
 ## [Unreleased]
 
+### Added
+
+- **`GET /server` and MCP's `server` tool** (role `read`): how the server runs, read-only: the version, the time unit, `--seal-every` and when the last seal ended, `--format`, Flight SQL's address, whether TLS and tokens are on, and the data directory's size and data, late and summary file counts; never a path or a secret (docs/user/server.md, How the server runs).
+
 ## [0.1.1] - 2026-12-08
 
 Compaction, plot and time-weighted queries from summaries, MCP for AI agents, OPC UA browsing and node-list reloads, and streaming imports, including Parquet from other tools.

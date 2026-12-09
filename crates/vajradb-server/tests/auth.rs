@@ -162,6 +162,24 @@ fn tokens_and_roles_over_https() {
         );
     }
 
+    // How it runs: TLS and tokens on, and no path to the tokens, certificate or key.
+    let mut answer = a
+        .get(format!("{base}/server"))
+        .header("Authorization", format!("Bearer {READ}"))
+        .call()
+        .unwrap();
+    let text = answer.body_mut().read_to_string().unwrap();
+    assert_eq!(answer.status().as_u16(), 200, "{text}");
+    assert!(
+        text.contains(r#""tls":true"#) && text.contains(r#""tokens":true"#),
+        "{text}"
+    );
+    assert!(
+        !text.contains(tmp.to_str().unwrap()) && !text.contains(".pem"),
+        "{text}"
+    );
+    assert_eq!(status(&a, &base, "GET", "/server", None), 401);
+
     // Only HTTPS, and only to a client that trusts the certificate.
     assert!(agent(None).get(format!("{base}/tags")).call().is_err());
     let plain = agent(Some(&ca))
