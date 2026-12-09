@@ -18,10 +18,15 @@ cargo run --release -p vajradb-server -- --dir data
 | `--tokens` | none | File of the API tokens it accepts (see [Authentication and TLS](#authentication-and-tls)); without it there is no authentication |
 | `--tls-cert`, `--tls-key` | none | Certificate chain and private key (PEM files) to serve HTTPS with instead of HTTP, and Flight SQL over TLS |
 | `--flight` | none (off) | Address and port to serve [SQL over Arrow Flight SQL](sql.md) on, `127.0.0.1:8651` say |
+| `--threads` | one per CPU core | Worker threads answering requests (see [Threads](#threads)) |
 
 It prints `listening on ADDRESS` once it is ready. Ctrl-C or SIGTERM stops it: it finishes the requests in flight, seals, and exits. If it is killed or the machine loses power instead, it replays its write-ahead log on the next start, so no acknowledged reading is lost.
 
 Without `--tokens` the API has no authentication, so the default address only accepts connections from the same machine. Before listening on any other address, set up [authentication and TLS](#authentication-and-tls); started on another address without `--tokens`, the server logs a `WARNING` at start.
+
+### Threads
+
+The server answers requests on a pool of worker threads, one per CPU core by default, started whatever the load. Disk work and queries run on further threads, started as needed and ended after 10 seconds idle, so an idle server holds none of them. One server rarely needs `--threads`. Hosting many servers on one machine, one per site or customer, does: each would start a thread per core (25 on a 24-core machine, so 25,000 for 1,000 servers, nearly all idle). Give each `--threads 1` or `2`: a server's queries and writes take turns on its data directory's lock anyway, so its throughput depends little on its workers.
 
 ### As a systemd service
 

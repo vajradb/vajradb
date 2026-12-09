@@ -27,7 +27,8 @@ mod mcp;
 mod sql;
 
 const USAGE: &str = "usage: vajradb-server [--dir DIR] [--listen ADDR] [--seal-every SECONDS] \
-[--format vortex|parquet] [--unit s|ms|us|ns] [--tokens FILE] [--tls-cert FILE --tls-key FILE] [--flight ADDR]
+[--format vortex|parquet] [--unit s|ms|us|ns] [--tokens FILE] [--tls-cert FILE --tls-key FILE] [--flight ADDR] \
+[--threads N]
   --dir         data directory (default: data)
   --listen      address to serve HTTP on (default: 127.0.0.1:8650)
   --seal-every  seconds between seals (default: 600)
@@ -38,7 +39,9 @@ const USAGE: &str = "usage: vajradb-server [--dir DIR] [--listen ADDR] [--seal-e
   --tokens      file of accepted tokens' hashes and roles (default: none, no authentication)
   --tls-cert    certificate chain (PEM) to serve HTTPS with, together with --tls-key
   --tls-key     the certificate's private key (PEM)
-  --flight      address to serve SQL over Arrow Flight SQL on (default: none, off)";
+  --flight      address to serve SQL over Arrow Flight SQL on (default: none, off)
+  --threads     worker threads answering requests (default: one per CPU core); disk work
+                and queries run on extra threads started as needed, which end when idle";
 
 /// Late files that make the server compact after a seal (see docs/design.md, Storage).
 const COMPACT_AT: usize = 16;
@@ -55,6 +58,8 @@ struct Config {
     tokens: Option<PathBuf>,
     tls: Option<(PathBuf, PathBuf)>,
     flight: Option<String>,
+    /// Worker threads; `None` for tokio's default, one per CPU core.
+    threads: Option<usize>,
 }
 
 fn config() -> Result<Config, String> {
@@ -67,6 +72,7 @@ fn config() -> Result<Config, String> {
         tokens: None,
         tls: None,
         flight: None,
+        threads: None,
     };
     let (mut cert, mut key) = (None, None);
     let mut args = std::env::args().skip(1);
@@ -94,6 +100,13 @@ fn config() -> Result<Config, String> {
             "--tls-cert" => cert = Some(value()?.into()),
             "--tls-key" => key = Some(value()?.into()),
             "--flight" => c.flight = Some(value()?),
+            "--threads" => {
+                let n: usize = value()?.parse().map_err(|e| format!("--threads: {e}"))?;
+                if n == 0 {
+                    return Err("--threads: at least 1".into());
+                }
+                c.threads = Some(n);
+            }
             "-h" | "--help" => {
                 println!("{USAGE}");
                 std::process::exit(0);
@@ -180,8 +193,7 @@ impl Db {
     }
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     let config = match config() {
         Ok(c) => c,
         Err(e) => {
@@ -189,7 +201,20 @@ async fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    match serve(config).await {
+    // Multi-threaded even with one worker: MCP and SQL use `block_in_place`, which needs it.
+    // The blocking pool keeps tokio's defaults (see docs/design.md, Deployment).
+    let mut runtime = tokio::runtime::Builder::new_multi_thread();
+    if let Some(n) = config.threads {
+        runtime.worker_threads(n);
+    }
+    let runtime = match runtime.enable_all().build() {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("vajradb-server: cannot start the runtime: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match runtime.block_on(serve(config)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("vajradb-server: {e}");

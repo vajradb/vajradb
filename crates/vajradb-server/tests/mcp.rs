@@ -729,3 +729,50 @@ fn server_counts_seals_and_files() {
     stop(server);
     std::fs::remove_dir_all(&tmp).unwrap();
 }
+
+#[test]
+fn the_server_answers_with_one_worker_thread() {
+    let tmp = std::env::temp_dir().join(format!("vajradb-threads-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let (server, base) = start(&tmp, &["--threads", "1"]);
+    #[cfg(target_os = "linux")]
+    {
+        // Counted before any request, while no blocking thread runs: those take the workers'
+        // name too. Linux cuts thread names to 15 bytes.
+        let tasks = std::fs::read_dir(format!("/proc/{}/task", server.id())).unwrap();
+        let workers = tasks
+            .filter(|t| {
+                let comm = t.as_ref().unwrap().path().join("comm");
+                std::fs::read_to_string(comm).is_ok_and(|c| c.starts_with("tokio-r"))
+            })
+            .count();
+        assert_eq!(workers, 1);
+    }
+    http(
+        "PUT",
+        &format!("{base}/tags"),
+        r#"{"tag":"exact","codec":"lossless"}"#,
+    );
+    http(
+        "PUT",
+        &format!("{base}/tags"),
+        r#"{"tag":"door","codec":"swinging_door","dev":0.5,"step":0.1}"#,
+    );
+    write(&base, 0..100);
+    // HTTP, and the MCP tools that wait on the store's lock off the one worker.
+    let recorded = get(&base, "/recorded?tag=exact&start=0&end=1000");
+    assert_eq!(recorded.as_array().unwrap().len(), 100);
+    let snap = call(&base, "snapshot", json!({"tags": ["exact"]}));
+    assert_eq!(snap["values"][0]["t"], 99);
+    let sql = "SELECT count(*) AS n FROM recorded('exact', 0, 1000)";
+    let r = call(&base, "sql", json!({"query": sql}));
+    assert_eq!(r["rows"], json!([{"n": 100}]));
+    stop(server);
+    let out = Command::new(env!("CARGO_BIN_EXE_vajradb-server"))
+        .args(["--dir", tmp.to_str().unwrap(), "--threads", "0"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--threads"));
+    std::fs::remove_dir_all(&tmp).unwrap();
+}
