@@ -226,6 +226,9 @@ fn mcp_answers_as_the_http_api() {
             "define_tag",
             "write_readings",
             "tags",
+            "browse",
+            "find_tags",
+            "describe_tag",
             "server",
             "snapshot",
             "recorded",
@@ -454,6 +457,198 @@ fn mcp_answers_as_the_http_api() {
     std::fs::remove_dir_all(&tmp).unwrap();
 }
 
+/// Sends a request; returns its status and body, whatever the status.
+fn status(method: &str, url: &str, body: &str) -> (u16, String) {
+    let a = agent();
+    let mut answer = match method {
+        "GET" => a.get(url).call(),
+        _ => a
+            .put(url)
+            .header("Content-Type", "application/json")
+            .send(body),
+    }
+    .unwrap();
+    let text = answer.body_mut().read_to_string().unwrap();
+    (answer.status().as_u16(), text)
+}
+
+#[test]
+fn tags_have_metadata_and_browse_by_path() {
+    let tmp = std::env::temp_dir().join(format!("vajradb-mcp-meta-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let (server, base) = start(&tmp, &[]);
+    let put = |body: Value| status("PUT", &format!("{base}/tags"), &body.to_string());
+    for tag in [
+        "plant/area1/pump3/flow",
+        "plant/area1/pump3/speed",
+        "plant/area1/tank1/level",
+        "plant/area1/state",
+        "plant/area2/pump1/flow",
+        "plant/power",
+        "other",
+    ] {
+        assert_eq!(put(json!({"tag": tag, "codec": "lossless"})).0, 204);
+    }
+    // Metadata alone: the settings stay.
+    let flow = json!({"tag": "plant/area1/pump3/flow", "description": "Pump 3 discharge flow",
+        "unit": "m3/h", "labels": {"area": "1", "kind": "pump"}});
+    assert_eq!(put(flow).0, 204);
+    let r = put(json!({"tag": "plant/area1/pump3/flow", "codec": "pla", "dev": 0.5, "step": 0.1}));
+    assert_eq!(r.0, 204, "{}", r.1);
+    // Through MCP too; one field changes, the others stay.
+    let r = call(
+        &base,
+        "define_tag",
+        json!({"tag": "plant/area1/tank1/level", "description": "Tank 1 level", "unit": "m"}),
+    );
+    assert_eq!(r, json!({"defined": "plant/area1/tank1/level"}));
+    call(
+        &base,
+        "define_tag",
+        json!({"tag": "plant/area1/tank1/level", "labels": {"kind": "tank"}}),
+    );
+    // Refused: metadata for an unknown tag, settings without a codec, a line break.
+    let (code, text) = put(json!({"tag": "nope", "unit": "m"}));
+    assert_eq!(code, 404, "{text}");
+    assert_eq!(put(json!({"tag": "other", "dev": 1.0})).0, 400);
+    assert_eq!(
+        put(json!({"tag": "other", "description": "a
+b"}))
+        .0,
+        400
+    );
+    let e = fails(&base, "define_tag", json!({"tag": "nope", "unit": "m"}));
+    assert!(e.contains("no tag"), "{e}");
+
+    // GET /tags: settings, and the metadata that is set.
+    let tags = get(&base, "/tags");
+    let by = |name: &str| {
+        tags.as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["tag"] == name)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(
+        by("plant/area1/pump3/flow"),
+        json!({"tag": "plant/area1/pump3/flow", "codec": "pla", "dev": 0.5, "step": 0.1,
+            "max_gap": 0, "description": "Pump 3 discharge flow", "unit": "m3/h",
+            "labels": {"area": "1", "kind": "pump"}})
+    );
+    assert_eq!(
+        by("plant/area1/tank1/level"),
+        json!({"tag": "plant/area1/tank1/level", "codec": "lossless", "dev": 0.0, "step": 0.0,
+            "max_gap": 0, "description": "Tank 1 level", "unit": "m", "labels": {"kind": "tank"}})
+    );
+    assert_eq!(
+        by("other"),
+        json!({"tag": "other", "codec": "lossless", "dev": 0.0, "step": 0.0, "max_gap": 0})
+    );
+    // MCP's `tags` gives the same.
+    assert_eq!(call(&base, "tags", json!({}))["tags"], tags);
+
+    // Browsing: paths with their tag counts, then the tags; the same over MCP.
+    let root = get(&base, "/browse");
+    assert_eq!(
+        root,
+        json!({"paths": [{"path": "plant", "tags": 6}], "tags": [by("other")], "truncated": false})
+    );
+    assert_eq!(call(&base, "browse", json!({})), root);
+    let area1 = get(&base, "/browse?path=plant%2Farea1");
+    assert_eq!(
+        area1["paths"],
+        json!([{"path": "plant/area1/pump3", "tags": 2}, {"path": "plant/area1/tank1", "tags": 1}])
+    );
+    assert_eq!(area1["tags"][0]["tag"], "plant/area1/state");
+    assert_eq!(get(&base, "/browse?path=plant%2Farea1%2F"), area1);
+    assert_eq!(call(&base, "browse", json!({"path": "plant/area1"})), area1);
+    let leaf = get(&base, "/browse?path=plant%2Farea1%2Fpump3");
+    assert_eq!(leaf["paths"], json!([]));
+    assert_eq!(leaf["tags"].as_array().unwrap().len(), 2);
+    let empty = get(&base, "/browse?path=nowhere");
+    assert_eq!(empty, json!({"paths": [], "tags": [], "truncated": false}));
+    // A limit counts paths, then tags.
+    let one = get(&base, "/browse?path=plant%2Farea1&limit=2");
+    assert_eq!(
+        (
+            one["paths"].as_array().unwrap().len(),
+            one["tags"].as_array().unwrap().len()
+        ),
+        (2, 0)
+    );
+    assert_eq!(one["truncated"], true);
+    assert_eq!(
+        call(&base, "browse", json!({"path": "plant/area1", "limit": 2})),
+        one
+    );
+    assert_eq!(status("GET", &format!("{base}/browse?limit=0"), "").0, 400);
+
+    // Finding: by name, description, unit or label, ignoring case, under a path.
+    let found = |args: Value| -> Vec<String> {
+        let r = call(&base, "find_tags", args);
+        let tags = r["tags"].as_array().unwrap();
+        tags.iter()
+            .map(|t| t["tag"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(
+        found(json!({"text": "PUMP"})),
+        [
+            "plant/area1/pump3/flow",
+            "plant/area1/pump3/speed",
+            "plant/area2/pump1/flow"
+        ]
+    );
+    assert_eq!(
+        found(json!({"text": "discharge"})),
+        ["plant/area1/pump3/flow"]
+    );
+    assert_eq!(found(json!({"text": "m3/h"})), ["plant/area1/pump3/flow"]);
+    assert_eq!(found(json!({"text": "tank"})), ["plant/area1/tank1/level"]);
+    assert_eq!(
+        found(json!({"text": "flow", "path": "plant/area2"})),
+        ["plant/area2/pump1/flow"]
+    );
+    assert_eq!(
+        found(json!({"text": "", "path": "plant/area1/pump3/"})).len(),
+        2
+    );
+    let r = call(&base, "find_tags", json!({"text": "plant", "limit": 2}));
+    assert_eq!(
+        (r["tags"].as_array().unwrap().len(), &r["truncated"]),
+        (2, &json!(true))
+    );
+    assert!(fails(&base, "find_tags", json!({"text": "", "limit": 0})).contains("limit"));
+
+    // Describing: settings, metadata and the current value.
+    http(
+        "POST",
+        &format!("{base}/points"),
+        r#"[{"tag":"plant/area1/pump3/flow","t":5,"v":12.5}]"#,
+    );
+    let d = call(
+        &base,
+        "describe_tag",
+        json!({"tag": "plant/area1/pump3/flow"}),
+    );
+    let mut want = by("plant/area1/pump3/flow");
+    want["current"] = json!({"t": 5, "v": 12.5, "q": 0});
+    assert_eq!(d, want);
+    assert_eq!(
+        call(&base, "describe_tag", json!({"tag": "other"}))["current"],
+        Value::Null
+    );
+    assert!(fails(&base, "describe_tag", json!({"tag": "nope"})).contains("no tag"));
+
+    // Metadata survives a restart.
+    stop(server);
+    let (server, base) = start(&tmp, &[]);
+    assert_eq!(get(&base, "/tags"), tags);
+    stop(server);
+    std::fs::remove_dir_all(&tmp).unwrap();
+}
+
 fn hex_sha256(s: &str) -> String {
     let d = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, s.as_bytes());
     d.as_ref().iter().map(|b| format!("{b:02x}")).collect()
@@ -520,7 +715,10 @@ fn mcp_tools_follow_the_token_role() {
 
     // Each role sees the tools it may call, and is refused the ones above it.
     let read = names(&rpc(&base, Some(READ), "tools/list", json!({})));
-    assert_eq!(read.len(), 8);
+    assert_eq!(read.len(), 11);
+    for n in ["browse", "find_tags", "describe_tag"] {
+        assert!(read.iter().any(|r| r == n), "{n}");
+    }
     assert!(read.iter().any(|n| n == "server"));
     assert!(
         !read
@@ -529,7 +727,7 @@ fn mcp_tools_follow_the_token_role() {
     );
     let write = names(&rpc(&base, Some(WRITE), "tools/list", json!({})));
     assert_eq!(write[0], "write_readings");
-    assert_eq!(write.len(), 9);
+    assert_eq!(write.len(), 12);
     assert_eq!(
         names(&rpc(&base, Some(ADMIN), "tools/list", json!({})))[..3],
         ["delete_tag", "define_tag", "write_readings"]

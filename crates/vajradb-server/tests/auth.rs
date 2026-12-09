@@ -299,6 +299,13 @@ fn a_token_limited_to_tags_writes_only_those() {
     // Defining tags is limited the same way; reads are not limited.
     assert_eq!(send("PUT", "/tags", READ, &tag("plant/area1/x")).0, 403);
     assert_eq!(send("PUT", "/tags", READ, &tag("derived/max")).0, 204);
+    // Metadata too.
+    let unit = |t: &str| format!(r#"{{"tag": "{t}", "unit": "degC"}}"#);
+    assert_eq!(
+        send("PUT", "/tags", READ, &unit("plant/area1/TI-101")).0,
+        403
+    );
+    assert_eq!(send("PUT", "/tags", READ, &unit("derived/max")).0, 204);
     assert_eq!(send("POST", "/points", READ, ok).0, 403);
     assert_eq!(get("/snapshot?tag=plant%2Farea1%2FTI-101", READ), 200);
     assert_eq!(get("/tags", READ), 200);

@@ -47,3 +47,22 @@ plant/area1/FQ-200	lossless	0	0	0
 ```
 
 `dev` must be at least 0, `step` from 0 to twice `dev`, and `max_gap` at least 0; all three are ignored for lossless tags. A line without `max_gap`, as in catalogs written before it existed, means 0. Tag names can be up to 65,535 bytes and contain anything but control characters. Tags are added or changed through the server (`PUT /tags`, see [Running the server](server.md)), with `vajradb-cli import --codec` (see [The command-line tool](cli.md)), or by editing the file while the server is stopped. A change of settings takes effect at the tag's next sealed block.
+
+## Names, paths and metadata
+
+Name tags as paths separated by `/`, from the site down to the measurement, as Unified Namespace topics are: `plant/area1/pump3/flow`. The server can then be browsed a level at a time (`GET /browse`, MCP's `browse`), as a folder tree, each path with the number of tags beneath it.
+
+A tag can also say what it measures, for the people and AI agents looking for it, without changing how it is stored:
+
+- a **description**, such as `Pump 3 discharge flow`;
+- a **unit**, the engineering unit of its values, such as `m3/h` or `degC`;
+- **labels**, `key=value` pairs, such as `area=1` and `kind=pump`.
+
+All three are optional, and none may hold control characters (tabs, line breaks); a label's key is not empty and has no `=`. They are set with `PUT /tags` or MCP's `define_tag` (on their own, without the settings, see [Running the server](server.md#tags)), loaded from a file with [`vajradb-cli metadata`](cli.md#metadata) (which [`vajradb-opcua browse --metadata`](opcua.md#browse-a-server-for-its-nodes) writes from what the OPC UA server knows), and returned by `GET /tags`, the [SQL](sql.md) `tags` table and MCP. MCP's `find_tags` searches names, descriptions, units and labels.
+
+In `catalog.tsv` they follow `max_gap`, only on the lines of tags that have them: the description, the unit, then a column per label:
+
+```text
+plant/area1/pump3/flow	pla	0.5	0.1	0	Pump 3 discharge flow	m3/h	area=1	kind=pump
+```
+

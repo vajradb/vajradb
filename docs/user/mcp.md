@@ -6,7 +6,10 @@ The server speaks the [Model Context Protocol](https://modelcontextprotocol.io) 
 
 | Tool | Arguments | Answer |
 |---|---|---|
-| `tags` | | Every tag's `codec`, `dev`, `step`, `max_gap`, and the data directory's time `unit` |
+| `tags` | | Every tag's `codec`, `dev`, `step`, `max_gap`, its metadata where set (`description`, `unit`, `labels`), and the data directory's time `unit` |
+| `browse` | `path`, `limit` | As [`GET /browse`](server.md#browsing): the `paths` beneath `path` (the root without it) with their tag counts, then its `tags`, at most `limit` together (default 100, at most 10,000), and `truncated` |
+| `find_tags` | `text`, `path`, `limit` | The tags whose name, description, unit or labels contain `text`, ignoring case, under `path` if given, at most `limit` (default 100), and `truncated` |
+| `describe_tag` | `tag` | The tag's settings, metadata and `current` value (`t`, `v`, `q`; null if none) |
 | `server` | | How the server runs, as [`GET /server`](server.md#how-the-server-runs) answers it: version, time unit, seal interval and last seal, file format, Flight SQL, TLS, tokens, the data directory's size and files |
 | `snapshot` | `tags`: a list of tag names | Each tag's current value (`tag`, `t`, `v`, `q`), and the tags without one in `missing` |
 | `recorded` | `tag`, `start`, `end`, `limit` | The stored points in the range, at most `limit` (default 1,000, at most 10,000), and `next` |
@@ -15,10 +18,10 @@ The server speaks the [Model Context Protocol](https://modelcontextprotocol.io) 
 | `time_weighted` | `tag`, `start`, `end` | `average`, `integral` (value × time unit), `duration` |
 | `sql` | `query`, `limit` | The query's `rows` as objects, at most `limit`, and `truncated`, true if there were more |
 | `write_readings` (`write`) | `readings`: a list of `tag`, `t`, `v`, `q` (default 0, Good) | `written`, how many |
-| `define_tag` (`admin`) | `tag`, `codec`, `dev`, `step`, `max_gap` | `defined`, the tag |
+| `define_tag` (`admin`) | `tag`, `codec`, `dev`, `step`, `max_gap`, `description`, `unit`, `labels` (without `codec`: the metadata alone, of a tag that exists) | `defined`, the tag |
 | `delete_tag` (`admin`) | `tag` | `deleted`, the tag |
 
-The first eight are the [HTTP queries](server.md#queries) and [SQL](sql.md) (the same read-only session as Flight SQL, whether or not `--flight` is on), with these differences, which the tools' descriptions also tell the agent:
+The first eleven are the [HTTP queries](server.md#queries) and [SQL](sql.md) (the same read-only session as Flight SQL, whether or not `--flight` is on), with these differences, which the tools' descriptions also tell the agent:
 
 - **Times** in answers are whole numbers in the data directory's [time unit](server.md#time-unit), milliseconds since the Unix epoch unless the directory was created otherwise; in `sql` answers, `t` columns are timestamps. `start` and `end` may be those numbers or RFC 3339 timestamps (`"2026-01-31T08:00:00Z"`), both included; a start finer than the unit rounds up and an end down. `interval` is a whole number in the unit.
 - **Values** are within each tag's `dev` of what was recorded (see [Tags and compression](tags.md)). `q` is the [quality code](quality.md): 0 is Good; a Bad value is `null`, as in SQL (the HTTP API gives a Bad stored point's value as stored).

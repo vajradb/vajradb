@@ -57,9 +57,9 @@ With `--tokens`, every request needs a bearer token, and each token has a role t
 
 | Role | May |
 |---|---|
-| `read` | Query: `GET /tags`, `/server`, `/snapshot`, `/recorded`, `/interpolated`, `/plot`, `/time-weighted`, [SQL](sql.md) and [MCP](mcp.md) (`/mcp`) |
+| `read` | Query: `GET /tags`, `/browse`, `/server`, `/snapshot`, `/recorded`, `/interpolated`, `/plot`, `/time-weighted`, [SQL](sql.md) and [MCP](mcp.md) (`/mcp`) |
 | `write` | What `read` may, and write readings (all tags, or [those starting with a prefix](#1-make-tokens)): `POST /points` and MCP's `write_readings`. For connectors and importers |
-| `admin` | What `write` may, and change and delete tags: `PUT /tags`, `DELETE /tags` and MCP's `define_tag` and `delete_tag` |
+| `admin` | What `write` may, and change and delete tags (their metadata too): `PUT /tags`, `DELETE /tags` and MCP's `define_tag` and `delete_tag` |
 
 A request without a token, or with one the server does not know, gets `401 Unauthorized`; a known token whose role is too low gets `403 Forbidden`.
 
@@ -133,6 +133,26 @@ curl localhost:8650/tags
 ```
 
 `codec` is one of `swinging_door`, `pla`, `deadband` or `lossless` (which needs no `dev` or `step`). `max_gap`, the maximum time between stored points, is optional (default 0, none). Putting a tag that exists changes its settings; readings already received keep the old settings until the next seal.
+
+### Metadata
+
+A tag's `description`, `unit` (its engineering unit) and `labels` (see [Names, paths and metadata](tags.md#names-paths-and-metadata)) go in the same request, with the settings or alone. Without `codec`, the settings stay as they are (`dev`, `step` and `max_gap` are refused) and the tag must exist (`404` if not). Each metadata field left out stays as it is; one given replaces it, `""` or `{}` clearing it. So putting a tag's settings again keeps its metadata:
+
+```sh
+curl -X PUT localhost:8650/tags -H 'Content-Type: application/json' \
+  -d '{"tag": "plant/area1/TI-101", "description": "Boiler 1 outlet temperature", "unit": "degC", "labels": {"area": "1", "kind": "boiler"}}'
+```
+
+`GET /tags` gives each tag's settings, and the metadata fields that are set.
+
+### Browsing
+
+`GET /browse?path=plant/area1` lists what is directly beneath a path (tag names are paths separated by `/`): the `paths` one level down, each with the number of `tags` anywhere under it, then the `tags` directly in it, as `GET /tags` gives them. Without `path`, the root. `limit` caps the paths and tags together (paths first), and `truncated` is true if it left some out:
+
+```sh
+curl 'localhost:8650/browse?path=plant%2Farea1'
+# {"paths":[{"path":"plant/area1/pump3","tags":2}],"tags":[{"tag":"plant/area1/state",...}],"truncated":false}
+```
 
 ### Deleting a tag
 

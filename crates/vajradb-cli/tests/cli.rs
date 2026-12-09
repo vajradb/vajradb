@@ -618,6 +618,58 @@ fn import_converts_times_to_the_unit_of_a_directory_and_a_server() {
 }
 
 #[test]
+fn metadata_loads_into_the_servers_catalog() {
+    let dir = temp_dir("metadata");
+    let server = Server::start(&dir.join("data"));
+    for tag in ["plant/a", "plant/b"] {
+        let body = format!(r#"{{"tag":"{tag}","codec":"pla","dev":0.5,"step":0.1}}"#);
+        server.send("PUT", "/tags", &body);
+    }
+    server.send(
+        "PUT",
+        "/tags",
+        r#"{"tag":"plant/b","description":"kept","labels":{"x":"y"}}"#,
+    );
+    let file = dir.join("meta.tsv");
+    std::fs::write(
+        &file,
+        "# tag\tdescription\tunit\nplant/a\tFlow\tm3/h\tarea=1\nplant/b\t\tdegC\nplant/zz\tGone\t\n",
+    )
+    .unwrap();
+    let out = ok(&[
+        "metadata",
+        "--server",
+        &server.url(),
+        file.to_str().unwrap(),
+    ]);
+    assert!(out.contains("2 tags' metadata set"), "{out}");
+    assert!(out.contains("skipped: plant/zz"), "{out}");
+    let tags: Value = serde_json::from_str(&server.send("GET", "/tags", "")).unwrap();
+    assert_eq!(
+        tags,
+        json!([
+            {"tag": "plant/a", "codec": "pla", "dev": 0.5, "step": 0.1, "max_gap": 0,
+             "description": "Flow", "unit": "m3/h", "labels": {"area": "1"}},
+            {"tag": "plant/b", "codec": "pla", "dev": 0.5, "step": 0.1, "max_gap": 0,
+             "description": "kept", "unit": "degC", "labels": {"x": "y"}},
+        ])
+    );
+    // A bad line: nothing is sent.
+    std::fs::write(&file, "plant/a\tNew\t\nplant/b\tx\ty\tnolabel\n").unwrap();
+    let (success, text) = cli(&[
+        "metadata",
+        "--server",
+        &server.url(),
+        file.to_str().unwrap(),
+    ]);
+    assert!(!success && text.contains("line 2"), "{text}");
+    let tags: Value = serde_json::from_str(&server.send("GET", "/tags", "")).unwrap();
+    assert_eq!(tags[0]["description"], "Flow");
+    server.stop();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn bench_runs_on_a_csv() {
     let dir = temp_dir("bench");
     let points: Vec<_> = (0..2000).map(|t| (t, reading(t))).collect();

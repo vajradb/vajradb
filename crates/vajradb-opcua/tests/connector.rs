@@ -248,14 +248,37 @@ impl UaServer {
                         "boiler".into(),
                         0.0f64.into(),
                     ];
+                    use opcua::nodes::{NodeBase, VariableBuilder};
+                    use opcua::types::{DataTypeId, EUInformation, ExtensionObject};
                     let variables = VARIABLES
                         .iter()
                         .zip(first)
                         .map(|((name, _), v)| {
-                            Variable::new(&NodeId::new(ns, *name), *name, *name, v)
+                            let mut v = Variable::new(&NodeId::new(ns, *name), *name, *name, v);
+                            if *name == "Temp" {
+                                v.set_description("Boiler\ttemperature".into());
+                            }
+                            v
                         })
                         .collect();
                     space.add_variables(variables, &folder);
+                    // `Temp` has an engineering unit and `Count` only a unit, as browse finds
+                    // them.
+                    for (name, unit) in [("Temp", "°C"), ("Count", "pcs")] {
+                        let eu = EUInformation {
+                            display_name: unit.into(),
+                            ..Default::default()
+                        };
+                        VariableBuilder::new(
+                            &NodeId::new(ns, format!("{name}.EngineeringUnits")),
+                            "EngineeringUnits",
+                            "EngineeringUnits",
+                        )
+                        .data_type(DataTypeId::EUInformation)
+                        .value(ExtensionObject::from_message(eu))
+                        .property_of(NodeId::new(ns, name))
+                        .insert(&mut *space);
+                    }
                 }
                 tx.send((handle.clone(), nodes, ns)).unwrap();
                 server.run().await.unwrap();
@@ -723,6 +746,16 @@ fn browse_lists_numeric_variables_as_a_node_list() {
     assert!(!err.contains("stopped"), "{err}");
     // It is a node list the connector reads.
     assert_eq!(vajradb_opcua::nodes(&out).unwrap().len(), 4);
+    // With --metadata, descriptions and units go to a file, under the same tags.
+    let file = dir.join("metadata.tsv");
+    let (with, _) = browse(&["--metadata", file.to_str().unwrap()]);
+    assert_eq!(with, out);
+    let text = std::fs::read_to_string(&file).unwrap();
+    let lines: Vec<_> = text.lines().filter(|l| !l.starts_with('#')).collect();
+    assert_eq!(
+        lines,
+        ["Plant/Count\t\tpcs", "Plant/Temp\tBoiler temperature\t°C"]
+    );
 
     let root = format!("ns={ns};s=Plant");
     let (out, _) = browse(&["--root", &root]);

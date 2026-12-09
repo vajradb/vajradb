@@ -64,8 +64,16 @@ ns=2;s=Boiler1.Temperature	Boiler1/Temperature
 | `--root` | `i=85` (the Objects folder) | Node to start from; its own name is not part of the tags |
 | `--depth` | `10` | Levels to go down at most |
 | `--max-nodes` | `100000` | Objects and variables to visit at most |
+| `--metadata FILE` | | Also write each variable's description and engineering unit to `FILE`, as [tag metadata](tags.md#names-paths-and-metadata) |
 
 It follows the hierarchical references (Organizes, HasComponent and their subtypes) but not properties (such as a variable's EURange), visits each node once, and skips the server's own `Server` object (its diagnostics) unless it is `--root`. It leaves out variables whose data type the server says is not a number or a Boolean (strings, times, structures) and arrays; a variable of a type the server defines itself is kept, since it may be an enumeration or a number. When a limit stops it, it says so on standard error: browse a part with `--root`, or raise the limit. Edit the result before using it: drop what you do not want to keep, and rename the tags to your naming scheme (two variables with the same path get `_2`, `_3`, ...). It connects as the connector does, with security None and anonymous login.
+
+With `--metadata FILE`, it also reads each variable's Description and the display name of its `EngineeringUnits` property (an EUInformation), and writes them to `FILE`, a line per variable that has either, under the same tags as the node list: `tag<TAB>description<TAB>unit`. Control characters in them become spaces. Rename the tags there as in the node list, define the tags, then load it with [`vajradb-cli metadata`](cli.md#metadata):
+
+```sh
+vajradb-opcua browse --endpoint opc.tcp://plc1:4840/ --metadata metadata.tsv > nodes.tsv
+vajradb-cli metadata metadata.tsv
+```
 
 ### Change the list while it runs
 

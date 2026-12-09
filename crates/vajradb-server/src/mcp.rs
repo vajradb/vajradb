@@ -35,6 +35,9 @@ use crate::sql::{self, Round, Sql};
 const DEFAULT_LIMIT: usize = 1000;
 /// Most rows one call may ask for.
 const MAX_LIMIT: usize = 10_000;
+/// Tags or paths `find_tags` and `browse` answer with when the call gives no `limit`: each is
+/// a line of metadata, so fewer than points.
+const TAG_LIMIT: usize = 100;
 
 /// The MCP service, to mount at `/mcp`. `local`: the server listens on a loopback address,
 /// so a request must name a loopback host (against DNS rebinding); otherwise the tokens and
@@ -195,8 +198,13 @@ impl Historian {
                     "define_tag",
                     format!(
                         "Adds a tag to the catalog, or changes its settings (from its next sealed \
-                     block on), as `PUT /tags` does; readings are only accepted for tags in the \
-                     catalog. `codec`: `swinging_door` or `pla` for a continuous signal, \
+                     block on) or its metadata, as `PUT /tags` does; readings are only accepted \
+                     for tags in the catalog. Without `codec`, the tag must exist and its \
+                     settings stay: only the metadata given changes. Metadata, all optional, \
+                     each left as it is when not given: `description`, `unit` (the engineering \
+                     unit, such as \"degC\") and `labels` (an object of key-value strings, \
+                     replacing the tag's labels; {{}} removes them). Name tags as paths, \
+                     `site/area/unit/measurement`. `codec`: `swinging_door` or `pla` for a continuous signal, \
                      `deadband` for a step signal (a setpoint, a state), `lossless` to keep \
                      every value exactly. `dev`: the error bound, every value read back is \
                      within it of what was written (0 is exact). `step`: the grid values are \
@@ -212,8 +220,11 @@ impl Historian {
                             "dev": {"type": "number", "minimum": 0},
                             "step": {"type": "number", "minimum": 0},
                             "max_gap": {"type": "integer", "minimum": 0},
+                            "description": {"type": "string"},
+                            "unit": {"type": "string"},
+                            "labels": {"type": "object", "additionalProperties": {"type": "string"}},
                         }),
-                        &["tag", "codec"],
+                        &["tag"],
                     ),
                 )
                 .with_annotations(writes.clone()),
@@ -255,9 +266,53 @@ impl Historian {
                 format!(
                     "Lists every tag with its settings: `codec`, `dev` (the error bound: every \
                      value read back is within `dev` of what was recorded; 0 is exact), `step` \
-                     and `max_gap`, and the data directory's time `unit`. {times}"
+                     and `max_gap`, its metadata where set (`description`, `unit`, the \
+                     engineering unit, and `labels`), and the data directory's time `unit`. \
+                     With many tags, prefer `browse` or `find_tags`. {times}"
                 ),
                 schema(json!({}), &[]),
+            ),
+            tool(
+                "browse",
+                format!(
+                    "What is directly beneath a path: tag names are paths separated by `/` \
+                     (`plant/area1/pump3/flow`). Answers `paths` one level down, each with how \
+                     many `tags` it holds, then the `tags` directly in it (as `tags` lists \
+                     them), and `truncated`, true if more than `limit` (default {TAG_LIMIT}, at \
+                     most {MAX_LIMIT}) paths and tags together were left out. Without `path`, \
+                     the root. Walk down from the root to see how the tags are organized. {times}"
+                ),
+                schema(
+                    json!({"path": {"type": "string", "description": "Such as \"plant/area1\"; empty or left out for the root."}, "limit": limit_arg}),
+                    &[],
+                ),
+            ),
+            tool(
+                "find_tags",
+                format!(
+                    "Finds tags whose name, description, unit or labels (keys or values) \
+                     contain `text`, ignoring case, optionally only under `path`. Answers \
+                     `tags` (as `tags` lists them) and `truncated`, true if more than `limit` \
+                     (default {TAG_LIMIT}, at most {MAX_LIMIT}) matched: narrow the text or \
+                     the path. {times}"
+                ),
+                schema(
+                    json!({
+                        "text": {"type": "string", "description": "Such as \"pump\" or \"flow\"; empty matches every tag."},
+                        "path": {"type": "string", "description": "Only tags under this path, such as \"plant/area1\"."},
+                        "limit": limit_arg,
+                    }),
+                    &["text"],
+                ),
+            ),
+            tool(
+                "describe_tag",
+                format!(
+                    "Everything about one tag: its settings (`codec`, `dev`, `step`, \
+                     `max_gap`), its metadata where set (`description`, `unit`, `labels`) and \
+                     its `current` value (`t`, `v`, `q`; null if it has none). {times} {values}"
+                ),
+                schema(json!({"tag": tag}), &["tag"]),
             ),
             tool(
                 "server",
@@ -341,7 +396,8 @@ impl Historian {
                 "sql",
                 format!(
                     "Runs one read-only SQL query (DataFusion's dialect). Tables: `tags` (tag, \
-                     codec, dev, step, max_gap) and `snapshot` (tag, t, value, quality); \
+                     codec, dev, step, max_gap, description, unit, labels: a JSON object, \
+                     null where unset) and `snapshot` (tag, t, value, quality); \
                      table functions `recorded(tag, start, end)`, `interpolated(tag, start, \
                      end, interval)`, `plot(tag, start, end, intervals)` and \
                      `time_weighted(tag, start, end)`, whose `t` columns are UTC timestamps \
@@ -364,14 +420,76 @@ impl Historian {
         let db = self.db.clone();
         match name {
             "tags" => {
+                parse::<Empty>(args)?;
                 let catalog = db.catalog.read().unwrap();
-                let tags: Vec<Value> = catalog
-                    .tags()
-                    .map(|(tag, s)| {
-                        json!({"tag": tag, "codec": s.codec.name(), "dev": s.dev, "step": s.step, "max_gap": s.max_gap})
-                    })
-                    .collect();
+                let tags: Vec<_> = api::tags_under(&catalog, "").collect();
                 Ok(json!({"unit": catalog.unit().name(), "tags": tags}))
+            }
+            "browse" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Args {
+                    #[serde(default)]
+                    path: String,
+                    limit: Option<usize>,
+                }
+                let a: Args = parse(args)?;
+                let limit = tag_limit(a.limit)?;
+                let b = api::browse_of(&db.catalog.read().unwrap(), &a.path, Some(limit));
+                serde_json::to_value(b).map_err(|e| e.to_string())
+            }
+            "find_tags" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Args {
+                    text: String,
+                    #[serde(default)]
+                    path: String,
+                    limit: Option<usize>,
+                }
+                let a: Args = parse(args)?;
+                let limit = tag_limit(a.limit)?;
+                let path = a.path.trim_end_matches('/');
+                let prefix = if path.is_empty() {
+                    String::new()
+                } else {
+                    format!("{path}/")
+                };
+                let text = a.text.to_lowercase();
+                let has = |s: &str| s.to_lowercase().contains(&text);
+                let catalog = db.catalog.read().unwrap();
+                let mut tags: Vec<_> = api::tags_under(&catalog, &prefix)
+                    .filter(|t| {
+                        has(&t.tag)
+                            || t.description.as_deref().is_some_and(has)
+                            || t.unit.as_deref().is_some_and(has)
+                            || (t.labels.iter().flatten()).any(|(k, v)| has(k) || has(v))
+                    })
+                    .take(limit + 1)
+                    .collect();
+                let truncated = tags.len() > limit;
+                tags.truncate(limit);
+                Ok(json!({"tags": tags, "truncated": truncated}))
+            }
+            "describe_tag" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Args {
+                    tag: String,
+                }
+                let a: Args = parse(args)?;
+                let t = {
+                    let catalog = db.catalog.read().unwrap();
+                    let s = catalog.get(&a.tag).ok_or(format!("no tag {:?}", a.tag))?;
+                    api::TagSettings::of(&a.tag, s, catalog.metadata(&a.tag).unwrap())
+                };
+                // The lock may wait on a seal: off the async threads' work.
+                let current = tokio::task::block_in_place(|| {
+                    db.store.lock().unwrap().snapshot.current(&a.tag)
+                });
+                let mut v = serde_json::to_value(t).map_err(|e| e.to_string())?;
+                v["current"] = current.map(point).unwrap_or(Value::Null);
+                Ok(v)
             }
             "server" => {
                 parse::<Empty>(args)?;
@@ -424,13 +542,13 @@ impl Historian {
                 #[serde(deny_unknown_fields)]
                 struct Args {
                     tag: String,
-                    codec: String,
-                    #[serde(default)]
-                    dev: f64,
-                    #[serde(default)]
-                    step: f64,
-                    #[serde(default)]
-                    max_gap: i64,
+                    codec: Option<String>,
+                    dev: Option<f64>,
+                    step: Option<f64>,
+                    max_gap: Option<i64>,
+                    description: Option<String>,
+                    unit: Option<String>,
+                    labels: Option<std::collections::BTreeMap<String, String>>,
                 }
                 let a: Args = parse(args)?;
                 let t = api::TagSettings {
@@ -439,6 +557,9 @@ impl Historian {
                     dev: a.dev,
                     step: a.step,
                     max_gap: a.max_gap,
+                    description: a.description,
+                    unit: a.unit,
+                    labels: a.labels,
                 };
                 tokio::task::spawn_blocking(move || api::define(&db, &tags, &t).map(|()| t.tag))
                     .await
@@ -543,6 +664,15 @@ struct RangeArgs {
     interval: Option<i64>,
     intervals: Option<i64>,
     limit: Option<usize>,
+}
+
+/// A `limit` argument of a tool answering with tags.
+fn tag_limit(limit: Option<usize>) -> Result<usize, String> {
+    match limit {
+        None => Ok(TAG_LIMIT),
+        Some(n @ 1..=MAX_LIMIT) => Ok(n),
+        Some(_) => Err(format!("limit must be from 1 to {MAX_LIMIT}")),
+    }
 }
 
 fn parse<T: serde::de::DeserializeOwned>(args: Value) -> Result<T, String> {
@@ -652,7 +782,10 @@ impl ServerHandler for Historian {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("vajradb", env!("CARGO_PKG_VERSION")))
             .with_instructions(format!(
-                "VajraDB is a time-series historian of industrial tags. Start with `tags`. \
+                "VajraDB is a time-series historian of industrial tags. Tag names are paths \
+                 (`plant/area1/pump3/flow`): start with `browse` from the root, or `find_tags` \
+                 to search names, descriptions, units and labels; `describe_tag` gives one \
+                 tag's settings and current value. \
                  Times are whole numbers of {} since the Unix epoch, or RFC 3339 timestamps. \
                  Values are within each tag's `dev` of what was recorded. Quality 0 is Good; \
                  a Bad value is null. Answers are limited in rows: for long ranges use `plot` \

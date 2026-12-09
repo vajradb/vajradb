@@ -494,6 +494,11 @@ fn tags_schema() -> Schema {
         Field::new("dev", DataType::Float64, false),
         Field::new("step", DataType::Float64, false),
         Field::new("max_gap", DataType::Int64, false),
+        Field::new("description", DataType::Utf8, true),
+        Field::new("unit", DataType::Utf8, true),
+        // A JSON object, keys sorted: no map type, which needs DataFusion's nested functions
+        // to query; `labels LIKE '%"area":"1"%'` finds a label.
+        Field::new("labels", DataType::Utf8, true),
     ])
 }
 
@@ -611,13 +616,15 @@ fn table(schema: Schema, columns: Vec<ArrayRef>) -> Result<MemTable> {
 fn tables(db: &Db, unit: Unit) -> Result<(MemTable, MemTable)> {
     let catalog: Vec<_> = {
         let c = db.catalog.read().unwrap();
-        c.tags().map(|(t, s)| (t.to_string(), s)).collect()
+        c.tags()
+            .map(|(t, s)| (t.to_string(), s, c.metadata(t).unwrap().clone()))
+            .collect()
     };
     let current: Vec<_> = {
         let store = db.store.lock().unwrap();
         catalog
             .iter()
-            .filter_map(|(tag, _)| Some((tag.as_str(), store.snapshot.current(tag)?)))
+            .filter_map(|(tag, _, _)| Some((tag.as_str(), store.snapshot.current(tag)?)))
             .collect()
     };
     let tags = table(
@@ -636,6 +643,18 @@ fn tables(db: &Db, unit: Unit) -> Result<(MemTable, MemTable)> {
             Arc::new(Int64Array::from_iter_values(
                 catalog.iter().map(|c| c.1.max_gap),
             )),
+            Arc::new(StringArray::from_iter(catalog.iter().map(|c| {
+                Some(c.2.description.as_str()).filter(|d| !d.is_empty())
+            }))),
+            Arc::new(StringArray::from_iter(
+                catalog
+                    .iter()
+                    .map(|c| Some(c.2.unit.as_str()).filter(|u| !u.is_empty())),
+            )),
+            Arc::new(StringArray::from_iter(catalog.iter().map(|c| {
+                let l = &c.2.labels;
+                (!l.is_empty()).then(|| serde_json::to_string(l).expect("strings serialize"))
+            }))),
         ],
     )?;
     let mut names = StringBuilder::new();

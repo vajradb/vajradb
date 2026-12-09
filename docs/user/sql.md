@@ -24,7 +24,7 @@ Times are in the data directory's [time unit](server.md) (`--unit`, milliseconds
 | `interpolated(tag, start, end, interval)` | `interval` > 0 | The value at `start`, `start + interval`, ... up to `end`: `t`, `value`, `quality` |
 | `plot(tag, start, end, intervals)` | 1 to 250,000 `intervals` | Per interval, the first, last, smallest and largest point: `t`, `value`, `quality` |
 | `time_weighted(tag, start, end)` | | One row: `average`, `integral` (value × time unit), `duration` (the time covered) |
-| `tags` | | The catalog: `tag`, `codec`, `dev`, `step`, `max_gap` |
+| `tags` | | The catalog: `tag`, `codec`, `dev`, `step`, `max_gap`, and the [metadata](tags.md#names-paths-and-metadata) `description`, `unit` and `labels` (a JSON object, keys sorted, such as `{"area":"1"}`), null where unset |
 | `snapshot` | | Each tag's current value: `tag`, `t`, `value`, `quality` |
 
 - `t` is a timestamp in UTC, in the directory's unit; `quality`, `duration` and `max_gap` are 64-bit integers, `duration` and `max_gap` in the directory's unit; `value`, `average`, `integral`, `dev` and `step` are doubles. `quality` is the [quality code](quality.md).
@@ -81,6 +81,9 @@ WHERE value IS NULL;
 SELECT tag, value FROM snapshot WHERE tag LIKE 'plant/area1/%';
 SELECT tag, t FROM snapshot WHERE t < now() - interval '10 minutes';
 SELECT tag, codec, dev FROM tags WHERE codec <> 'lossless';
+
+-- Tags by their metadata.
+SELECT tag, description, unit FROM tags WHERE labels LIKE '%"area":"1"%';
 ```
 
 ## Python

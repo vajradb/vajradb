@@ -195,6 +195,12 @@ fn sql_answers_as_the_http_api() {
         &format!("{base}/tags"),
         r#"{"tag":"door","codec":"swinging_door","dev":0.5,"step":0.1}"#,
     );
+    // Metadata alone, on a tag that has settings.
+    http(
+        "PUT",
+        &format!("{base}/tags"),
+        r#"{"tag":"door","description":"Door position","unit":"%","labels":{"area":"1","kind":"door"}}"#,
+    );
     write(&base, 0..1000);
     stop(server); // seals: the answers read archive files and unsealed points
     let (server, base, flight) = start(&tmp, &[]);
@@ -299,6 +305,27 @@ fn sql_answers_as_the_http_api() {
         assert_eq!(b.column(0).as_string::<i32>().value(0), "door");
         assert_eq!(b.column(1).as_string::<i32>().value(0), "swinging_door");
         assert_eq!(b.column(2).as_primitive::<Float64Type>().value(0), 0.5);
+        // Metadata: null where unset; labels a map.
+        let b = &sql(
+            &mut c,
+            "SELECT tag, description, unit, labels FROM tags ORDER BY tag",
+            false,
+        )
+        .await
+        .unwrap()[0];
+        let text = |i: usize| b.column(i).as_string::<i32>();
+        assert_eq!(text(1).value(0), "Door position");
+        assert_eq!(text(2).value(0), "%");
+        assert_eq!(text(3).value(0), r#"{"area":"1","kind":"door"}"#);
+        assert!(text(1).is_null(1) && text(2).is_null(1) && text(3).is_null(1));
+        let b = &sql(
+            &mut c,
+            r#"SELECT tag FROM tags WHERE labels LIKE '%"area":"1"%' AND unit = '%'"#,
+            true,
+        )
+        .await
+        .unwrap()[0];
+        assert_eq!(b.num_rows(), 1);
         let b = &sql(
             &mut c,
             "SELECT t, value FROM snapshot WHERE tag = 'exact'",
@@ -324,7 +351,7 @@ fn sql_answers_as_the_http_api() {
                 "DDL not supported",
             ),
             (
-                "INSERT INTO tags VALUES ('a', 'lossless', 0, 0, 0)",
+                "INSERT INTO tags VALUES ('a', 'lossless', 0, 0, 0, NULL, NULL, NULL)",
                 "DML not supported",
             ),
             (

@@ -35,6 +35,10 @@ const USAGE: &str = "usage:
                      (FILE: a CSV series, or a file export wrote, CSV or .parquet;
                      Parquet with the same columns from other tools too)
   vajradb-cli export [--server URL | --dir DIR] [--tag TAG] [--page N] OUT
+  vajradb-cli metadata [--server URL] FILE
+                     (FILE: tag metadata, a line per tag: tag<TAB>description<TAB>unit, then
+                     optionally a label per column, key=value; vajradb-opcua browse
+                     --metadata writes one)
   vajradb-cli compact --dir DIR [--format vortex|parquet]
   vajradb-cli inspect FILE
   vajradb-cli bench [FILE]
@@ -111,6 +115,12 @@ fn main() -> ExitCode {
             ],
             export,
         ),
+        "metadata" => run(&["--server", "--ca", "--token-file"], |a| {
+            match &a.files[..] {
+                [file] => metadata(&a, file),
+                _ => Err(format!("metadata takes one file\n{USAGE}").into()),
+            }
+        }),
         "compact" => run(&["--dir", "--format"], compact),
         "token" => run(&["--role", "--name"], token),
         "mcp" => run(&["--server", "--ca", "--token-file"], mcp::run),
@@ -574,6 +584,82 @@ fn export_unit(line: &str) -> Option<Option<Unit>> {
         return Some(None);
     }
     Some(Some(Unit::from_name(t.strip_prefix("t_")?)?))
+}
+
+/// A tag's metadata as `PUT /tags` takes it: a field left out stays as it is.
+#[derive(Debug, PartialEq, Serialize)]
+struct TagMetadata {
+    tag: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unit: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    labels: Option<std::collections::BTreeMap<String, String>>,
+}
+
+/// A tag metadata file: a line per tag, `tag<TAB>description<TAB>unit`, then a label per
+/// column, `key=value`; blank lines and lines starting with `#` skipped. An empty field, and
+/// labels when there are none, leave the tag's as they are; labels given replace its labels.
+/// An error naming the line on an empty tag, a label without `=`, or a tag listed twice.
+fn metadata_file(text: &str) -> Result<Vec<TagMetadata>> {
+    let mut out: Vec<TagMetadata> = vec![];
+    let mut seen = std::collections::HashSet::new();
+    for (i, line) in text.lines().enumerate() {
+        let line = line.trim_end_matches('\r');
+        if line.trim().is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let at = |m: String| format!("line {}: {m}", i + 1);
+        let mut fields = line.split('\t');
+        let tag = fields.next().unwrap_or_default().trim();
+        if tag.is_empty() || !seen.insert(tag.to_string()) {
+            return Err(at(format!("empty or repeated tag {tag:?}")).into());
+        }
+        let set = |f: Option<&str>| f.map(str::trim).filter(|f| !f.is_empty()).map(String::from);
+        let (description, unit) = (set(fields.next()), set(fields.next()));
+        let labels = fields
+            .map(|l| {
+                let (k, v) = l
+                    .split_once('=')
+                    .ok_or(at(format!("{l:?} is not key=value")))?;
+                Ok((k.trim().to_string(), v.trim().to_string()))
+            })
+            .collect::<Result<std::collections::BTreeMap<_, _>>>()?;
+        out.push(TagMetadata {
+            tag: tag.to_string(),
+            description,
+            unit,
+            labels: (!labels.is_empty()).then_some(labels),
+        });
+    }
+    Ok(out)
+}
+
+/// Loads a tag metadata file ([`metadata_file`]) into a server's catalog, after checking the
+/// whole file; tags not in the catalog are skipped and named.
+fn metadata(a: &Args, file: &str) -> Result<()> {
+    let text = fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
+    let lines = metadata_file(&text).map_err(|e| format!("{file}: {e}"))?;
+    let server = a.server()?;
+    let known: Vec<TagSettings> = serde_json::from_slice(&server.send("GET", "/tags", b"")?)?;
+    let known: std::collections::HashSet<String> = known.into_iter().map(|t| t.tag).collect();
+    let (mut set, mut skipped) = (0, vec![]);
+    for m in &lines {
+        if !known.contains(&m.tag) {
+            skipped.push(m.tag.as_str());
+            continue;
+        }
+        if m.description.is_some() || m.unit.is_some() || m.labels.is_some() {
+            server.send("PUT", "/tags", &serde_json::to_vec(m)?)?;
+            set += 1;
+        }
+    }
+    println!("{set} tags' metadata set");
+    if !skipped.is_empty() {
+        println!("not in the catalog, skipped: {}", skipped.join(", "));
+    }
+    Ok(())
 }
 
 /// Tag settings as `PUT /tags` takes them and `GET /tags` gives them.
@@ -1201,6 +1287,36 @@ fn cell(c: &dyn Array, row: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_metadata_file_reads_with_its_line_numbers() {
+        let m = metadata_file(
+            "# tag\tdescription\tunit\n\nplant/a\tFlow\tm3/h\tarea=1\tkind = pump\r\n\
+             plant/b\t\tdegC\nplant/c\n",
+        )
+        .unwrap();
+        let labels = [("area", "1"), ("kind", "pump")].map(|(k, v)| (k.into(), v.into()));
+        assert_eq!(
+            m[0],
+            TagMetadata {
+                tag: "plant/a".into(),
+                description: Some("Flow".into()),
+                unit: Some("m3/h".into()),
+                labels: Some(labels.into()),
+            }
+        );
+        assert_eq!(
+            (m[1].description.as_deref(), m[1].unit.as_deref()),
+            (None, Some("degC"))
+        );
+        assert_eq!(m[2].labels, None);
+        // A field left empty is not sent: it stays as it is.
+        let json = serde_json::to_string(&m[1]).unwrap();
+        assert_eq!(json, r#"{"tag":"plant/b","unit":"degC"}"#);
+        let e = metadata_file("a\tx\ty\nb\tx\ty\tarea\n").err().unwrap();
+        assert!(e.to_string().starts_with("line 2:"), "{e}");
+        assert!(metadata_file("a\nb\na\n").is_err());
+    }
 
     #[test]
     fn csv_fields_and_query_values_are_escaped() {

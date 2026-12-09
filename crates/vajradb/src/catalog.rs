@@ -2,8 +2,12 @@
 //!
 //! The catalog lives in one text file, `catalog.tsv`, one tag per line: the tag, its codec,
 //! `dev`, `step` and `max_gap`, separated by tabs (a line without `max_gap`, as written before
-//! it existed, means 0). It is readable and editable by hand, and rewritten
-//! whole and atomically (a synced temporary file, then a rename) on every change.
+//! it existed, means 0), then, only for a tag with [`Metadata`], its description, its unit and
+//! a column per label, `key=value`. A tag without metadata has the five columns 0.1 wrote, so a
+//! catalog without metadata is the same file it was. No field may hold a control character
+//! (tabs and line breaks are the separators), so nothing is escaped. The file is readable and
+//! editable by hand, and rewritten whole and atomically (a synced temporary file, then a
+//! rename) on every change.
 //!
 //! The directory's time unit, the one every timestamp in it is in, is in a file of its own,
 //! `time_unit`, holding its name (`s`, `ms`, `us` or `ns`) and a newline. It is written once,
@@ -130,6 +134,43 @@ impl Settings {
     }
 }
 
+/// What a tag measures, for people and agents looking for it; it does not change how the tag
+/// is stored. Empty fields are unset.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Metadata {
+    pub description: String,
+    /// The engineering unit of the values, such as `degC` or `m3/h`.
+    pub unit: String,
+    /// `key=value` labels, such as `area=1`.
+    pub labels: BTreeMap<String, String>,
+}
+
+impl Metadata {
+    /// Whether every field is unset.
+    pub fn is_empty(&self) -> bool {
+        self.description.is_empty() && self.unit.is_empty() && self.labels.is_empty()
+    }
+
+    /// An error unless the catalog file can hold this: no control characters anywhere, and
+    /// label keys not empty and without `=`.
+    pub fn check(&self) -> Result<()> {
+        let control = |s: &str| s.chars().any(char::is_control);
+        if control(&self.description) || control(&self.unit) {
+            return Err("a description or unit may not hold control characters".into());
+        }
+        for (k, v) in &self.labels {
+            if k.is_empty() || k.contains('=') || control(k) || control(v) {
+                return Err(format!(
+                    "not a valid label {k:?}={v:?}: the key must be non-empty and without '=', \
+                     and neither may hold control characters"
+                )
+                .into());
+            }
+        }
+        Ok(())
+    }
+}
+
 /// An error unless `tag` can be a tag name: not empty, at most 65,535 bytes (the write-ahead
 /// log's limit), and without control characters (the catalog file's separators).
 pub fn check_tag(tag: &str) -> Result<()> {
@@ -142,7 +183,7 @@ pub fn check_tag(tag: &str) -> Result<()> {
 /// The tags and their settings, stored in a directory.
 pub struct Catalog {
     path: PathBuf,
-    tags: BTreeMap<String, Settings>,
+    tags: BTreeMap<String, (Settings, Metadata)>,
     unit: Unit,
 }
 
@@ -200,16 +241,31 @@ impl Catalog {
             }
             let bad = || {
                 format!(
-                    "{}:{}: expected tag, codec, dev, step[, max_gap]",
+                    "{}:{}: expected tag, codec, dev, step[, max_gap[, description, unit, \
+                     key=value...]]",
                     path.display(),
                     i + 1
                 )
             };
-            let (tag, codec, dev, step, max_gap) = match line.split('\t').collect::<Vec<_>>()[..] {
-                [tag, codec, dev, step] => (tag, codec, dev, step, "0"),
-                [tag, codec, dev, step, max_gap] => (tag, codec, dev, step, max_gap),
+            let fields: Vec<_> = line.split('\t').collect();
+            let (tag, codec, dev, step, max_gap, rest) = match fields[..] {
+                [tag, codec, dev, step] => (tag, codec, dev, step, "0", &[][..]),
+                [tag, codec, dev, step, max_gap, ref rest @ ..] => {
+                    (tag, codec, dev, step, max_gap, rest)
+                }
                 _ => return Err(bad().into()),
             };
+            let mut metadata = Metadata::default();
+            if let [description, rest @ ..] = rest {
+                metadata.description = description.to_string();
+                if let [unit, labels @ ..] = rest {
+                    metadata.unit = unit.to_string();
+                    for label in labels {
+                        let (k, v) = label.split_once('=').ok_or_else(bad)?;
+                        metadata.labels.insert(k.to_string(), v.to_string());
+                    }
+                }
+            }
             let settings = Settings {
                 codec: Codec::from_name(codec).ok_or_else(bad)?,
                 dev: dev.parse().map_err(|_| bad())?,
@@ -218,7 +274,8 @@ impl Catalog {
             };
             check_tag(tag)?;
             settings.check()?;
-            tags.insert(tag.to_string(), settings);
+            metadata.check()?;
+            tags.insert(tag.to_string(), (settings, metadata));
         }
         Ok(Catalog { path, tags, unit })
     }
@@ -230,20 +287,46 @@ impl Catalog {
 
     /// `tag`'s settings, if it is in the catalog.
     pub fn get(&self, tag: &str) -> Option<Settings> {
-        self.tags.get(tag).copied()
+        self.tags.get(tag).map(|e| e.0)
+    }
+
+    /// `tag`'s metadata, if it is in the catalog (empty if it has none).
+    pub fn metadata(&self, tag: &str) -> Option<&Metadata> {
+        self.tags.get(tag).map(|e| &e.1)
     }
 
     /// Every tag and its settings, by name.
     pub fn tags(&self) -> impl Iterator<Item = (&str, Settings)> {
-        self.tags.iter().map(|(t, s)| (t.as_str(), *s))
+        self.tags.iter().map(|(t, e)| (t.as_str(), e.0))
     }
 
-    /// Adds `tag` or changes its settings, and returns once the catalog is on disk. A tag
-    /// already being written keeps its old settings until its next seal.
+    /// Adds `tag` or changes its settings, keeping its metadata, and returns once the catalog
+    /// is on disk. A tag already being written keeps its old settings until its next seal.
     pub fn set(&mut self, tag: &str, settings: Settings) -> Result<()> {
+        self.define(tag, Some(settings), None)
+    }
+
+    /// Adds `tag` or changes it, and returns once the catalog is on disk: its settings if
+    /// `settings` is given (else they stay), its metadata if `metadata` is given (else it
+    /// stays; a new tag has none). An error, and nothing changed, for a tag not in the catalog
+    /// without `settings`, or settings or metadata the catalog refuses.
+    pub fn define(
+        &mut self,
+        tag: &str,
+        settings: Option<Settings>,
+        metadata: Option<Metadata>,
+    ) -> Result<()> {
         check_tag(tag)?;
+        let old = self.tags.get(tag).cloned();
+        let settings = match (settings, &old) {
+            (Some(s), _) => s,
+            (None, Some(old)) => old.0,
+            (None, None) => return Err(format!("no tag {tag:?}").into()),
+        };
         settings.check()?;
-        let old = self.tags.insert(tag.to_string(), settings);
+        let metadata = metadata.unwrap_or_else(|| old.clone().map(|e| e.1).unwrap_or_default());
+        metadata.check()?;
+        let old = self.tags.insert(tag.to_string(), (settings, metadata));
         if let Err(e) = self.save() {
             match old {
                 Some(old) => self.tags.insert(tag.to_string(), old),
@@ -272,10 +355,17 @@ impl Catalog {
     // append-only log if tags are added at a high rate.
     fn save(&self) -> Result<()> {
         let mut text = String::from("# tag\tcodec\tdev\tstep\tmax_gap\n");
-        for (tag, s) in &self.tags {
+        for (tag, (s, m)) in &self.tags {
             // f64's Display prints the shortest text that reads back as the same number.
             let (codec, dev, step, gap) = (s.codec.name(), s.dev, s.step, s.max_gap);
-            text += &format!("{tag}\t{codec}\t{dev}\t{step}\t{gap}\n");
+            text += &format!("{tag}\t{codec}\t{dev}\t{step}\t{gap}");
+            if !m.is_empty() {
+                text += &format!("\t{}\t{}", m.description, m.unit);
+                for (k, v) in &m.labels {
+                    text += &format!("\t{k}={v}");
+                }
+            }
+            text.push('\n');
         }
         write_atomic(&self.path, &text)
     }
@@ -393,7 +483,7 @@ mod tests {
         .unwrap();
         let err = Catalog::open(&dir).err().unwrap().to_string();
         assert!(
-            err.ends_with("catalog.tsv:2: expected tag, codec, dev, step[, max_gap]"),
+            err.contains("catalog.tsv:2: expected tag, codec, dev, step[, max_gap"),
             "{err}"
         );
         fs::remove_dir_all(&dir).unwrap();
@@ -438,6 +528,78 @@ mod tests {
         // A unit file that says nothing known is an error, not a guess.
         fs::write(dir.join("time_unit"), "minutes\n").unwrap();
         assert!(Catalog::open(&dir).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn metadata_survives_a_restart_and_leaves_settings_alone() {
+        let dir = temp_dir("metadata");
+        let mut c = Catalog::open(&dir).unwrap();
+        let s = Settings {
+            codec: Codec::Pla,
+            dev: 0.5,
+            step: 0.1,
+            max_gap: 0,
+        };
+        c.set("plant/area1/pump3/flow", s).unwrap();
+        c.set("bare", s).unwrap();
+        let m = Metadata {
+            description: "Pump 3 discharge flow, °C=no".into(),
+            unit: "m3/h".into(),
+            labels: [("area", "1"), ("kind", "pump"), ("empty", "")]
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .into(),
+        };
+        // Metadata alone: the settings stay.
+        c.define("plant/area1/pump3/flow", None, Some(m.clone()))
+            .unwrap();
+        // New settings alone: the metadata stays.
+        c.set("plant/area1/pump3/flow", Settings { dev: 1.0, ..s })
+            .unwrap();
+        // Only labels: the description and unit columns are there, empty.
+        let labels = Metadata {
+            labels: m.labels.clone(),
+            ..Default::default()
+        };
+        c.define("labels_only", Some(s), Some(labels.clone()))
+            .unwrap();
+        let c = Catalog::open(&dir).unwrap();
+        assert_eq!(c.metadata("plant/area1/pump3/flow"), Some(&m));
+        assert_eq!(c.get("plant/area1/pump3/flow").unwrap().dev, 1.0);
+        assert_eq!(c.metadata("labels_only"), Some(&labels));
+        assert_eq!(c.metadata("bare"), Some(&Metadata::default()));
+        assert_eq!(c.metadata("nope"), None);
+        // A tag without metadata keeps the five columns 0.1 wrote.
+        let text = fs::read_to_string(dir.join("catalog.tsv")).unwrap();
+        assert!(text.contains("\nbare\tpla\t0.5\t0.1\t0\n"), "{text}");
+        drop(c);
+        // Refused: metadata without a tag, and what the file cannot hold.
+        let mut c = Catalog::open(&dir).unwrap();
+        assert!(c.define("nope", None, Some(m.clone())).is_err());
+        for bad in [
+            Metadata {
+                description: "two\nlines".into(),
+                ..Default::default()
+            },
+            Metadata {
+                unit: "a\tb".into(),
+                ..Default::default()
+            },
+            Metadata {
+                labels: [("a=b".to_string(), "c".to_string())].into(),
+                ..Default::default()
+            },
+            Metadata {
+                labels: [(String::new(), "c".to_string())].into(),
+                ..Default::default()
+            },
+        ] {
+            assert!(
+                c.define("bare", None, Some(bad.clone())).is_err(),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(c.metadata("bare"), Some(&Metadata::default()));
         fs::remove_dir_all(&dir).unwrap();
     }
 

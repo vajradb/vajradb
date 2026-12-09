@@ -57,14 +57,17 @@ const USAGE: &str = "usage: vajradb-opcua --nodes FILE [--endpoint URL] [--serve
 On SIGHUP it rereads the node list. To list a server's variables: vajradb-opcua browse --help";
 
 const BROWSE_USAGE: &str = "usage: vajradb-opcua browse [--endpoint URL] [--root NODE] \
-[--depth N] [--max-nodes N]
+[--depth N] [--max-nodes N] [--metadata FILE]
 Prints the variables below NODE as a node list (`node id<TAB>tag`), the tag suggested from each
 variable's browse path. Variables the server says are not numbers or Booleans, and arrays, are
 left out.
   --endpoint   OPC UA server to browse (default: opc.tcp://127.0.0.1:4840/)
   --root       node to start from (default: i=85, the Objects folder)
   --depth      levels to go down at most (default: 10)
-  --max-nodes  nodes to visit at most, objects and variables (default: 100000)";
+  --max-nodes  nodes to visit at most, objects and variables (default: 100000)
+  --metadata   also write each variable's description and engineering unit, where the server
+               has them, to FILE as tag metadata (`tag<TAB>description<TAB>unit`), which
+               `vajradb-cli metadata FILE` loads into the server's catalog";
 
 /// The environment variable the server's token is read from when no file is given.
 const TOKEN_VAR: &str = "VAJRADB_TOKEN";
@@ -237,6 +240,7 @@ fn run_browse() -> Result<(), String> {
     let mut endpoint = "opc.tcp://127.0.0.1:4840/".to_string();
     let mut root = NodeId::objects_folder_id();
     let (mut depth, mut max) = (10, 100_000);
+    let mut metadata = None;
     let mut args = std::env::args().skip(2);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
@@ -251,6 +255,7 @@ fn run_browse() -> Result<(), String> {
             }
             "--depth" => depth = number(value()?)?,
             "--max-nodes" => max = number(value()?)?,
+            "--metadata" => metadata = Some(value()?),
             "-h" | "--help" => {
                 println!("{BROWSE_USAGE}");
                 std::process::exit(0);
@@ -268,9 +273,28 @@ fn run_browse() -> Result<(), String> {
         tokio::time::timeout(CONNECT, session.wait_for_connection())
             .await
             .map_err(|_| format!("--endpoint {endpoint}: no connection within {CONNECT:?}"))?;
-        let found = browse::browse(&session, &root, depth, max).await;
+        let found = async {
+            let (found, stopped) = browse::browse(&session, &root, depth, max).await?;
+            let about = match metadata {
+                Some(_) => browse::about(&session, &found).await?,
+                None => vec![],
+            };
+            Ok::<_, String>((found, stopped, about))
+        }
+        .await;
         let _ = tokio::time::timeout(GOODBYE, session.disconnect()).await;
-        let (found, stopped) = found?;
+        let (found, stopped, about) = found?;
+        if let Some(file) = &metadata {
+            let mut text = format!(
+                "# tag\tdescription\tunit: tag metadata from {endpoint}; load it with \
+                 vajradb-cli metadata\n"
+            );
+            for line in browse::metadata_lines(&found, &about) {
+                text += &line;
+                text.push('\n');
+            }
+            std::fs::write(file, text).map_err(|e| format!("--metadata {file}: {e}"))?;
+        }
         println!("# node id\ttag: the variables below {root} on {endpoint}");
         for line in browse::lines(&found) {
             println!("{line}");

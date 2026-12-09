@@ -1,6 +1,7 @@
 //! The HTTP/JSON API: routes, handlers and their errors. The endpoints are described in the
 //! user guide (docs/user/server.md).
 
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::sync::Arc;
 
@@ -12,7 +13,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use vajradb::archive::{self, Archive};
-use vajradb::catalog::{Codec, Settings, Unit};
+use vajradb::catalog::{Catalog, Codec, Metadata, Settings, Unit};
 use vajradb::codec::Point;
 use vajradb::query::{self, Series};
 use vajradb::snapshot::{Quality, Snapshot};
@@ -30,6 +31,7 @@ pub fn router(db: Arc<Db>, local: bool) -> Router {
     Router::new()
         .route_service("/mcp", crate::mcp::service(db.clone(), local))
         .route("/tags", get(tags).put(set_tag).delete(delete_tag))
+        .route("/browse", get(browse))
         .route("/points", post(write))
         .route("/snapshot", get(current))
         .route("/recorded", get(recorded))
@@ -81,17 +83,59 @@ async fn blocking<T: Send + 'static>(
         .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
 }
 
-/// A tag and its settings, as `PUT /tags` takes them and `GET /tags` gives them.
+/// A tag, its settings and its metadata, as `PUT /tags` takes them and `GET /tags` gives
+/// them. Taken: without `codec` the settings stay (and `dev`, `step` and `max_gap` are
+/// refused), else those three default to 0; a metadata field left out stays, one given
+/// replaces it (`""` or `{}` clears it). Given: every setting, and the metadata fields that
+/// are set.
 #[derive(Deserialize, Serialize)]
 pub(crate) struct TagSettings {
     pub(crate) tag: String,
-    pub(crate) codec: String,
-    #[serde(default)]
-    pub(crate) dev: f64,
-    #[serde(default)]
-    pub(crate) step: f64,
-    #[serde(default)]
-    pub(crate) max_gap: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) codec: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) dev: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) step: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) max_gap: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) description: Option<String>,
+    /// The engineering unit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) unit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) labels: Option<BTreeMap<String, String>>,
+}
+
+impl TagSettings {
+    /// `tag` as the catalog has it: its settings, and its metadata fields that are set.
+    pub(crate) fn of(tag: &str, s: Settings, m: &Metadata) -> TagSettings {
+        let set = |x: &str| (!x.is_empty()).then(|| x.to_string());
+        TagSettings {
+            tag: tag.to_string(),
+            codec: Some(s.codec.name().to_string()),
+            dev: Some(s.dev),
+            step: Some(s.step),
+            max_gap: Some(s.max_gap),
+            description: set(&m.description),
+            unit: set(&m.unit),
+            labels: (!m.labels.is_empty()).then(|| m.labels.clone()),
+        }
+    }
+}
+
+/// Every tag in `catalog` whose name starts with `prefix`, as [`TagSettings`], by name.
+pub(crate) fn tags_under<'a>(
+    catalog: &'a Catalog,
+    prefix: &'a str,
+) -> impl Iterator<Item = TagSettings> + 'a {
+    // ponytail: a scan of the catalog; a range over the sorted names if catalogs grow past
+    // hundreds of thousands of tags.
+    catalog
+        .tags()
+        .filter(move |(t, _)| t.starts_with(prefix))
+        .map(|(t, s)| TagSettings::of(t, s, catalog.metadata(t).unwrap()))
 }
 
 /// The header of `GET /tags` naming the unit of the server's timestamps (`s`, `ms`, `us` or
@@ -101,18 +145,7 @@ const UNIT_HEADER: &str = "vajradb-time-unit";
 async fn tags(State(db): State<Arc<Db>>) -> impl IntoResponse {
     let catalog = db.catalog.read().unwrap();
     let unit = [(UNIT_HEADER, catalog.unit().name())];
-    let tags = Json(
-        catalog
-            .tags()
-            .map(|(tag, s)| TagSettings {
-                tag: tag.to_string(),
-                codec: s.codec.name().to_string(),
-                dev: s.dev,
-                step: s.step,
-                max_gap: s.max_gap,
-            })
-            .collect::<Vec<_>>(),
-    );
+    let tags = Json(tags_under(&catalog, "").collect::<Vec<_>>());
     (unit, tags)
 }
 
@@ -133,21 +166,117 @@ async fn set_tag(
     .await
 }
 
-/// Defines `t.tag` or changes its settings, on disk before it returns; an error (and nothing
-/// changed) for a tag outside `tags` (403), an unknown codec or settings the catalog refuses.
-/// Blocks on disk I/O.
+/// Defines `t.tag` or changes its settings or metadata (see [`TagSettings`]), on disk before
+/// it returns; an error (and nothing changed) for a tag outside `tags` (403), a tag not in the
+/// catalog without `codec` (404), an unknown codec, or settings or metadata the catalog
+/// refuses. Blocks on disk I/O.
 pub(crate) fn define(db: &Db, tags: &Tags, t: &TagSettings) -> Answer<()> {
     (tags.check(std::iter::once(t.tag.as_str()))).map_err(forbidden)?;
-    let codec =
-        Codec::from_name(&t.codec).ok_or_else(|| bad_request(format!("no codec {:?}", t.codec)))?;
-    let settings = Settings {
-        codec,
-        dev: t.dev,
-        step: t.step,
-        max_gap: t.max_gap,
+    let settings = match &t.codec {
+        Some(name) => Some(Settings {
+            codec: Codec::from_name(name)
+                .ok_or_else(|| bad_request(format!("no codec {name:?}")))?,
+            dev: t.dev.unwrap_or(0.0),
+            step: t.step.unwrap_or(0.0),
+            max_gap: t.max_gap.unwrap_or(0),
+        }),
+        None if t.dev.is_some() || t.step.is_some() || t.max_gap.is_some() => {
+            return Err(bad_request("dev, step and max_gap are set with a codec"));
+        }
+        None => None,
     };
-    db.catalog.write().unwrap().set(&t.tag, settings)?;
+    let mut catalog = db.catalog.write().unwrap();
+    let old = catalog.metadata(&t.tag).cloned();
+    if settings.is_none() && old.is_none() {
+        let tag = &t.tag;
+        return Err(ApiError(
+            StatusCode::NOT_FOUND,
+            format!("no tag {tag:?}: give a codec to define it"),
+        ));
+    }
+    let metadata = (t.description.is_some() || t.unit.is_some() || t.labels.is_some()).then(|| {
+        let mut m = old.unwrap_or_default();
+        if let Some(d) = &t.description {
+            m.description = d.clone();
+        }
+        if let Some(u) = &t.unit {
+            m.unit = u.clone();
+        }
+        if let Some(l) = &t.labels {
+            m.labels = l.clone();
+        }
+        m
+    });
+    catalog.define(&t.tag, settings, metadata)?;
     Ok(())
+}
+
+#[derive(Deserialize)]
+struct BrowseQuery {
+    path: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn browse(State(db): State<Arc<Db>>, Query(q): Query<BrowseQuery>) -> Answer<Json<Browse>> {
+    if q.limit == Some(0) {
+        return Err(bad_request("limit must be at least 1"));
+    }
+    let path = q.path.unwrap_or_default();
+    Ok(Json(browse_of(&db.catalog.read().unwrap(), &path, q.limit)))
+}
+
+/// What is directly beneath a path: the paths one level down with how many tags each holds,
+/// then the tags; `truncated` if `limit` stopped it (paths count before tags).
+#[derive(Serialize)]
+pub(crate) struct Browse {
+    pub(crate) paths: Vec<Child>,
+    pub(crate) tags: Vec<TagSettings>,
+    pub(crate) truncated: bool,
+}
+
+/// A path beneath the one browsed, and the number of tags anywhere under it.
+#[derive(Serialize)]
+pub(crate) struct Child {
+    pub(crate) path: String,
+    pub(crate) tags: usize,
+}
+
+/// The paths and tags directly beneath `path` (tag names are paths separated by `/`; `""` is
+/// the root, and a trailing `/` is ignored), at most `limit` of them together.
+pub(crate) fn browse_of(catalog: &Catalog, path: &str, limit: Option<usize>) -> Browse {
+    let path = path.trim_end_matches('/');
+    let prefix = if path.is_empty() {
+        String::new()
+    } else {
+        format!("{path}/")
+    };
+    let mut paths: Vec<Child> = vec![];
+    let mut tags = vec![];
+    for t in tags_under(catalog, &prefix) {
+        match t.tag[prefix.len()..].split_once('/') {
+            Some((head, _)) => {
+                let child = format!("{prefix}{head}");
+                // Sorted by name, so a path's tags are next to each other.
+                match paths.last_mut() {
+                    Some(last) if last.path == child => last.tags += 1,
+                    _ => paths.push(Child {
+                        path: child,
+                        tags: 1,
+                    }),
+                }
+            }
+            None => tags.push(t),
+        }
+    }
+    let limit = limit.unwrap_or(usize::MAX);
+    let truncated = paths.len() + tags.len() > limit;
+    paths.truncate(limit);
+    tags.truncate(limit - paths.len());
+    Browse {
+        paths,
+        tags,
+        truncated,
+    }
 }
 
 async fn delete_tag(

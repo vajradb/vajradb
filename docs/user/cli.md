@@ -12,7 +12,7 @@ cargo run --release -p vajradb-cli -- COMMAND [OPTIONS]
 vajradb-cli export --server https://historian:8650 --ca cert.pem --token-file ops.token all.parquet
 ```
 
-`import` needs a `write` token, or `admin` with `--codec` (it defines the tag); `export` needs `read`; `mcp` needs the role its tools need. Run `vajradb-cli --help` for the full list of options.
+`import` needs a `write` token, or `admin` with `--codec` (it defines the tag); `metadata` needs `admin`; `export` needs `read`; `mcp` needs the role its tools need. Run `vajradb-cli --help` for the full list of options.
 
 ## import
 
@@ -79,6 +79,22 @@ The file's extension picks the format: `.parquet` (zstd-compressed) or `.csv` (w
 Any tool that reads Parquet or CSV can then use the data without knowing the archive's encoding (see [Data on disk](data-on-disk.md)). With `--dir` it reads the directory as the server would, so the file is the same either way; it refuses a directory a running server holds, so export through that server instead.
 
 Export reads each tag in pages of about 100,000 points (`--page N` to change it) and writes each page to the file as it goes, so a long history needs memory for a page, not for the whole export. From a server, a page is one `GET /recorded` answer with that many points as its `limit` (at most 1,000,000), the next one starting where the server says; from a stopped directory (`--dir`), the same query is read from the directory, opening only the archive files the page's time range needs. Either way, however the tag's density changes, no page holds more than that many points. Readings written to a running server during an export are in the file if their page is read after they arrive. If the export fails, the partial file is removed.
+
+## metadata
+
+```sh
+vajradb-cli metadata metadata.tsv
+```
+
+Sets tags' [metadata](tags.md#names-paths-and-metadata) on a server from a file, a line per tag: the tag, its description and its unit, separated by tabs, then optionally a label per column, `key=value`. Blank lines and lines starting with `#` are skipped. An empty field, and no labels, leave the tag's as they are; labels given replace its labels. [`vajradb-opcua browse --metadata`](opcua.md#browse-a-server-for-its-nodes) writes such a file.
+
+```text
+# tag	description	unit	labels...
+plant/area1/pump3/flow	Pump 3 discharge flow	m3/h	area=1	kind=pump
+plant/area1/TI-101		degC
+```
+
+The whole file is checked first: a line without a tag, a tag listed twice, or a label without `=` stops it, naming the line, before anything is sent. Tags not in the server's catalog are skipped and named; the others are set through `PUT /tags`, so it needs an `admin` token (limited to tags, it may set only those). It works through a server only.
 
 ## compact
 

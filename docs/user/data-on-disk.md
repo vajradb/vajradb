@@ -5,7 +5,7 @@ VajraDB keeps recent readings in a write-ahead log and seals them periodically i
 ```text
 data/
   lock                              held by the process that has the directory open
-  catalog.tsv                       tags and their settings
+  catalog.tsv                       tags, their settings and metadata
   time_unit                         the unit of every timestamp: s, ms, us or ns
   snapshot/wal                      recent readings, not yet sealed
   archive/<hash>.vortex             one file per seal, all tags
