@@ -1,0 +1,110 @@
+# Modbus connector
+
+`vajradb-modbus` polls Modbus devices, over Modbus TCP or Modbus RTU on a serial line, and sends their values to a [VajraDB server](server.md). Modbus has no quality codes: a value read is Good, and a device that does not answer turns its tags [Bad](quality.md) until it answers again. Run it next to the devices or the VajraDB server, as a service like the server itself.
+
+## Start it
+
+```sh
+cargo run --release -p vajradb-modbus -- --map map.tsv \
+  --server http://127.0.0.1:8650 --buffer /var/lib/vajradb-modbus
+```
+
+| Option | Default | |
+|---|---|---|
+| `--map` | (required) | The register map: the devices, and which registers to read for each tag (see [The register map](#the-register-map)) |
+| `--server` | `http://127.0.0.1:8650` | VajraDB server to send readings to, `http://` or `https://` |
+| `--server-ca` | the public CAs | PEM file of the CA certificates to trust for an `https://` server |
+| `--token-file` | the `VAJRADB_TOKEN` variable | File holding the server's API token (`write` role), if the server [requires tokens](server.md#authentication-and-tls) |
+| `--timeout-ms` | `1000` | Longest a device may take to accept a connection or answer a read, in milliseconds |
+| `--buffer` | `vajradb-modbus-buffer` | Directory of the on-disk buffer (see [Delivery](#delivery)); give each connector its own |
+| `--buffer-mb` | `1024` | Largest the buffer grows while the VajraDB server is unreachable, in megabytes |
+| `--batch-size` | `1000` | Readings in one request to the VajraDB server |
+| `--batch-ms` | `1000` | Longest a reading waits before it is sent, in milliseconds |
+
+It prints `polling N tags on M devices` once it has read the map, and logs to standard error each device that stops answering and answers again, and each read a device refuses. On SIGTERM or Ctrl-C it stops cleanly and exits 0 (see [Delivery](#delivery)).
+
+To the VajraDB server it connects as the other connectors do: over HTTPS with a token when the server requires them (see [Authentication and TLS](server.md#authentication-and-tls)). Modbus itself has no login or encryption: keep the devices on a trusted network.
+
+### As a systemd service
+
+See [Install](install.md#as-systemd-services) for the unit file. `systemctl stop` sends SIGTERM; `systemctl reload` sends SIGHUP, which [rereads the map](#change-the-map-while-it-runs). For a serial line, the `vajradb` user needs to be allowed to open it: on most distributions, add it to the `dialout` group.
+
+## The register map
+
+The register map is a text file, one device or tag per line, the fields separated by tabs. Blank lines and lines starting with `#` are skipped. A device line starts with `device`:
+
+```text
+# device	name	link	unit id	poll every (ms)
+device	boiler	tcp:10.0.0.5	1	1000
+device	meter	rtu:/dev/ttyUSB0:19200:8E1	3	5000
+
+# device	kind	address	type	[scale	[offset]]	tag
+boiler	holding	0	f32	plant/boiler/TI-101
+boiler	holding	2	f32-swap	plant/boiler/PI-102
+boiler	input	10	i16	0.1	plant/boiler/TI-103
+boiler	input	11	u16	0.01	-40	plant/boiler/TI-104
+boiler	coil	0	bool	plant/boiler/running
+meter	holding	100	u32	plant/meter/energy-wh
+```
+
+**Devices.** `device`, a name the tag lines use, the link, the unit id (0 to 255; also called the slave id) and how often to poll it, in milliseconds.
+
+| Link | |
+|---|---|
+| `tcp:HOST` or `tcp:HOST:PORT` | Modbus TCP, port 502 if left out; an IPv6 address in brackets (`tcp:[fd00::5]:502`) |
+| `rtu:PATH:BAUD` or `rtu:PATH:BAUD:FRAME` | Modbus RTU on serial port `PATH` (`/dev/ttyUSB0`, `/dev/ttyS1`, `COM3`) at `BAUD`; the frame is `8N1` (the default), `8E1`, `8O1` or `8N2`: 8 data bits, no, even or odd parity, 1 or 2 stop bits |
+
+Several devices may share a link: unit ids behind one TCP gateway, or several devices on one RS-485 line. A link has one connection, and its devices are polled one at a time.
+
+**Tags.** The device's name, the register kind, the address, the type, optionally a scale and an offset, and last the tag.
+
+- **Kind**: `coil` (read with function code 1), `discrete` (discrete input, 2), `holding` (holding register, 3) or `input` (input register, 4).
+- **Address**: the address on the wire, 0 to 65535, as the device's manual lists it in a protocol or 0-based column. Many manuals give references instead, 1-based and with the kind in front: holding register `40001` is `holding` address 0, input register `30011` is `input` address 10, coil `00001` is `coil` address 0.
+- **Type**: what the register or registers hold.
+
+  | Type | Registers | Value |
+  |---|---|---|
+  | `bool` | 1 | A coil or discrete input; on a register, 1 if it is not 0 |
+  | `u16`, `i16` | 1 | 16-bit integer, unsigned or signed (two's complement) |
+  | `u32`, `i32` | 2 | 32-bit integer, unsigned or signed |
+  | `f32` | 2 | 32-bit IEEE 754 float |
+
+  Coils and discrete inputs are always `bool`. A 32-bit value takes the register at its address and the next one. Modbus does not say which comes first: `u32`, `i32` and `f32` take the high word first (at the lower address), which most devices use; add `-swap` (`u32-swap`, `i32-swap`, `f32-swap`) for a device that puts the low word first. The bytes within each register are always high byte first, as Modbus sends them. For example, 21.5 as a float is `0x41AC0000`: with `f32` the device holds `0x41AC` at the address and `0x0000` after it; with `f32-swap`, `0x0000` then `0x41AC`.
+- **Scale and offset**: the value stored is the raw value times the scale plus the offset, so a temperature sent in tenths of a degree is `0.1`, and one sent as hundredths offset by 40 degrees is `0.01	-40`. Both default to no change (1 and 0).
+
+A device or tag listed twice, a tag naming a device not in the map, a coil that is not `bool`, or a 32-bit value at address 65535 is an error, naming the line, so the connector does not start.
+
+The connector never creates tags: a reading is stored only if its tag is in the server's [catalog](tags.md). Add the tags you want to keep, with their codec and error bound, before or while the connector runs; readings of other tags are skipped, as for the [MQTT connector](mqtt.md#tags).
+
+### How it reads
+
+Each poll reads a device's tags in as few requests as Modbus allows: tags of one kind whose registers touch or overlap share a request, up to 125 registers or 2000 coils or discrete inputs. Registers between two tags are not read (devices often refuse registers they do not have), so list neighbouring registers to read them together. Each poll of a device starts its interval after the last poll was due; if a poll takes longer than the interval, the polls it missed are skipped, not made up.
+
+### Change the map while it runs
+
+On SIGHUP (`kill -HUP <pid>`, or `systemctl reload vajradb-modbus`) the connector rereads its map. If it reads, the connector closes its connections and polls the new map from scratch: each device is connected to again, and a device that is still not answering gets one more Bad reading per tag. A map that cannot be read, or has a bad line, is refused with the reason (`line 3: ...`) and the connector keeps the map it had.
+
+## Values, times and quality
+
+- **Values.** Every poll stores each tag's value, whether it changed or not; the tag's [codec](tags.md) keeps only what its error bound needs. Booleans are stored as 1 and 0. A float that is not a number (NaN) or infinite is skipped: each such tag is logged once, and the skipped values are counted in the minute log line.
+- **Time.** A reading's time is when its poll started, to the millisecond: every tag of one poll has the same time. Modbus devices send no time of their own. The connector buffers milliseconds and sends them in the server's [time unit](server.md#time-unit).
+- **Quality.** A value read is Good (0). When a device does not answer (it refuses the connection, a read times out after `--timeout-ms`, or the line breaks), each of its tags gets one Bad reading, `BadCommunicationError` (`0x80050000`), at the time of that poll, not one per failed poll; the connector logs it once and tries again at each poll, connecting afresh. When the device answers, its tags are Good again from that poll. When a device answers a read with a Modbus exception (an address it does not have, say), the tags in that read get one Bad reading, `BadDeviceFailure` (`0x808B0000`), and the other tags of the device go on as before. A Bad reading's value is 0.
+
+## Delivery
+
+As for the other connectors:
+
+- **On disk first.** Each poll's readings go to the buffer on disk (`--buffer`), synced in groups, before they are sent.
+- **Sent in order.** A sender drains the buffer to the VajraDB server in batches, oldest first, and removes each batch once the server has stored it. When the server cannot be reached it retries, waiting up to 30 seconds between tries, while the buffer grows; polling goes on meanwhile.
+- **When the buffer is full** (`--buffer-mb`), new readings are dropped, not old ones: the connector logs `BUFFER FULL` once, counts what it drops, and logs again when there is room.
+- **A clean stop** (SIGTERM, Ctrl-C) stops polling, syncs the buffer and exits 0. What the VajraDB server has not taken stays in the buffer for the next start.
+- **At least once** to the VajraDB server: a batch may be sent twice, and the server keeps one copy.
+- **One connector per buffer.** The connector holds a lock on its buffer directory while it runs; a second one started on the same directory exits with an error naming it.
+- **While the connector is stopped nothing is read**: Modbus devices keep no history, so the trend shows a gap.
+
+## Not yet
+
+- Writing to devices.
+- A single bit of a register as a Boolean, 64-bit values, strings, and byte-swapped registers.
+- Modbus RTU over TCP (an RTU frame through a serial-to-Ethernet converter) and Modbus ASCII.
+- Running as a Windows service.

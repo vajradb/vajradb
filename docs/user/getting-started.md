@@ -61,7 +61,7 @@ From here:
 
 - [Running the server](server.md): the other queries (snapshot, plot values, time-weighted averages), tokens and HTTPS.
 - [SQL](sql.md): the same queries in SQL, from Python or a JDBC client such as DBeaver.
-- [MQTT connector](mqtt.md) and [OPC UA connector](opcua.md): readings from a broker or a PLC instead of `curl`.
+- [MQTT connector](mqtt.md), [OPC UA connector](opcua.md) and [Modbus connector](modbus.md): readings from a broker, a PLC or a field device instead of `curl`.
 - [Tags and compression](tags.md): choosing each tag's codec and error bound.
 
 ## Measure compression on your data

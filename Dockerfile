@@ -1,9 +1,10 @@
-# The historian server and the two connectors, each in a small image of its own: the server by
+# The historian server and the three connectors, each in a small image of its own: the server by
 # default, a connector with --target (docs/user/install.md, "Container images").
 #
 #   docker build -t vajradb .
 #   docker build --target mqtt -t vajradb-mqtt .
 #   docker build --target opcua -t vajradb-opcua .
+#   docker build --target modbus -t vajradb-modbus .
 #   docker run -p 8650:8650 -v vajradb-data:/data vajradb
 #
 # By default the programs are compiled here. Releases instead put in the binaries from their
@@ -11,10 +12,10 @@
 # architecture without emulation (that path has no RUN step):
 #
 #   docker buildx build --build-arg BINARY=prebuilt --build-context binaries=DIR \
-#     --platform linux/amd64,linux/arm64 [--target mqtt|opcua] .
+#     --platform linux/amd64,linux/arm64 [--target mqtt|opcua|modbus] .
 #
-# where DIR holds amd64/ and arm64/, each with vajradb-server, vajradb-mqtt, vajradb-opcua and
-# an empty data/ directory.
+# where DIR holds amd64/ and arm64/, each with vajradb-server, vajradb-mqtt, vajradb-opcua,
+# vajradb-modbus and an empty data/ directory.
 
 ARG BINARY=build
 
@@ -24,12 +25,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends libclang-dev \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY . .
-# ponytail: all three in one build, whichever image is asked for; the connectors share most
+# ponytail: all four in one build, whichever image is asked for; the connectors share most
 # of their dependencies with the server, so they add little to it.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
     cargo build --release --locked -p vajradb-server -p vajradb-mqtt -p vajradb-opcua \
-    && for p in vajradb-server vajradb-mqtt vajradb-opcua; do \
+    -p vajradb-modbus \
+    && for p in vajradb-server vajradb-mqtt vajradb-opcua vajradb-modbus; do \
          strip -o /$p target/release/$p; done
 # The volumes' mount point; owned by the programs' user below, so a new volume is too.
 RUN mkdir /data
@@ -63,6 +65,15 @@ COPY --from=binary /vajradb-opcua /usr/local/bin/vajradb-opcua
 COPY --from=binary --chown=65532:65532 /data /buffer
 VOLUME /buffer
 ENTRYPOINT ["/usr/local/bin/vajradb-opcua", "--buffer", "/buffer", "--nodes", "/config/nodes.tsv"]
+
+# The Modbus connector, its buffer in the volume /buffer, and its register map read from
+# /config/map.tsv: mount a directory there, so that an edited file is seen on SIGHUP (docker
+# kill -s HUP). Give it --server; a serial line needs the device passed in (--device).
+FROM base AS modbus
+COPY --from=binary /vajradb-modbus /usr/local/bin/vajradb-modbus
+COPY --from=binary --chown=65532:65532 /data /buffer
+VOLUME /buffer
+ENTRYPOINT ["/usr/local/bin/vajradb-modbus", "--buffer", "/buffer", "--map", "/config/map.tsv"]
 
 # The server, last so that it is what a build without --target makes.
 FROM base AS server

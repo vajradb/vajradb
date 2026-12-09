@@ -1,0 +1,533 @@
+//! Runs a Modbus TCP device in-process (tokio-modbus's server over a register table), a
+//! `vajradb-server` and the connector, and checks the server stores every data type and word
+//! order under the right tags, read in as few requests as Modbus allows; that a stopped device's
+//! tags turn Bad once and recover; that SIGHUP rereads the map and SIGTERM stops it cleanly;
+//! and that Modbus RTU works over a pseudo-terminal pair.
+//!
+//! The server binary must be built: `cargo test` at the workspace root builds it; alone, run
+//! `cargo build -p vajradb-server` first.
+#![cfg(unix)]
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde_json::{Value, json};
+use tokio_modbus::{ExceptionCode, Request, Response};
+
+/// A child process, killed when dropped so a failed test leaves none behind.
+struct Process(Child);
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Starts `program` and returns it with the first line it prints. The rest of its output is
+/// read and dropped, so it can keep printing.
+fn start(program: &Path, args: &[&str]) -> (Process, String) {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("{}: {e}", program.display()));
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    out.read_line(&mut line).unwrap();
+    std::thread::spawn(move || std::io::copy(&mut out, &mut std::io::sink()));
+    (Process(child), line.trim().to_string())
+}
+
+/// The API token the test server accepts (as admin), and the connector sends.
+const TOKEN: &str = "modbus-connector-test-token";
+
+/// Sends an HTTP request with `token`, if any, and returns the status and the body.
+fn http_as(token: Option<&str>, addr: &str, method: &str, path: &str, body: &str) -> (u16, String) {
+    let auth = token.map_or(String::new(), |t| format!("Authorization: Bearer {t}\r\n"));
+    let mut s = TcpStream::connect(addr).unwrap();
+    write!(
+        s,
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n\
+         {auth}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut answer = String::new();
+    s.read_to_string(&mut answer).unwrap();
+    let (head, body) = answer.split_once("\r\n\r\n").unwrap();
+    (head[9..12].parse().unwrap(), body.to_string())
+}
+
+/// The points stored for `tag` in the 10 minutes from `t0`, as (t, v, q).
+fn recorded(addr: &str, tag: &str, t0: i64) -> Vec<(i64, f64, u32)> {
+    let path = format!(
+        "/recorded?tag={}&start={t0}&end={}",
+        tag.replace('/', "%2F"),
+        t0 + 600_000
+    );
+    let (status, body) = http_as(Some(TOKEN), addr, "GET", &path, "");
+    if status != 200 {
+        return vec![];
+    }
+    let points: Vec<Value> = serde_json::from_str(&body).unwrap();
+    points
+        .iter()
+        .map(|p| {
+            let t = p["t"].as_i64().unwrap();
+            (t, p["v"].as_f64().unwrap(), p["q"].as_u64().unwrap() as u32)
+        })
+        .collect()
+}
+
+fn free_port() -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    l.local_addr().unwrap().port()
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+
+/// The connector's and the server's binaries.
+fn binaries() -> (PathBuf, PathBuf) {
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_vajradb-modbus"));
+    let server = bin.with_file_name("vajradb-server");
+    assert!(
+        server.exists(),
+        "build the server first: cargo build -p vajradb-server"
+    );
+    (bin, server)
+}
+
+const GOOD: u32 = 0;
+const BAD_NO_ANSWER: u32 = 0x8005_0000;
+const BAD_EXCEPTION: u32 = 0x808B_0000;
+
+/// A device's four tables (100 entries each; reads past them get IllegalDataAddress), and
+/// every read it was sent, as (function code, address, count).
+#[derive(Default)]
+struct Table {
+    coils: Vec<bool>,
+    discretes: Vec<bool>,
+    inputs: Vec<u16>,
+    holding: Vec<u16>,
+    reads: Vec<(u8, u16, u16)>,
+}
+
+#[derive(Clone)]
+struct Device(Arc<Mutex<Table>>);
+
+fn slice<T: Clone>(v: &[T], at: u16, n: u16) -> Result<Vec<T>, ExceptionCode> {
+    let (at, n) = (usize::from(at), usize::from(n));
+    v.get(at..at + n)
+        .map(<[T]>::to_vec)
+        .ok_or(ExceptionCode::IllegalDataAddress)
+}
+
+impl tokio_modbus::server::Service for Device {
+    type Request = Request<'static>;
+    type Response = Response;
+    type Exception = ExceptionCode;
+    type Future = std::future::Ready<Result<Response, ExceptionCode>>;
+
+    fn call(&self, req: Request<'static>) -> Self::Future {
+        let mut t = self.0.lock().unwrap();
+        let answer = match req {
+            Request::ReadCoils(a, n) => {
+                t.reads.push((1, a, n));
+                slice(&t.coils, a, n).map(Response::ReadCoils)
+            }
+            Request::ReadDiscreteInputs(a, n) => {
+                t.reads.push((2, a, n));
+                slice(&t.discretes, a, n).map(Response::ReadDiscreteInputs)
+            }
+            Request::ReadHoldingRegisters(a, n) => {
+                t.reads.push((3, a, n));
+                slice(&t.holding, a, n).map(Response::ReadHoldingRegisters)
+            }
+            Request::ReadInputRegisters(a, n) => {
+                t.reads.push((4, a, n));
+                slice(&t.inputs, a, n).map(Response::ReadInputRegisters)
+            }
+            _ => Err(ExceptionCode::IllegalFunction),
+        };
+        std::future::ready(answer)
+    }
+}
+
+impl Device {
+    /// A device with the values the map in [`MAP`] reads.
+    fn new() -> Device {
+        let mut t = Table {
+            coils: vec![false; 100],
+            discretes: vec![false; 100],
+            inputs: vec![0; 100],
+            holding: vec![0; 100],
+            reads: vec![],
+        };
+        t.coils[0] = true;
+        t.discretes[3] = true;
+        t.inputs[0] = 60000;
+        t.inputs[1] = (-300i16) as u16;
+        let words = |v: u32| [(v >> 16) as u16, v as u16];
+        let mut put = |at: usize, v: u32| {
+            let [hi, lo] = words(v);
+            t.holding[at..at + 4].copy_from_slice(&[hi, lo, lo, hi]);
+        };
+        put(10, 4_000_000_000);
+        put(14, (-70_000i32) as u32);
+        put(18, 21.5f32.to_bits());
+        put(22, (-1.25f32).to_bits());
+        t.holding[26] = 655;
+        t.holding[27] = 7;
+        t.holding[28] = 42;
+        Device(Arc::new(Mutex::new(t)))
+    }
+}
+
+/// The map's tag lines (device `plc`), and what each stores; `m/refused` is beyond the
+/// device's table and `m/unknown` is not in the catalog.
+const MAP: &str = "\
+plc\tcoil\t0\tbool\tm/coil
+plc\tdiscrete\t3\tbool\tm/discrete
+plc\tinput\t0\tu16\tm/u16
+plc\tinput\t1\ti16\tm/i16
+plc\tholding\t10\tu32\tm/u32
+plc\tholding\t12\tu32-swap\tm/u32-swap
+plc\tholding\t14\ti32\tm/i32
+plc\tholding\t16\ti32-swap\tm/i32-swap
+plc\tholding\t18\tf32\tm/f32
+plc\tholding\t20\tf32-swap\tm/f32-swap
+plc\tholding\t22\tf32\tm/f32-negative
+plc\tholding\t24\tf32-swap\tm/f32-negative-swap
+plc\tholding\t26\tu16\t0.1\t-40\tm/scaled
+plc\tholding\t27\tbool\tm/register-bool
+plc\tholding\t28\tu16\tm/unknown
+plc\tholding\t200\tu16\tm/refused
+";
+
+const VALUES: [(&str, f64); 15] = [
+    ("m/coil", 1.0),
+    ("m/discrete", 1.0),
+    ("m/u16", 60000.0),
+    ("m/i16", -300.0),
+    ("m/u32", 4e9),
+    ("m/u32-swap", 4e9),
+    ("m/i32", -70000.0),
+    ("m/i32-swap", -70000.0),
+    ("m/f32", 21.5),
+    ("m/f32-swap", 21.5),
+    ("m/f32-negative", -1.25),
+    ("m/f32-negative-swap", -1.25),
+    ("m/scaled", 25.5),
+    ("m/register-bool", 1.0),
+    ("m/refused", 0.0),
+];
+
+/// A Modbus TCP device on `127.0.0.1:port`, serving `device` on a thread of its own until
+/// dropped; dropping it closes its connections.
+struct TcpDevice {
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl TcpDevice {
+    fn start(port: u16, device: Device) -> TcpDevice {
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+                    .await
+                    .unwrap();
+                let server = tokio_modbus::server::tcp::Server::new(listener);
+                let on_connected = |stream, addr| {
+                    let device = device.clone();
+                    async move {
+                        tokio_modbus::server::tcp::accept_tcp_connection(stream, addr, |_| {
+                            Ok(Some(device.clone()))
+                        })
+                    }
+                };
+                let stopped = async move {
+                    let _ = stopped.await;
+                };
+                server
+                    .serve_until(&on_connected, |_| {}, stopped)
+                    .await
+                    .unwrap();
+            });
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while TcpStream::connect(("127.0.0.1", port)).is_err() {
+            assert!(Instant::now() < deadline, "the Modbus device did not start");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        TcpDevice {
+            stop: Some(stop),
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for TcpDevice {
+    fn drop(&mut self) {
+        let _ = self.stop.take().unwrap().send(());
+        let _ = self.thread.take().unwrap().join();
+    }
+}
+
+/// A `vajradb-server` requiring a token, with lossless tags for every tag in [`VALUES`] and
+/// `m/added`, and a map file, in fresh directories named after `name`.
+struct Setup {
+    addr: String,
+    dir: PathBuf,
+    map: PathBuf,
+}
+
+impl Setup {
+    fn new(name: &str) -> (Setup, Process) {
+        let dir =
+            std::env::temp_dir().join(format!("vajradb-modbus-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let s = Setup {
+            addr: format!("127.0.0.1:{}", free_port()),
+            map: dir.join("map.tsv"),
+            dir,
+        };
+        let hash = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, TOKEN.as_bytes());
+        let hex: String = hash.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        let tokens = s.dir.join("tokens");
+        std::fs::write(&tokens, format!("{hex} admin test\n")).unwrap();
+        std::fs::write(s.dir.join("token"), TOKEN).unwrap();
+        let data = s.dir.join("data");
+        let args = [
+            "--dir",
+            data.to_str().unwrap(),
+            "--listen",
+            &s.addr,
+            "--tokens",
+            tokens.to_str().unwrap(),
+        ];
+        let (server, line) = start(&binaries().1, &args);
+        assert_eq!(line, format!("listening on {}", s.addr));
+        let tags = VALUES.iter().map(|(t, _)| *t).chain(["m/added"]);
+        for tag in tags {
+            let settings = json!({"tag": tag, "codec": "lossless"}).to_string();
+            let put = http_as(Some(TOKEN), &s.addr, "PUT", "/tags", &settings);
+            assert_eq!(put.0, 204);
+        }
+        (s, server)
+    }
+
+    /// Writes the map: device `plc` on `link`, polled every 100 ms, and `tags`.
+    fn write_map(&self, link: &str, tags: &str) {
+        let text = format!("# device\tname\tlink\tunit\tms\ndevice\tplc\t{link}\t1\t100\n{tags}");
+        std::fs::write(&self.map, text).unwrap();
+    }
+
+    /// Starts the connector and checks the line it prints first.
+    fn connector(&self, first: &str) -> Process {
+        let server = format!("http://{}", self.addr);
+        let token = self.dir.join("token");
+        let buffer = self.dir.join("buffer");
+        let args = [
+            "--token-file",
+            token.to_str().unwrap(),
+            "--server",
+            &server,
+            "--map",
+            self.map.to_str().unwrap(),
+            "--buffer",
+            buffer.to_str().unwrap(),
+            "--timeout-ms",
+            "200",
+            "--batch-ms",
+            "50",
+        ];
+        let (p, line) = start(&binaries().0, &args);
+        assert_eq!(line, first);
+        p
+    }
+
+    /// Waits until `tag` has a point from `t0` on that `want` accepts, at most 30 seconds, and
+    /// returns the points up to it; panics if none comes.
+    fn until(
+        &self,
+        tag: &str,
+        t0: i64,
+        want: impl Fn(&(i64, f64, u32)) -> bool,
+    ) -> Vec<(i64, f64, u32)> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let got = recorded(&self.addr, tag, t0);
+            if let Some(i) = got.iter().position(&want) {
+                return got[..=i].to_vec();
+            }
+            assert!(Instant::now() < deadline, "{tag}: got {got:?}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+/// Sends `signal` (`HUP`, `TERM`) to `p`.
+fn signal(p: &Process, signal: &str) {
+    let pid = p.0.id().to_string();
+    let sent = Command::new("kill")
+        .args([&format!("-{signal}"), &pid])
+        .status();
+    assert!(sent.unwrap().success());
+}
+
+/// Checks every tag in [`VALUES`] gets its value, Good, at a poll time from `t0` on (and
+/// `m/refused` one Bad reading).
+fn check_values(s: &Setup, t0: i64) {
+    for (tag, v) in VALUES {
+        let points = s.until(tag, t0, |_| true);
+        let (t, got, q) = points[0];
+        assert!(t >= t0 && t <= now_ms(), "{tag}: time {t}");
+        if tag == "m/refused" {
+            assert_eq!((got, q), (0.0, BAD_EXCEPTION), "{tag}");
+        } else {
+            assert!((got - v).abs() < 1e-9, "{tag}: {got} is not {v}");
+            assert_eq!(q, GOOD, "{tag}");
+        }
+    }
+}
+
+#[test]
+fn every_type_and_word_order_is_stored_under_its_tag() {
+    let (s, _server) = Setup::new("types");
+    let port = free_port();
+    let device = Device::new();
+    let _tcp = TcpDevice::start(port, device.clone());
+    s.write_map(&format!("tcp:127.0.0.1:{port}"), MAP);
+    let t0 = now_ms();
+    let _connector = s.connector("polling 16 tags on 1 devices");
+    check_values(&s, t0);
+    // Polled every 100 ms: more readings come, and the refused register stays one Bad reading.
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(recorded(&s.addr, "m/u16", t0).len() >= 3);
+    assert_eq!(recorded(&s.addr, "m/refused", t0).len(), 1);
+    assert_eq!(recorded(&s.addr, "m/unknown", t0), []);
+    // Neighbouring registers are read together: one read per run, the gaps never read.
+    let reads = device.0.lock().unwrap().reads.clone();
+    for read in [(1, 0, 1), (2, 3, 1), (4, 0, 2), (3, 10, 19), (3, 200, 1)] {
+        assert!(reads.contains(&read), "{read:?} not in {reads:?}");
+    }
+    let distinct: std::collections::HashSet<_> = reads.iter().collect();
+    assert_eq!(distinct.len(), 5, "{distinct:?}");
+    let _ = std::fs::remove_dir_all(&s.dir);
+}
+
+#[test]
+fn a_stopped_device_turns_bad_once_then_recovers() {
+    let (s, _server) = Setup::new("bad");
+    let port = free_port();
+    let tcp = TcpDevice::start(port, Device::new());
+    s.write_map(&format!("tcp:127.0.0.1:{port}"), MAP);
+    let t0 = now_ms();
+    let _connector = s.connector("polling 16 tags on 1 devices");
+    s.until("m/f32", t0, |p| p.2 == GOOD);
+    drop(tcp);
+    let stopped = now_ms();
+    for (tag, _) in VALUES {
+        let points = s.until(tag, t0, |p| p.2 == BAD_NO_ANSWER);
+        assert_eq!(points.last().unwrap().1, 0.0, "{tag}");
+    }
+    // A second of polls with no answer: still one Bad reading each.
+    std::thread::sleep(Duration::from_secs(1));
+    for (tag, _) in VALUES {
+        let points = recorded(&s.addr, tag, stopped);
+        let bad: Vec<_> = points.iter().filter(|p| p.2 == BAD_NO_ANSWER).collect();
+        assert_eq!(bad.len(), 1, "{tag}: {points:?}");
+    }
+    // Back on the same port: Good again, after the Bad reading.
+    let _tcp = TcpDevice::start(port, Device::new());
+    let points = s.until("m/f32", stopped, |p| p.2 == GOOD);
+    assert_eq!(points.last().unwrap().1, 21.5);
+    assert!(points.iter().any(|p| p.2 == BAD_NO_ANSWER));
+    // The refused register goes on being refused: Bad (an exception), not Good.
+    let refused = s.until("m/refused", stopped, |p| p.2 == BAD_EXCEPTION);
+    assert_eq!(refused.len(), 2, "{refused:?}");
+    let _ = std::fs::remove_dir_all(&s.dir);
+}
+
+#[test]
+fn sighup_rereads_the_map_and_sigterm_stops() {
+    let (s, _server) = Setup::new("reload");
+    let port = free_port();
+    let _tcp = TcpDevice::start(port, Device::new());
+    let link = format!("tcp:127.0.0.1:{port}");
+    s.write_map(&link, "plc\tinput\t0\tu16\tm/u16\n");
+    let t0 = now_ms();
+    let mut connector = s.connector("polling 1 tags on 1 devices");
+    s.until("m/u16", t0, |_| true);
+    // A tag added, one removed.
+    s.write_map(&link, "plc\tholding\t28\tu16\tm/added\n");
+    signal(&connector, "HUP");
+    let added = s.until("m/added", t0, |_| true);
+    assert_eq!((added[0].1, added[0].2), (42.0, GOOD));
+    std::thread::sleep(Duration::from_millis(300));
+    let removed = now_ms();
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(recorded(&s.addr, "m/u16", removed), []);
+    // A map that does not parse is refused; the one before is kept.
+    std::fs::write(&s.map, "plc\tholding\t28\tu99\tm/added\n").unwrap();
+    signal(&connector, "HUP");
+    std::thread::sleep(Duration::from_millis(300));
+    let kept = now_ms();
+    s.until("m/added", kept, |_| true);
+    // SIGTERM: exits 0 soon.
+    signal(&connector, "TERM");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = connector.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "still running");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(status.success(), "{status}");
+    let _ = std::fs::remove_dir_all(&s.dir);
+}
+
+#[test]
+fn rtu_over_a_serial_line() {
+    use tokio_serial::SerialPort;
+    let (s, _server) = Setup::new("rtu");
+    // A pseudo-terminal pair: the device serves the master end; the connector opens the
+    // other end by its path, as it would a serial port.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (master, slave) = rt
+        .block_on(async { tokio_serial::SerialStream::pair() })
+        .unwrap();
+    let path = slave.name().unwrap();
+    let device = Device::new();
+    let serving = device.clone();
+    std::thread::spawn(move || {
+        rt.block_on(tokio_modbus::server::rtu::Server::new(master).serve_forever(serving))
+    });
+    s.write_map(&format!("rtu:{path}:19200:8E1"), MAP);
+    let t0 = now_ms();
+    let _connector = s.connector("polling 16 tags on 1 devices");
+    check_values(&s, t0);
+    // Kept open until here: with no end open, the master end reads as hung up.
+    drop(slave);
+    let _ = std::fs::remove_dir_all(&s.dir);
+}

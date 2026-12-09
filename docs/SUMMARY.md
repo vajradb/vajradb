@@ -11,6 +11,7 @@
 - [AI agents (MCP)](user/mcp.md)
 - [MQTT connector](user/mqtt.md)
 - [OPC UA connector](user/opcua.md)
+- [Modbus connector](user/modbus.md)
 - [The command-line tool](user/cli.md)
 - [Tags and compression](user/tags.md)
 - [Quality codes](user/quality.md)
