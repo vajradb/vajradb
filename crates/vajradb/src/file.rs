@@ -13,7 +13,7 @@
 use std::fs::File;
 use std::io::Write;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use arrow_array::{Array, Float64Array, Int64Array, RecordBatch, RecordBatchReader, StructArray};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
@@ -31,7 +31,7 @@ use vortex::arrow::{ArrowSessionExt, ExecuteArrowExt};
 use vortex::compressor::BtrBlocksCompressorBuilder;
 use vortex::file::{OpenOptionsSessionExt, WriteOptionsSessionExt, WriteStrategyBuilder};
 use vortex::io::runtime::BlockingRuntime;
-use vortex::io::runtime::single::SingleThreadRuntime;
+use vortex::io::runtime::current::CurrentThreadRuntime;
 use vortex::io::session::RuntimeSessionExt;
 use vortex::session::VortexSession;
 
@@ -285,34 +285,32 @@ pub fn read_parquet_batches(
 /// The batch as a Vortex file, with Vortex's compact preset (Pco for numbers, zstd for binary):
 /// several times smaller than the default preset on VajraDB's data, at some cost in decode speed.
 pub fn write_vortex(batch: &RecordBatch) -> Result<Vec<u8>> {
-    let runtime = SingleThreadRuntime::default();
-    let session = vortex_session(&runtime);
+    let (runtime, session) = vortex();
     let array = session
         .arrow()
         .from_arrow_record_batch(batch.clone(), &batch.schema())?;
     let mut bytes = Vec::new();
-    let compact = BtrBlocksCompressorBuilder::from_session(&session).with_compact();
+    let compact = BtrBlocksCompressorBuilder::from_session(session).with_compact();
     session
         .write_options()
         .with_strategy(
-            WriteStrategyBuilder::from_session(&session)
+            WriteStrategyBuilder::from_session(session)
                 .with_btrblocks_builder(compact)
                 .build(),
         )
-        .blocking(&runtime)
+        .blocking(runtime)
         .write(&mut bytes, array.to_array_iterator())?;
     Ok(bytes)
 }
 
 /// The batch in a Vortex file made by [`write_vortex`].
 pub fn read_vortex(bytes: Vec<u8>) -> Result<RecordBatch> {
-    let runtime = SingleThreadRuntime::default();
-    let session = vortex_session(&runtime);
+    let (runtime, session) = vortex();
     let array = session
         .open_options()
         .open_buffer(bytes)?
         .scan()?
-        .into_array_iter(&runtime)?
+        .into_array_iter(runtime)?
         .read_all()?;
     let arrow = array.execute_arrow(None, &mut session.create_execution_ctx())?;
     let st = arrow
@@ -324,8 +322,7 @@ pub fn read_vortex(bytes: Vec<u8>) -> Result<RecordBatch> {
 
 /// Rows `offset..offset + count` of a Vortex file made by [`write_vortex`].
 fn read_vortex_rows(path: &Path, offset: usize, count: usize) -> Result<RecordBatch> {
-    let runtime = SingleThreadRuntime::default();
-    let session = vortex_session(&runtime);
+    let (runtime, session) = vortex();
     let file = runtime.block_on(session.open_options().open_path(path))?;
     let rows = file.row_count();
     let start = (offset as u64).min(rows);
@@ -333,7 +330,7 @@ fn read_vortex_rows(path: &Path, offset: usize, count: usize) -> Result<RecordBa
     let array = file
         .scan()?
         .with_row_range(start..end)
-        .into_array_iter(&runtime)?
+        .into_array_iter(runtime)?
         .read_all()?;
     let arrow = array.execute_arrow(None, &mut session.create_execution_ctx())?;
     let st = arrow
@@ -343,10 +340,17 @@ fn read_vortex_rows(path: &Path, offset: usize, count: usize) -> Result<RecordBa
     Ok(RecordBatch::from(st.clone()))
 }
 
-/// A Vortex session whose work runs on `runtime`, on the calling thread: no async runtime needed.
-// ponytail: a session per call; keep one per process if file I/O becomes hot.
-fn vortex_session(runtime: &SingleThreadRuntime) -> VortexSession {
-    VortexSession::default().with_handle(runtime.handle())
+/// The process's Vortex runtime and a session whose work runs on it, made on first use. The
+/// runtime does work only on threads blocked on it, so no async runtime is needed, and any
+/// thread may drive it. Making a session registers every encoding and takes about 0.8 ms,
+/// longer than reading a block from a small file, so there is one, not one per read.
+fn vortex() -> &'static (CurrentThreadRuntime, VortexSession) {
+    static VORTEX: OnceLock<(CurrentThreadRuntime, VortexSession)> = OnceLock::new();
+    VORTEX.get_or_init(|| {
+        let runtime = CurrentThreadRuntime::new();
+        let session = VortexSession::default().with_handle(runtime.handle());
+        (runtime, session)
+    })
 }
 
 #[cfg(test)]
@@ -483,6 +487,31 @@ mod tests {
                 );
             }
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn reads_and_writes_from_several_threads_at_once() {
+        let dir = std::env::temp_dir().join(format!("vajradb-file-threads-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let points: Vec<Point> = (0..20_000).map(|t| (t, (t % 977) as f64 * 0.5)).collect();
+        let batch = to_batch(&points, 0.5);
+        std::thread::scope(|scope| {
+            for k in 0..4 {
+                let (dir, points, batch) = (&dir, &points, &batch);
+                scope.spawn(move || {
+                    for format in Format::ALL {
+                        let path = dir.join(format!("{k}.{}", format.extension()));
+                        std::fs::write(&path, format.write(batch).unwrap()).unwrap();
+                        for (offset, count) in [(0, 20_000), (k * 3_000, 7_000)] {
+                            let rows = format.read_rows(&path, offset, count).unwrap();
+                            let end = (offset + count).min(20_000);
+                            assert_eq!(from_batch(&rows, 0.5).unwrap(), points[offset..end]);
+                        }
+                    }
+                });
+            }
+        });
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -13,6 +13,7 @@ Every notable change to VajraDB is listed here. The format follows [Keep a Chang
 
 ### Changed
 
+- **Faster reads from Vortex archives**: a query that reads several archive files no longer spends about a millisecond per file setting up the Vortex reader; a day sealed hourly plots in about 3 ms instead of 25, and opening a data directory reads its summary files as much faster.
 - `vajradb-opcua` asks for refused nodes at once when the connection to the OPC UA server comes back, and the waits between tries start again from 5 seconds, instead of going on from up to a minute.
 
 ### Fixed
