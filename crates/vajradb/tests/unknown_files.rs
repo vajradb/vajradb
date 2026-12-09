@@ -1,7 +1,7 @@
 //! Files and folders the data directory's owner did not write are left alone
 //! (docs/user/data-on-disk.md): unknown names at the top level and in `archive/`, some shaped
 //! like the archive's own, survive opening, writing, sealing, late readings, a compaction, a
-//! deleted tag and reopening, and do not stop the directory from opening.
+//! deleted tag, a purge and reopening, and do not stop the directory from opening.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -108,6 +108,10 @@ fn unknown_files_are_left_alone() {
     assert_eq!(series.points.len(), 102);
     assert!(series.points.contains(&(55, 0.5)));
     assert!(dir.join("archive/empty").is_dir());
+    assert_eq!(planted(&dir), before);
+    // Purged: the deleted tag's history goes, the planted files stay.
+    assert_eq!(archive.purge(|_| Some(Codec::Lossless)).unwrap(), 1);
+    assert!(!dir.join("archive/deleted").exists());
     assert_eq!(planted(&dir), before);
     drop((catalog, archive, snapshot));
     assert_eq!(planted(&dir), before);

@@ -1,7 +1,7 @@
 //! Runs `vajradb-cli` against the server binary: imports CSV series, reads them back through
 //! the server, exports every tag and checks the export bit for bit; imports into and exports
 //! from a data directory offline, refused while a server holds it; compacts one offline;
-//! deletes a tag offline;
+//! deletes a tag offline and purges deleted tags' history, through a kill;
 //! inspects archive files; runs the benchmark on a CSV; makes tokens and
 //! imports and exports through a server that requires them, over HTTPS.
 //!
@@ -1670,5 +1670,81 @@ fn delete_offline_answers_as_a_delete_through_the_server() {
         want.0
     );
     assert_eq!(after_delete(&offline, &["TI-2"]), want);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn purge_removes_deleted_history_through_a_kill() {
+    let dir = temp_dir("purge");
+    let data = deletable(&dir, true);
+    let d = data.to_str().unwrap();
+    ok(&["delete", "--dir", d, "--tag", "TI-1"]);
+    let server = Server::start(&data);
+    let before: Vec<_> = ["TI-2", "TI-3"].map(|t| every_query(&server, t)).into();
+    server.stop();
+    let fixture = dir.join("fixture");
+    copy_dir(&data, &fixture);
+    // Killed at times from its start to past its end: every other tag answers the same.
+    let exe = env!("CARGO_BIN_EXE_vajradb-cli");
+    let mut killed = 0;
+    for ms in (0..200).step_by(10) {
+        let copy = dir.join(format!("kill{ms}"));
+        copy_dir(&fixture, &copy);
+        let mut child = Command::new(exe)
+            .args(["purge", "--dir", copy.to_str().unwrap()])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+        killed += child.try_wait().unwrap().is_none() as usize;
+        child.kill().unwrap(); // SIGKILL
+        child.wait().unwrap();
+        let server = Server::start(&copy);
+        for (tag, want) in ["TI-2", "TI-3"].iter().zip(&before) {
+            let got = every_query(&server, tag);
+            assert_eq!(got.0, want.0, "{tag}, killed after {ms} ms");
+            same_weighted(&got.1, &want.1);
+        }
+        assert!(!server.send("GET", "/tags", "").contains("TI-1"));
+        server.stop();
+        assert!(!copy.join("archive/compaction").exists());
+        std::fs::remove_dir_all(&copy).unwrap();
+    }
+    assert!(killed > 0, "never killed while running");
+
+    let text = ok(&["purge", "--dir", d]);
+    assert!(text.contains("purged 1 deletion"), "{text}");
+    assert!(!data.join("archive/deleted").exists());
+    // No file holds the deleted tag's blocks any more, hidden or not.
+    for e in std::fs::read_dir(data.join("archive")).unwrap() {
+        let path = e.unwrap().path();
+        let name = path.to_str().unwrap();
+        assert!(!name.contains(".late."), "{name}: late files are folded in");
+        if name.contains(".summary.") {
+            let text = ok(&["inspect", name]);
+            assert!(!text.contains("TI-1"), "{text}");
+        }
+    }
+    let text = ok(&["purge", "--dir", d]);
+    assert!(text.contains("nothing to purge"), "{text}");
+    // Defined again, the name starts empty; the other tags answer as before.
+    let (_, answers) = after_delete(&data, &["TI-2", "TI-3"]);
+    for ((got, want), tag) in answers.iter().zip(&before).zip(["TI-2", "TI-3"]) {
+        assert_eq!(got.0, want.0, "{tag}");
+        same_weighted(&got.1, &want.1);
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn purge_leaves_a_directory_from_0_1_as_it_is() {
+    let dir = temp_dir("purge-0.1");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../vajradb/tests/fixtures/data-0.1");
+    let data = dir.join("data");
+    copy_dir(&fixture, &data);
+    let before = contents(&data);
+    let text = ok(&["purge", "--dir", data.to_str().unwrap()]);
+    assert!(text.contains("nothing to purge"), "{text}");
+    assert_eq!(contents(&data), before);
     std::fs::remove_dir_all(&dir).unwrap();
 }

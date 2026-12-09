@@ -1,6 +1,6 @@
 # The command-line tool
 
-`vajradb-cli` does admin and offline work: importing CSV series, exporting tags as plain files, compacting a stopped data directory or deleting a tag in one, looking inside archive files, and measuring compression.
+`vajradb-cli` does admin and offline work: importing CSV series, exporting tags as plain files, compacting a stopped data directory, deleting a tag in one or purging deleted tags' history from it, looking inside archive files, and measuring compression.
 
 ```sh
 cargo run --release -p vajradb-cli -- COMMAND [OPTIONS]
@@ -114,6 +114,14 @@ vajradb-cli delete --dir data --tag plant/area1/TI-101
 ```
 
 Deletes a tag in a stopped data directory, exactly as [`DELETE /tags`](server.md#deleting-a-tag) does on a running server: it seals what the directory's snapshot holds, hides the tag's history in the archive, drops its current value, then removes it from the catalog. A server started on the directory afterwards answers as after a delete through the API, and defining the tag again starts it empty. A tag not in the catalog is an error naming it, and nothing changes. It takes the directory's lock, as `compact` does, and `--format vortex|parquet` picks the format of the file the seal writes.
+
+## purge
+
+```sh
+vajradb-cli purge --dir data
+```
+
+Removes deleted tags' history from a stopped data directory for good, to get the disk space back or to show the data is gone. A deletion only hides a tag's history (see [Deleting a tag](server.md#deleting-a-tag)); purge rewrites every archive file holding it without it, and removes the [deletion record](data-on-disk.md#deleted-tags) once it is all gone, then prints how many deletions it applied. It is a [compaction](#compact) too: it seals first and folds every late file into the data files, so the late files go as well. Every other tag answers exactly as before, while it runs and after; if it is stopped part way (killed, or the power fails), the next open of the directory finishes or undoes it, and running it again completes it. A name deleted, purged and defined again starts empty. A directory with nothing deleted (such as one from 0.1) is left exactly as it is, and it prints `nothing to purge`. It takes the directory's lock, as `compact` does, and `--format vortex|parquet` picks the format of the files it writes. There is no undo: back up the directory first if you might want the data.
 
 ## inspect
 

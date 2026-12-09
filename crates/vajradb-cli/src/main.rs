@@ -41,6 +41,7 @@ const USAGE: &str = "usage:
                      --metadata writes one)
   vajradb-cli compact --dir DIR [--format vortex|parquet]
   vajradb-cli delete --dir DIR --tag TAG [--format vortex|parquet]
+  vajradb-cli purge --dir DIR [--format vortex|parquet]
   vajradb-cli inspect FILE
   vajradb-cli bench [FILE]
   vajradb-cli token --role read|write|admin [--name NAME] OUT
@@ -61,7 +62,7 @@ const USAGE: &str = "usage:
             none)
   --batch   points per write (default 10000)
   --page    export: about how many points to read and write at a time (default 100000)
-  --format  file format of the archive files import --dir, compact or delete writes
+  --format  file format of the archive files import --dir, compact, delete or purge writes
             (default: vortex)
   --unit    import: the unit of the file's times, s, ms, us or ns (default: the unit an
             exported file names, else the server's or the directory's); they are converted to
@@ -126,6 +127,7 @@ fn main() -> ExitCode {
         ),
         "compact" => run(&["--dir", "--format"], compact),
         "delete" => run(&["--dir", "--tag", "--format"], delete),
+        "purge" => run(&["--dir", "--format"], purge),
         "token" => run(&["--role", "--name"], token),
         "mcp" => run(&["--server", "--ca", "--token-file"], mcp::run),
         "inspect" => run(&[], |a| match &a.files[..] {
@@ -962,6 +964,21 @@ fn delete(a: Args) -> Result<()> {
     d.snapshot.forget(tag)?;
     d.catalog.remove(tag)?;
     println!("deleted {tag}");
+    Ok(())
+}
+
+/// Purges deleted tags' history from a stopped data directory ([`Archive::purge`]): seals,
+/// so answers stay bit for bit, then rewrites the files holding it without it. A directory
+/// with no deletion record is left as it is, not even sealed.
+fn purge(a: Args) -> Result<()> {
+    let mut d = stopped(&a, "purge")?;
+    if d.archive.deletions()? == 0 {
+        println!("nothing to purge");
+        return Ok(());
+    }
+    d.snapshot.seal(|blocks| d.archive.write(blocks))?;
+    let n = d.archive.purge(|tag| d.catalog.get(tag).map(|s| s.codec))?;
+    println!("purged {n} deletion{}", if n == 1 { "" } else { "s" });
     Ok(())
 }
 

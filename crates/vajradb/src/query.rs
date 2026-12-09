@@ -842,7 +842,7 @@ mod tests {
                 }
                 let mut archive = Archive::open(&dir.join("archive"), format).unwrap();
                 let mut n = 0;
-                let result = archive.compact_with(&codec_of, &mut || {
+                let result = archive.compact_with(&codec_of, false, &mut || {
                     n += 1;
                     if Some(n) == stop {
                         return Err("crash".into());

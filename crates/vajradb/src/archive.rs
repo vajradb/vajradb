@@ -46,7 +46,8 @@
 //! files, separated by tabs), rewritten atomically. On open, the blocks the record names are
 //! moved under a name no tag can have ([`hidden`]), and a compaction that rewrites a file
 //! holding them writes them under that name, so they stay hidden after the record's file
-//! names are gone.
+//! names are gone. [`Archive::purge`] is a compaction that also rewrites every file holding
+//! hidden blocks, without them, and removes the record, all behind the same journal.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
@@ -470,7 +471,7 @@ impl Archive {
     /// points. A deleted tag's hidden blocks ([`Archive::delete`]) are compacted among
     /// themselves, without brackets, and stay hidden.
     pub fn compact(&mut self, codec: impl Fn(&str) -> Option<Codec>) -> Result<()> {
-        let result = self.compact_with(&codec, &mut || Ok(()));
+        let result = self.compact_with(&codec, false, &mut || Ok(()));
         if result.is_err()
             && let Ok(archive) = Archive::open(&self.dir, self.format)
         {
@@ -479,21 +480,49 @@ impl Archive {
         result
     }
 
-    /// [`Archive::compact`], calling `step` after each file written or removed; an error from
-    /// it stops the compaction there, as a crash would.
+    /// How many deletions ([`Archive::delete`]) the deletion record holds: 0 if there is
+    /// none, as in a data directory written before deletion existed.
+    pub fn deletions(&self) -> Result<usize> {
+        Ok(self.record()?.lines().count())
+    }
+
+    /// Removes deleted tags' history from disk: a compaction ([`Archive::compact`], with its
+    /// guarantees: every other tag answers as before, during a crash and after) that also
+    /// rewrites every data file holding a deleted tag's hidden blocks without them, drops
+    /// their late points, and removes the deletion record once all of that is on disk. A
+    /// file left with no block is removed. Returns how many deletions it applied; with no
+    /// deletion record it changes nothing and returns 0. A tag deleted, purged and written
+    /// again holds only what was written after. Errors as [`Archive::compact`] does.
+    pub fn purge(&mut self, codec: impl Fn(&str) -> Option<Codec>) -> Result<usize> {
+        let n = self.deletions()?;
+        if n == 0 {
+            return Ok(0);
+        }
+        let result = self.compact_with(&codec, true, &mut || Ok(()));
+        if result.is_err()
+            && let Ok(archive) = Archive::open(&self.dir, self.format)
+        {
+            *self = archive;
+        }
+        result.map(|()| n)
+    }
+
+    /// [`Archive::compact`], or with `purge` [`Archive::purge`], calling `step` after each
+    /// file written or removed; an error from it stops there, as a crash would.
     pub(crate) fn compact_with(
         &mut self,
         codec: &dyn Fn(&str) -> Option<Codec>,
+        purge: bool,
         step: &mut dyn FnMut() -> Result<()>,
     ) -> Result<()> {
-        if self.late.is_empty() {
+        if self.late.is_empty() && !purge {
             return Ok(());
         }
         // Per data file, per tag: its points there once the late points are merged in.
         let mut changed: HashMap<Option<String>, HashMap<String, Points>> = HashMap::new();
         let mut tags: Vec<&String> = self.late.keys().collect();
         tags.sort();
-        for tag in tags {
+        for tag in tags.into_iter().filter(|t| !(purge && t.starts_with('\0'))) {
             // A deleted tag's hidden blocks are merged exactly, read as they were stored.
             let (codec, hold) = match codec(tag) {
                 Some(c) => (c, c == Codec::Deadband),
@@ -546,6 +575,17 @@ impl Archive {
             }
         }
 
+        if purge {
+            // Every file holding hidden blocks is rewritten without them.
+            for (tag, files) in &self.index {
+                if tag.starts_with('\0') {
+                    for (f, _) in files {
+                        changed.entry(Some(f.clone())).or_default();
+                    }
+                }
+            }
+        }
+
         // The new data files: every tag of a changed file, its new points or its old ones.
         let mut by_file: HashMap<&str, Vec<&Summary>> = HashMap::new();
         for (f, s) in self.index.values().flatten() {
@@ -562,6 +602,7 @@ impl Archive {
                 .as_deref()
                 .map_or_else(Vec::new, |f| by_file[f].clone());
             summaries.sort_by_key(|s| s.offset);
+            summaries.retain(|s| !(purge && s.tag.starts_with('\0')));
             let mut done: HashSet<&str> = HashSet::new();
             for s in &summaries {
                 if !done.insert(&s.tag) {
@@ -593,9 +634,19 @@ impl Archive {
                 };
                 blocks.extend(runs_of(&tag, hold, 0.0, points, quality));
             }
+            if blocks.is_empty() {
+                continue; // a file of hidden blocks only, purged
+            }
             let name = format!("{:016x}.{}", hash(&blocks, 0), self.format.extension());
             new.push((name, blocks));
         }
+        // A file that comes out as it was, under its old name, is neither rewritten nor
+        // removed: listed as new, undoing the compaction after a crash would remove it.
+        let same: HashSet<String> = (new.iter().map(|(n, _)| n.clone()))
+            .filter(|n| old.contains(n))
+            .collect();
+        new.retain(|(n, _)| !same.contains(n));
+        old.retain(|f| !same.contains(f));
         let mut late: Vec<String> = self
             .late
             .values()
@@ -605,7 +656,9 @@ impl Archive {
         late.sort();
         late.dedup();
         old.extend(late);
-        old.retain(|f| !new.iter().any(|(n, _)| n == f));
+        if purge {
+            old.push(DELETED.to_string()); // removed last, once no hidden block is left
+        }
 
         // The journal, then the new files, then the old ones removed: see `finish_compaction`.
         let mut journal = String::new();
@@ -632,8 +685,10 @@ impl Archive {
         }
         self.sync_dir()?;
         for f in &old {
-            remove(&self.dir.join(summary_name(f)?))?;
-            step()?;
+            if f != DELETED {
+                remove(&self.dir.join(summary_name(f)?))?;
+                step()?;
+            }
             remove(&self.dir.join(f))?;
             step()?;
         }
@@ -642,9 +697,11 @@ impl Archive {
         step()?;
 
         self.late.clear();
-        // A rewritten file can come out as it was, under its old name: indexed once.
+        if purge {
+            self.index.retain(|tag, _| !tag.starts_with('\0'));
+        }
         for files in self.index.values_mut() {
-            files.retain(|(f, _)| !old.contains(f) && !added.iter().any(|(n, _)| n == f));
+            files.retain(|(f, _)| !old.contains(f));
         }
         for (name, summaries) in added {
             self.add(&name, summaries);
@@ -654,9 +711,10 @@ impl Archive {
 
     /// Finishes or undoes a compaction a crash stopped, as its journal says. The journal is
     /// written first and removed last; in between come the new data files, each with its
-    /// summary, then the old files' removal. If every new summary is on disk, the new files
-    /// are complete and the rest of the old files are removed; otherwise the new files are
-    /// removed and the old ones, all still there, stay.
+    /// summary, then the old files' removal (a purge's journal lists the deletion record
+    /// last among them). If every new summary is on disk, the new files are complete and the
+    /// rest of the old files are removed; otherwise the new files are removed and the old
+    /// ones, all still there, stay.
     fn finish_compaction(&self) -> Result<()> {
         let path = self.dir.join(JOURNAL);
         let journal = match fs::read_to_string(&path) {
@@ -677,7 +735,9 @@ impl Archive {
             done &= self.dir.join(summary_name(f)?).exists();
         }
         for f in if done { old } else { new } {
-            remove(&self.dir.join(summary_name(f)?))?;
+            if f != DELETED {
+                remove(&self.dir.join(summary_name(f)?))?;
+            }
             remove(&self.dir.join(f))?;
         }
         fs::remove_file(path)?;
@@ -1489,10 +1549,49 @@ mod tests {
                 .write(vec![block(100..200, false), block(50..51, true)])
                 .unwrap();
             archive.write(vec![block(200..300, false)]).unwrap();
-            archive.compact(|_| Some(Codec::Lossless)).unwrap();
             let want: Vec<Point> = (0..300)
                 .map(|t| (t, t as f64 + (t == 50) as i64 as f64))
                 .collect();
+            let read = |a: &Archive| {
+                let mut s = Series {
+                    points: a.read("exact").unwrap().0,
+                    quality: Vec::new(),
+                    hold: false,
+                };
+                let late = a.read_late("exact", 0, 300).unwrap();
+                s.quality = vec![GOOD; s.points.len()];
+                s.merge(late.0.into_iter().zip(late.1).collect(), false);
+                s.points
+            };
+            // Stopped after each file operation as by a crash, then reopened: the same.
+            let copy = dir.with_extension("copy");
+            for stop in 1.. {
+                let _ = fs::remove_dir_all(&copy);
+                fs::create_dir_all(&copy).unwrap();
+                for e in fs::read_dir(&dir).unwrap() {
+                    let name = e.unwrap().file_name();
+                    fs::copy(dir.join(&name), copy.join(&name)).unwrap();
+                }
+                let mut n = 0;
+                let result = Archive::open(&copy, format).unwrap().compact_with(
+                    &|_| Some(Codec::Lossless),
+                    false,
+                    &mut || {
+                        n += 1;
+                        if n == stop {
+                            Err("crash".into())
+                        } else {
+                            Ok(())
+                        }
+                    },
+                );
+                assert_eq!(read(&Archive::open(&copy, format).unwrap()), want, "{stop}");
+                if result.is_ok() {
+                    break;
+                }
+            }
+            fs::remove_dir_all(&copy).unwrap();
+            archive.compact(|_| Some(Codec::Lossless)).unwrap();
             assert_eq!(archive.read("exact").unwrap().0, want, "{format:?}");
             let archive = Archive::open(&dir, format).unwrap();
             assert_eq!(archive.read("exact").unwrap().0, want, "{format:?}");
@@ -1674,5 +1773,136 @@ mod tests {
         let archive = Archive::open(&dir, Format::Vortex).unwrap();
         assert_eq!(archive.read_late("a", 0, 10).unwrap().0, [(7, -3.0)]);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Purge, stopped after each file operation as a crash would stop it: reopened, the
+    /// archive answers as before, every hidden block still there or none; purged again, none
+    /// is left on disk, nor the record, and a name deleted again starts empty.
+    #[test]
+    fn a_purge_answers_as_before_through_a_crash() {
+        for format in Format::ALL {
+            a_purge_answers_as_before_through_a_crash_in(format);
+        }
+    }
+
+    fn a_purge_answers_as_before_through_a_crash_in(format: Format) {
+        let base = temp_dir(&format!("purge-{format:?}"));
+        let block = |tag: &str, late: bool, times: std::ops::Range<i64>, v: f64| {
+            let points: Vec<Point> = times.map(|t| (t, t as f64 + v)).collect();
+            Block {
+                tag: tag.to_string(),
+                step: 0.0,
+                hold: false,
+                late,
+                quality: vec![GOOD; points.len()],
+                points,
+                raw: None,
+            }
+        };
+        let fixture = base.join("fixture");
+        let mut archive = Archive::open(&fixture, format).unwrap();
+        for (k, tags) in [&["a", "b", "c"][..], &["a", "b", "c"], &["b"]]
+            .into_iter()
+            .enumerate()
+        {
+            let k = k as i64;
+            let mut blocks: Vec<Block> = tags
+                .iter()
+                .map(|t| block(t, false, k * 100..k * 100 + 100, 0.0))
+                .collect();
+            blocks.extend(["a", "b"].map(|t| block(t, true, k * 100 + 5..k * 100 + 6, 0.5)));
+            archive.write(blocks).unwrap();
+        }
+        archive.delete("b").unwrap();
+        // `b` defined again, with a late point among its new points.
+        archive
+            .write(vec![
+                block("a", false, 300..310, 0.0),
+                block("b", false, 300..310, 0.25),
+            ])
+            .unwrap();
+        archive
+            .write(vec![block("b", true, 305..306, -1.0)])
+            .unwrap();
+        drop(archive);
+
+        let snapshot = Snapshot::open(&base.join("snapshot"), settings, []).unwrap();
+        let answers = |a: &Archive| -> Vec<Series> {
+            ["a", "b", "c"]
+                .map(|t| Series::of(a, &snapshot, t, Codec::Lossless, -1, 1000).unwrap())
+                .into()
+        };
+        let before = answers(&Archive::open(&fixture, format).unwrap());
+        assert_eq!(before[1].points.len(), 10, "only b's new points");
+        let hidden_blocks = |a: &Archive| {
+            (a.index.iter().chain(&a.late))
+                .filter(|(t, _)| t.starts_with('\0'))
+                .map(|(_, f)| f.len())
+                .sum::<usize>()
+        };
+        let all_hidden = hidden_blocks(&Archive::open(&fixture, format).unwrap());
+        assert_eq!(all_hidden, 6, "three data blocks and three late");
+
+        let dir = base.join("copy");
+        let run = |stop: Option<usize>| {
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            for e in fs::read_dir(&fixture).unwrap() {
+                let name = e.unwrap().file_name();
+                fs::copy(fixture.join(&name), dir.join(&name)).unwrap();
+            }
+            let mut archive = Archive::open(&dir, format).unwrap();
+            let mut n = 0;
+            let result = archive.compact_with(&|_| Some(Codec::Lossless), true, &mut || {
+                n += 1;
+                if Some(n) == stop {
+                    return Err("crash".into());
+                }
+                Ok(())
+            });
+            assert_eq!(result.is_ok(), stop.is_none());
+            n
+        };
+        let steps = run(None);
+        for stop in (1..=steps).map(Some).chain([None]) {
+            let ran = run(stop);
+            let mut archive = Archive::open(&dir, format).unwrap();
+            let hidden = hidden_blocks(&archive);
+            assert!(hidden == all_hidden || hidden == 0, "{stop:?}: {hidden}");
+            assert_eq!(
+                archive.deletions().unwrap(),
+                (hidden > 0) as usize,
+                "{stop:?}"
+            );
+            assert_eq!(
+                answers(&archive),
+                before,
+                "{format:?} stopped after {stop:?}"
+            );
+            assert_eq!(
+                archive.purge(|_| Some(Codec::Lossless)).unwrap(),
+                (hidden > 0) as usize
+            );
+            assert_eq!(answers(&archive), before, "{format:?} {stop:?}, purged");
+            // Nothing hidden on disk, no late file, no record, no journal.
+            let archive = Archive::open(&dir, format).unwrap();
+            assert_eq!(answers(&archive), before);
+            assert_eq!((hidden_blocks(&archive), archive.late_files()), (0, 0));
+            for e in fs::read_dir(&dir).unwrap() {
+                let name = e.unwrap().file_name().to_string_lossy().into_owned();
+                assert!(kind(&name).is_some(), "{stop:?}: {name} left");
+            }
+            assert!(stop.is_some() || ran == steps);
+        }
+
+        // Deleted again, purged and written again: only the new points.
+        let mut archive = Archive::open(&dir, format).unwrap();
+        archive.delete("a").unwrap();
+        assert_eq!(archive.purge(|_| Some(Codec::Lossless)).unwrap(), 1);
+        archive.write(vec![block("a", false, 50..52, 7.0)]).unwrap();
+        let archive = Archive::open(&dir, format).unwrap();
+        assert_eq!(archive.read("a").unwrap().0, [(50, 57.0), (51, 58.0)]);
+        assert_eq!(answers(&archive)[2], before[2]);
+        fs::remove_dir_all(&base).unwrap();
     }
 }

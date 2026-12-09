@@ -12,7 +12,7 @@ data/
   archive/<hash>.summary.vortex     per-tag summaries of that file
   archive/<seq>.late.vortex         late readings of one seal, all tags, with
   archive/<seq>.late.summary.vortex   their summaries
-  archive/compaction                only while a compaction runs: its journal
+  archive/compaction                only while a compaction or purge runs: its journal
   archive/deleted                   deleted tags and the files holding their history
 ```
 
@@ -64,7 +64,9 @@ Once 16 late files have piled up, the server compacts the archive right after a 
 plant/area1/TI-101	0000000000000003.late.vortex	1f0c...9a2e.vortex	7b41...03d5.vortex
 ```
 
-When the archive opens, it sets those blocks of that tag aside, so no query reads them; blocks of the tag in other files, written after it was defined again, are read as usual. A compaction that rewrites a file holding such blocks writes them under a name no tag can have (the line's number and the tag between NUL characters), so they stay hidden once the line's file names are gone. A directory without the file has no deleted tags. Do not edit it: removing a line brings that history back, under the tag if it is defined, mixed with any new readings. Tools that read the files directly, such as the DuckDB view below, still see a deleted tag's blocks.
+When the archive opens, it sets those blocks of that tag aside, so no query reads them; blocks of the tag in other files, written after it was defined again, are read as usual. A compaction that rewrites a file holding such blocks writes them under a name no tag can have (the line's number and the tag between NUL characters), so they stay hidden once the line's file names are gone. A directory without the file has no deleted tags.
+
+[`vajradb-cli purge --dir`](cli.md#purge) removes that history for good: a compaction that also rewrites every data file holding hidden blocks without them (a file left with none is removed) and drops their late readings, with `archive/deleted` listed last among the files its journal replaces, so the record is removed once nothing it hides is left on disk. Stopped part way, it is finished or undone as a compaction is. Do not edit it: removing a line brings that history back, under the tag if it is defined, mixed with any new readings. Tools that read the files directly, such as the DuckDB view below, still see a deleted tag's blocks.
 
 Files are never modified after they are written, which makes backup a matter of copying them. A compaction replaces some files with new ones, though, so a copy taken while one runs can miss readings: copy the directory with the server stopped.
 
