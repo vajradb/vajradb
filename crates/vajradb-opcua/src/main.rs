@@ -17,6 +17,7 @@
 
 mod browse;
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -475,7 +476,9 @@ fn reload(path: &Path, tags: &Mutex<HashMap<NodeId, String>>) {
 
 /// One pass of [`subscribe`]: creates the subscription if the session has none, deletes the
 /// monitored items of nodes no longer listed, then asks for the monitored items of the nodes it
-/// lacks. `refused` holds the nodes the server refused, with
+/// lacks. Duplicates, a second subscription or a second monitored item for a node (which a pass
+/// overlapping the client stack's recreation of the subscription after a reconnect could
+/// leave), are deleted ([`Held`]). `refused` holds the nodes the server refused, with
 /// why: a node is logged when it is first refused (or refused for a new reason) and when the
 /// server finally takes it.
 async fn sync(
@@ -486,23 +489,37 @@ async fn sync(
     sampling: u64,
     publishing: u64,
 ) -> Result<(), String> {
-    // ponytail: the session holds this connector's one subscription; the client stack recreates
-    // it (with a new id) after a reconnect, so it is looked up on each pass.
-    let current = {
+    // The client stack recreates the subscription (with a new id) after a reconnect, so it is
+    // looked up on each pass.
+    let held = {
         let state = session.subscription_state().lock();
-        let id = state
-            .subscription_ids()
-            .and_then(|ids| ids.first().copied());
-        id.and_then(|id| state.get(id)).map(|s| {
-            let have: HashMap<NodeId, u32> = s
+        let ids = state.subscription_ids().unwrap_or_default();
+        let subscriptions = ids.iter().filter_map(|&id| state.get(id)).map(|s| {
+            let items = s
                 .monitored_items()
-                .map(|m| (m.item_to_monitor().node_id.clone(), m.id()))
-                .collect();
-            (s.subscription_id(), have)
-        })
+                .map(|m| (m.item_to_monitor().node_id.clone(), m.id()));
+            (s.subscription_id(), items.collect())
+        });
+        Held::of(subscriptions.collect())
     };
-    let (id, have) = match current {
-        Some(current) => current,
+    if !held.extra_subscriptions.is_empty() {
+        eprintln!(
+            "deleting {} duplicate subscription(s)",
+            held.extra_subscriptions.len()
+        );
+        session
+            .delete_subscriptions(&held.extra_subscriptions)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    if !held.extra_items.is_empty() {
+        eprintln!(
+            "deleting {} duplicate monitored item(s)",
+            held.extra_items.len()
+        );
+    }
+    let (id, have) = match held.kept {
+        Some(kept) => kept,
         None => (
             create_subscription(session, tx.clone(), publishing).await?,
             HashMap::new(),
@@ -512,6 +529,7 @@ async fn sync(
         .iter()
         .filter(|(n, _)| !nodes.contains(*n))
         .map(|(_, &item)| item)
+        .chain(held.extra_items)
         .collect();
     if !dropped.is_empty() {
         session
@@ -552,6 +570,49 @@ async fn sync(
         }
     }
     Ok(())
+}
+
+/// The subscriptions the client stack holds, sorted into the one a pass works on and the
+/// duplicates it deletes.
+#[derive(Debug, PartialEq)]
+struct Held {
+    /// The subscription with the most monitored items (the lowest id of equals), with one
+    /// monitored item per node (the lowest id); none if the stack holds no subscription.
+    kept: Option<(u32, HashMap<NodeId, u32>)>,
+    /// Every other subscription.
+    extra_subscriptions: Vec<u32>,
+    /// The kept subscription's other monitored items for a node it already has one for.
+    extra_items: Vec<u32>,
+}
+
+impl Held {
+    /// Sorts `subscriptions`, each an id and its monitored items as (node, item id).
+    fn of(mut subscriptions: Vec<(u32, Vec<(NodeId, u32)>)>) -> Held {
+        subscriptions.sort_by_key(|(id, items)| (std::cmp::Reverse(items.len()), *id));
+        let mut rest = subscriptions.into_iter();
+        let Some((id, mut items)) = rest.next() else {
+            return Held {
+                kept: None,
+                extra_subscriptions: vec![],
+                extra_items: vec![],
+            };
+        };
+        items.sort_by_key(|&(_, item)| item);
+        let (mut have, mut extra_items) = (HashMap::new(), vec![]);
+        for (node, item) in items {
+            match have.entry(node) {
+                Entry::Occupied(_) => extra_items.push(item),
+                Entry::Vacant(e) => {
+                    e.insert(item);
+                }
+            }
+        }
+        Held {
+            kept: Some((id, have)),
+            extra_subscriptions: rest.map(|(id, _)| id).collect(),
+            extra_items,
+        }
+    }
 }
 
 /// Creates the subscription, its data changes going to `tx`, and returns its id.
@@ -652,4 +713,35 @@ fn receive(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duplicates_are_found() {
+        let n = |s: &str| NodeId::new(2, s);
+        assert_eq!(
+            Held::of(vec![]),
+            Held {
+                kept: None,
+                extra_subscriptions: vec![],
+                extra_items: vec![],
+            }
+        );
+        // A second subscription with fewer items, and two items for node A.
+        let held = Held::of(vec![
+            (7, vec![(n("A"), 1)]),
+            (3, vec![(n("A"), 12), (n("B"), 11), (n("A"), 10)]),
+        ]);
+        let have = HashMap::from([(n("A"), 10), (n("B"), 11)]);
+        assert_eq!(held.kept, Some((3, have)));
+        assert_eq!(held.extra_subscriptions, [7]);
+        assert_eq!(held.extra_items, [12]);
+        // Equals: the lowest id is kept.
+        let held = Held::of(vec![(9, vec![(n("A"), 1)]), (4, vec![(n("A"), 2)])]);
+        assert_eq!(held.kept.unwrap().0, 4);
+        assert_eq!(held.extra_subscriptions, [9]);
+    }
 }

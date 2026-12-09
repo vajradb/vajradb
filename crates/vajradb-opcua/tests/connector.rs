@@ -597,6 +597,37 @@ fn a_reconnect_asks_for_refused_nodes_at_once() {
     let _ = std::fs::remove_dir_all(&s.dir);
 }
 
+#[test]
+fn a_reconnect_while_a_sync_is_due_leaves_one_item_per_node() {
+    let (s, ua, _server) = Setup::new("due", None);
+    let later = format!("ns={};s=Later", ua.ns);
+    let list = std::fs::read_to_string(&s.nodes).unwrap() + &format!("{later}\tplant/later\n");
+    std::fs::write(&s.nodes, list).unwrap();
+    let _connector = s.connector_saying("100", "subscribed to 5 of 6 nodes");
+
+    // The OPC UA server goes away for longer than the 5 seconds to the next sync, so that sync
+    // is due when the connection comes back, as the client stack recreates the subscription on
+    // the new server, which has the refused node now.
+    drop(ua);
+    std::thread::sleep(Duration::from_secs(6));
+    let ua = UaServer::start(s.ua_port, &s.pki);
+    ua.add("Later");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while ua.items().len() < 6 {
+        assert!(Instant::now() < deadline, "{:?}", ua.items());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // Past the next sync too: still one monitored item per node.
+    std::thread::sleep(Duration::from_secs(6));
+    let items = ua.items();
+    assert_eq!(items.len(), 6, "{items:?}");
+    assert!(items.values().all(|&k| k == 1), "{items:?}");
+    assert_eq!(items[&later], 1);
+    drop(_connector);
+    drop(_server);
+    let _ = std::fs::remove_dir_all(&s.dir);
+}
+
 /// Sends `signal` (`HUP`, `TERM`) to `p`.
 fn signal(p: &Process, signal: &str) {
     let pid = p.0.id().to_string();

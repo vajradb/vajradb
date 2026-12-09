@@ -82,7 +82,7 @@ The connector never creates tags: a reading is stored only if its tag is in the 
 
 ## Connection
 
-If the OPC UA server cannot be reached at start, or the connection is lost, the connector retries, waiting from 1 second up to 30 seconds between tries, for as long as it runs. When it is back the subscription is moved to the new session, or created again if the OPC UA server lost it (after a restart, say), and the current value of every node comes again. While disconnected it stores nothing: no Bad readings, and no guessed values. A trend shows a gap in the readings. Values that changed during the outage are recovered only if the OPC UA server kept the subscription and its queue (a short outage); otherwise they are lost, since reading the OPC UA server's own history is not supported yet.
+If the OPC UA server cannot be reached at start, or the connection is lost, the connector retries, waiting from 1 second up to 30 seconds between tries, for as long as it runs. When it is back the subscription is moved to the new session, or created again if the OPC UA server lost it (after a restart, say), and the current value of every node comes again. Should a reconnect leave a second subscription or a node subscribed twice, the connector logs it and deletes the extra one. While disconnected it stores nothing: no Bad readings, and no guessed values. A trend shows a gap in the readings. Values that changed during the outage are recovered only if the OPC UA server kept the subscription and its queue (a short outage); otherwise they are lost, since reading the OPC UA server's own history is not supported yet.
 
 ## Delivery
 

@@ -13,6 +13,10 @@ Every notable change to VajraDB is listed here. The format follows [Keep a Chang
 
 - `vajradb-opcua` asks for refused nodes at once when the connection to the OPC UA server comes back, and the waits between tries start again from 5 seconds, instead of going on from up to a minute.
 
+### Fixed
+
+- `vajradb-opcua` deletes a second subscription, or a second monitored item for a node, should a reconnect leave one, so a node's values are not received twice.
+
 ## [0.1.1] - 2026-12-08
 
 Compaction, plot and time-weighted queries from summaries, MCP for AI agents, OPC UA browsing and node-list reloads, and streaming imports, including Parquet from other tools.
