@@ -139,10 +139,30 @@ struct Store {
 
 impl Db {
     fn seal(&self) -> vajradb::file::Result<()> {
-        let Store { snapshot, archive } = &mut *self.store.lock().unwrap();
+        self.seal_store(&mut self.store.lock().unwrap())
+    }
+
+    fn seal_store(&self, store: &mut Store) -> vajradb::file::Result<()> {
+        let Store { snapshot, archive } = store;
         snapshot.seal(|blocks| archive.write(blocks))?;
         *self.running.last_seal.lock().unwrap() = Some(SystemTime::now());
         Ok(())
+    }
+
+    /// Deletes `tag` (see docs/design.md, Storage): seals, so its unsealed points leave the
+    /// log, hides its history in the archive, forgets its current value, then removes it from
+    /// the catalog. `Ok(false)`, changing nothing, if the catalog does not have it. A crash
+    /// or error before the end leaves it either as it was or deleted and defined again, empty.
+    fn delete(&self, tag: &str) -> vajradb::file::Result<bool> {
+        // The store's lock first, then the catalog's, as the snapshot takes them.
+        let mut store = self.store.lock().unwrap();
+        if self.catalog.read().unwrap().get(tag).is_none() {
+            return Ok(false);
+        }
+        self.seal_store(&mut store)?;
+        store.archive.delete(tag)?;
+        store.snapshot.forget(tag)?;
+        self.catalog.write().unwrap().remove(tag)
     }
 
     /// Folds the late files into the data files once there are [`COMPACT_AT`] of them. Run

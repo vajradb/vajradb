@@ -254,6 +254,20 @@ impl Catalog {
         Ok(())
     }
 
+    /// Removes `tag` and returns once the catalog is on disk: `true` if it was there, `false`
+    /// (and nothing written) if not. Its history is the archive's to hide
+    /// ([`crate::archive::Archive::delete`]).
+    pub fn remove(&mut self, tag: &str) -> Result<bool> {
+        let Some(old) = self.tags.remove(tag) else {
+            return Ok(false);
+        };
+        if let Err(e) = self.save() {
+            self.tags.insert(tag.to_string(), old);
+            return Err(e);
+        }
+        Ok(true)
+    }
+
     // ponytail: rewrites the whole file per change; fine to tens of thousands of tags, an
     // append-only log if tags are added at a high rate.
     fn save(&self) -> Result<()> {
@@ -328,7 +342,7 @@ mod tests {
         c.set("plant/area1/TI-101", Settings { dev: 0.5, ..door })
             .unwrap(); // a change
         drop(c);
-        let c = Catalog::open(&dir).unwrap();
+        let mut c = Catalog::open(&dir).unwrap();
         assert_eq!(
             c.get("plant/area1/TI-101"),
             Some(Settings { dev: 0.5, ..door })
@@ -336,8 +350,11 @@ mod tests {
         assert_eq!(c.get("plant/area1/FQ-200"), Some(exact));
         assert_eq!(c.get("plant/area1/XX-999"), None);
         assert_eq!(c.tags().count(), 2);
+        assert!(c.remove("plant/area1/FQ-200").unwrap());
+        assert!(!c.remove("plant/area1/FQ-200").unwrap());
+        assert_eq!(Catalog::open(&dir).unwrap().get("plant/area1/FQ-200"), None);
+        c.set("plant/area1/FQ-200", exact).unwrap();
         // Values come back exactly, such as 0.1 + 0.2 = 0.30000000000000004.
-        let mut c = c;
         c.set("odd", door).unwrap();
         assert_eq!(
             Catalog::open(&dir).unwrap().get("odd").unwrap().dev,

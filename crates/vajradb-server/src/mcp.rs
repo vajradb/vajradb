@@ -1,5 +1,5 @@
 //! MCP (Model Context Protocol) for AI agents: the historian queries and SQL as read-only
-//! tools, and tools to write readings and define tags for tokens whose role allows them, served over Streamable HTTP at `/mcp` on the HTTP API's listener, behind its tokens
+//! tools, and tools to write readings and define and delete tags for tokens whose role allows them, served over Streamable HTTP at `/mcp` on the HTTP API's listener, behind its tokens
 //! and TLS, through the official SDK (`rmcp`). Stateless: every request stands alone, and
 //! answers are single JSON bodies, not event streams. Described in the user guide
 //! (docs/user/mcp.md); the decisions are in docs/design.md.
@@ -95,8 +95,8 @@ impl Historian {
         let limit_note = match tags.prefix() {
             None => String::new(),
             Some(p) => format!(
-                " This token may only write and define tags whose names start with {p:?}: \
-                 a call naming another tag is refused, and nothing is written."
+                " This token may only write, define and delete tags whose names start with \
+                 {p:?}: a call naming another tag is refused, and nothing is written."
             ),
         };
         let times = format!(
@@ -162,7 +162,33 @@ impl Historian {
             .idempotent(true)
             .open_world(false);
         let codecs = ["swinging_door", "pla", "deadband", "lossless"];
+        // Deleting cannot be undone through the server, and deleting a name again after it is
+        // defined again deletes the new history: destructive, and not idempotent.
+        let delete = ToolAnnotations::new()
+            .read_only(false)
+            .destructive(true)
+            .idempotent(false)
+            .open_world(false);
         vec![
+            (
+                Role::Admin,
+                Tool::new(
+                    "delete_tag",
+                    format!(
+                        "Deletes a tag, as `DELETE /tags` does: it leaves the catalog, and its \
+                         history, current value and unsealed readings are gone from every \
+                         query and table at once (kept in the archive files, unreachable). \
+                         Readings for it are then refused. Defined again, the tag starts \
+                         empty. This cannot be undone: confirm with the user first. Answers \
+                         `deleted`, the tag.{limit_note}"
+                    ),
+                    schema(
+                        json!({"tag": {"type": "string", "description": "The tag's name, as `tags` lists it."}}),
+                        &["tag"],
+                    ),
+                )
+                .with_annotations(delete),
+            ),
             (
                 Role::Admin,
                 Tool::new(
@@ -420,6 +446,19 @@ impl Historian {
                     .map(|tag| json!({"defined": tag}))
                     .map_err(|e| e.1)
             }
+            "delete_tag" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Args {
+                    tag: String,
+                }
+                let a: Args = parse(args)?;
+                tokio::task::spawn_blocking(move || api::delete(&db, &tags, &a.tag).map(|()| a.tag))
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .map(|tag| json!({"deleted": tag}))
+                    .map_err(|e| e.1)
+            }
             "write_readings" => {
                 #[derive(Deserialize)]
                 #[serde(deny_unknown_fields)]
@@ -618,7 +657,8 @@ impl ServerHandler for Historian {
                  Values are within each tag's `dev` of what was recorded. Quality 0 is Good; \
                  a Bad value is null. Answers are limited in rows: for long ranges use `plot` \
                  or `time_weighted`. The tools offered are the ones the token's role allows: \
-                 queries for `read`, `write_readings` for `write`, `define_tag` for `admin`.",
+                 queries for `read`, `write_readings` for `write`, `define_tag` and `delete_tag` \
+                 for `admin`.",
                 unit_words(unit)
             ))
     }

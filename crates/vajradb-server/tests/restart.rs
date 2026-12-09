@@ -238,3 +238,81 @@ fn the_directory_keeps_its_time_unit_and_the_server_reports_it() {
     );
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn a_deleted_tag_is_gone_and_defined_again_starts_empty() {
+    let dir = std::env::temp_dir().join(format!("vajradb-delete-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let server = Server::start(&dir);
+    // The other tag lossless: the deletion seals, which changes no answer of a lossless tag.
+    for (tag, codec) in [(DOOR, "swinging_door"), (EXACT, "lossless")] {
+        let settings = json!({"tag": tag, "codec": codec, "dev": DEV, "step": 0.1});
+        server.ok("PUT", "/tags", &settings.to_string());
+    }
+    let write = |server: &Server, tag: &str, times: std::ops::Range<i64>| {
+        let points: Vec<Value> = times
+            .map(|t| json!({"tag": tag, "t": t, "v": reading(t)}))
+            .collect();
+        server.ok("POST", "/points", &Value::from(points).to_string());
+    };
+    // Sealed history, unsealed points and a late one: all of it goes.
+    for tag in [DOOR, EXACT] {
+        write(&server, tag, 0..1000);
+    }
+    server.stop();
+    let server = Server::start(&dir);
+    for tag in [DOOR, EXACT] {
+        write(&server, tag, 1000..2000);
+    }
+    write(&server, DOOR, 500..501);
+    let exact = server.queries(EXACT);
+    let door = DOOR.replace('/', "%2F");
+    assert_eq!(
+        server.send("DELETE", &format!("/tags?tag={door}"), "").0,
+        204
+    );
+    let gone = |server: &Server| {
+        assert_eq!(
+            server.send("DELETE", &format!("/tags?tag={door}"), "").0,
+            404
+        );
+        for q in [
+            format!("/recorded?tag={door}&start=0&end=2000"),
+            format!("/plot?tag={door}&start=0&end=2000&intervals=5"),
+            format!("/snapshot?tag={door}"),
+        ] {
+            assert_eq!(server.send("GET", &q, "").0, 404, "{q}");
+        }
+        let tags: Vec<Value> = serde_json::from_str(&server.ok("GET", "/tags", "")).unwrap();
+        assert_eq!(tags.len(), 1);
+        let p = json!([{"tag": DOOR, "t": 3000, "v": 1.0}]).to_string();
+        assert_eq!(server.send("POST", "/points", &p).0, 400);
+        // The other tag answers as before.
+        assert_eq!(server.queries(EXACT), exact);
+    };
+    gone(&server);
+    drop(server); // SIGKILL right after the deletion
+    let server = Server::start(&dir);
+    gone(&server);
+
+    // Defined again, it starts empty: only points written after count, and an older time
+    // than its old history is on time, not late.
+    let settings = json!({"tag": DOOR, "codec": "swinging_door", "dev": DEV, "step": 0.1});
+    server.ok("PUT", "/tags", &settings.to_string());
+    let recorded = format!("/recorded?tag={door}&start=0&end=3000");
+    assert_eq!(server.ok("GET", &recorded, ""), "[]");
+    assert_eq!(
+        server.send("GET", &format!("/snapshot?tag={door}"), "").0,
+        404
+    );
+    let p = json!([{"tag": DOOR, "t": 700, "v": 1.5}]).to_string();
+    server.ok("POST", "/points", &p);
+    let only = r#"[{"t":700,"v":1.5,"q":0}]"#;
+    assert_eq!(server.ok("GET", &recorded, ""), only);
+    server.stop();
+    let server = Server::start(&dir);
+    assert_eq!(server.ok("GET", &recorded, ""), only);
+    assert_eq!(server.queries(EXACT), exact);
+    server.stop();
+    std::fs::remove_dir_all(&dir).unwrap();
+}

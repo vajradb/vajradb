@@ -54,7 +54,7 @@ With `--tokens`, every request needs a bearer token, and each token has a role t
 |---|---|
 | `read` | Query: `GET /tags`, `/server`, `/snapshot`, `/recorded`, `/interpolated`, `/plot`, `/time-weighted`, [SQL](sql.md) and [MCP](mcp.md) (`/mcp`) |
 | `write` | What `read` may, and write readings (all tags, or [those starting with a prefix](#1-make-tokens)): `POST /points` and MCP's `write_readings`. For connectors and importers |
-| `admin` | What `write` may, and change tags: `PUT /tags` and MCP's `define_tag` |
+| `admin` | What `write` may, and change and delete tags: `PUT /tags`, `DELETE /tags` and MCP's `define_tag` and `delete_tag` |
 
 A request without a token, or with one the server does not know, gets `401 Unauthorized`; a known token whose role is too low gets `403 Forbidden`. Writing output tags, when they come, will need a role of its own that none of these grants.
 
@@ -76,7 +76,7 @@ Hand each token file to the client that uses it, and keep the tokens file with t
 b77d...04a2 write mqtt line 1
 ```
 
-A `write` or `admin` token can be limited to the tags whose names start with a prefix, by adding `:PREFIX` to its role: it may then write readings and define tags only for those. A batch with any other tag is refused whole with `403 Forbidden`, naming the tag, and nothing is written. The limit is on writes only: a limited token still reads every tag, as any token with its role does. To limit a token `vajradb-cli token` made, edit its line:
+A `write` or `admin` token can be limited to the tags whose names start with a prefix, by adding `:PREFIX` to its role: it may then write readings and define and delete tags only for those. A batch with any other tag is refused whole with `403 Forbidden`, naming the tag, and nothing is written. The limit is on writes only: a limited token still reads every tag, as any token with its role does. To limit a token `vajradb-cli token` made, edit its line:
 
 ```text
 b77d...04a2 write:plant/area1/ mqtt line 1
@@ -128,6 +128,14 @@ curl localhost:8650/tags
 ```
 
 `codec` is one of `swinging_door`, `pla`, `deadband` or `lossless` (which needs no `dev` or `step`). `max_gap`, the maximum time between stored points, is optional (default 0, none). Putting a tag that exists changes its settings; readings already received keep the old settings until the next seal.
+
+### Deleting a tag
+
+```sh
+curl -X DELETE 'localhost:8650/tags?tag=plant%2Farea1%2FTI-101'
+```
+
+answers `204 No Content` once the deletion is on disk, or `404` if there is no such tag. The tag leaves the catalog, and at once every query, `/snapshot`, the [SQL](sql.md) tables and MCP stop answering for it; readings for it are refused, as for any unknown tag, so stop the connectors feeding it first. Its readings not yet sealed and its current value are dropped (the server seals every tag to do this). Its history stays in the archive files, unreachable: nothing is rewritten, so deleting frees no disk space, and the server offers no undelete. Putting the tag again starts it empty: queries answer only the readings written after, whatever their times. A deletion survives a restart or a crash right after it; a crash part way leaves the tag either as it was or deleted and defined again, empty, so if a delete fails, send it again. How the record is kept is in [Data on disk](data-on-disk.md#deleted-tags).
 
 ## Time unit
 

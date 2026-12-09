@@ -161,6 +161,15 @@ fn tokens_and_roles_over_https() {
             200
         );
     }
+    let delete = |token: &str| {
+        let r = a.delete(format!("{base}/tags?tag=a"));
+        let r = r.header("Authorization", format!("Bearer {token}")).call();
+        r.unwrap().status().as_u16()
+    };
+    assert_eq!(delete(READ), 403);
+    assert_eq!(delete(WRITE), 403);
+    assert_eq!(delete(ADMIN), 204);
+    assert_eq!(delete(ADMIN), 404);
 
     // How it runs: TLS and tokens on, and no path to the tokens, certificate or key.
     let mut answer = a
@@ -293,6 +302,16 @@ fn a_token_limited_to_tags_writes_only_those() {
     assert_eq!(send("POST", "/points", READ, ok).0, 403);
     assert_eq!(get("/snapshot?tag=plant%2Farea1%2FTI-101", READ), 200);
     assert_eq!(get("/tags", READ), 200);
+
+    // So is deleting them.
+    let delete = |tag: &str, token: &str| {
+        let r = a.delete(format!("{base}/tags?tag={tag}"));
+        let r = r.header("Authorization", format!("Bearer {token}")).call();
+        r.unwrap().status().as_u16()
+    };
+    assert_eq!(delete("plant%2Farea1%2FTI-101", READ), 403);
+    assert_eq!(get("/snapshot?tag=plant%2Farea1%2FTI-101", READ), 200);
+    assert_eq!(delete("derived%2Favg", READ), 204);
 
     stop(server);
     std::fs::remove_dir_all(&tmp).unwrap();

@@ -18,7 +18,7 @@ pub enum Role {
     Read,
     /// And `POST /points`: write readings.
     Write,
-    /// And `PUT /tags`: change the catalog.
+    /// And `PUT /tags` and `DELETE /tags`: change the catalog.
     Admin,
 }
 
@@ -36,7 +36,7 @@ impl Role {
     /// The role a request needs.
     fn needed(method: &Method, path: &str) -> Role {
         match (method, path) {
-            (&Method::PUT, "/tags") => Role::Admin,
+            (&Method::PUT | &Method::DELETE, "/tags") => Role::Admin,
             (&Method::POST, "/points") => Role::Write,
             _ => Role::Read,
         }
@@ -49,7 +49,7 @@ impl fmt::Display for Role {
     }
 }
 
-/// The tags a token may write and define: those whose names start with its prefix, or every
+/// The tags a token may write, define and delete: those whose names start with its prefix, or every
 /// tag. Reads are not limited.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Tags(Option<Arc<str>>);

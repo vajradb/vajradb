@@ -40,6 +40,13 @@
 //! [`Archive::compact`] folds the late files into the data files, rewriting those whose
 //! blocks change under new names, behind a journal that [`Archive::open`] uses to finish or
 //! undo a compaction a crash stopped (see docs/design.md, Storage).
+//!
+//! [`Archive::delete`] hides a tag's blocks without rewriting a file: it lists the files
+//! holding them in the deletion record, `deleted` (one line per deletion: the tag, then the
+//! files, separated by tabs), rewritten atomically. On open, the blocks the record names are
+//! moved under a name no tag can have ([`hidden`]), and a compaction that rewrites a file
+//! holding them writes them under that name, so they stay hidden after the record's file
+//! names are gone.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
@@ -61,6 +68,9 @@ use crate::snapshot::{Block, Quality, is_bad};
 
 /// The compaction journal's file name in the archive directory.
 const JOURNAL: &str = "compaction";
+
+/// The deletion record's file name in the archive directory.
+const DELETED: &str = "deleted";
 
 /// A tag's run of points on its grid shorter than this, inside a compacted block that also
 /// holds points off the grid, is stored exactly with them rather than as a run of its own.
@@ -154,7 +164,88 @@ impl Archive {
                 fs::remove_file(dir.join(name))?;
             }
         }
+        for (n, line) in archive.record()?.lines().enumerate() {
+            let mut fields = line.split('\t').map(str::to_string);
+            let tag = fields.next().ok_or("bad deletion record")?;
+            let files: Vec<String> = fields.collect();
+            for f in &files {
+                // A late file's number is never used again, so no new block is hidden.
+                if let Some(seq) = f.split_once(".late.").map(|(seq, _)| seq) {
+                    let seq = u64::from_str_radix(seq, 16).map_err(|_| "bad late file name")?;
+                    archive.next_late = archive.next_late.max(seq + 1);
+                }
+            }
+            archive.hide(n, &tag, &files);
+        }
         Ok(archive)
+    }
+
+    /// The deletion record's text; empty if there is none.
+    // ponytail: read from disk at each seal rather than kept, a small file; keep it in memory
+    // if deletions grow into the thousands.
+    fn record(&self) -> Result<String> {
+        match fs::read_to_string(self.dir.join(DELETED)) {
+            Ok(text) => Ok(text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Deletes `tag`'s history: hides every block of it the archive holds now, late ones too,
+    /// from every read, and returns once the deletion record is on disk. No file is
+    /// rewritten. Blocks of the tag written later are read as usual, so a tag deleted then
+    /// written again holds only what was written after. Seal first, so the tag's unsealed
+    /// points are among the blocks hidden.
+    pub fn delete(&mut self, tag: &str) -> Result<()> {
+        let mut files: Vec<String> = [&self.index, &self.late]
+            .into_iter()
+            .filter_map(|m| m.get(tag))
+            .flatten()
+            .map(|(f, _)| f.clone())
+            .collect();
+        files.sort();
+        files.dedup();
+        let mut record = self.record()?;
+        let n = record.lines().count();
+        record += tag;
+        for f in &files {
+            record += "\t";
+            record += f;
+        }
+        record += "\n";
+        self.put(DELETED, record.as_bytes())?;
+        self.sync_dir()?;
+        self.hide(n, tag, &files);
+        Ok(())
+    }
+
+    /// Moves `tag`'s blocks in `files` under [`hidden`]`(n, tag)`, deletion `n`'s name.
+    fn hide(&mut self, n: usize, tag: &str, files: &[String]) {
+        let key = hidden(n, tag);
+        for (map, by_time) in [(&mut self.index, true), (&mut self.late, false)] {
+            let Some(blocks) = map.get_mut(tag) else {
+                continue;
+            };
+            let (gone, kept): (Vec<_>, Vec<_>) =
+                blocks.drain(..).partition(|(f, _)| files.contains(f));
+            *blocks = kept;
+            if blocks.is_empty() {
+                map.remove(tag);
+            }
+            let to = map.entry(key.clone()).or_default();
+            to.extend(gone.into_iter().map(|(f, s)| {
+                (
+                    f,
+                    Summary {
+                        tag: key.clone(),
+                        ..s
+                    },
+                )
+            }));
+            if by_time {
+                to.sort_by_key(|(_, s)| s.first.0.0);
+            }
+        }
     }
 
     /// Stores the blocks of one seal as a data file and its summary, and the late blocks as
@@ -170,7 +261,19 @@ impl Archive {
         if blocks.is_empty() {
             return Ok(());
         }
-        let name = format!("{:016x}", hash(&blocks));
+        // A name the deletion record holds is taken by hidden blocks: the next seed's, then.
+        let record = self.record()?;
+        let taken: HashSet<&str> = (record.lines().flat_map(|l| l.split('\t').skip(1)))
+            .filter_map(|f| Some(Format::of(f)?.1))
+            .collect();
+        let mut seed = 0;
+        let name = loop {
+            let name = format!("{:016x}", hash(&blocks, seed));
+            if !taken.contains(&name[..]) {
+                break name;
+            }
+            seed += 1;
+        };
         let stored = |f: Format| format!("{name}.summary.{}", f.extension());
         if Format::ALL
             .iter()
@@ -357,7 +460,8 @@ impl Archive {
     /// A crash or error part way leaves a journal that [`Archive::open`] uses to finish or
     /// undo the compaction, so the archive answers as before either way; on an error the
     /// archive is reopened that way at once. Errors if `codec` does not know a tag with late
-    /// points.
+    /// points. A deleted tag's hidden blocks ([`Archive::delete`]) are compacted among
+    /// themselves, without brackets, and stay hidden.
     pub fn compact(&mut self, codec: impl Fn(&str) -> Option<Codec>) -> Result<()> {
         let result = self.compact_with(&codec, &mut || Ok(()));
         if result.is_err()
@@ -383,7 +487,12 @@ impl Archive {
         let mut tags: Vec<&String> = self.late.keys().collect();
         tags.sort();
         for tag in tags {
-            let codec = codec(tag).ok_or_else(|| format!("{tag}: not in the catalog"))?;
+            // A deleted tag's hidden blocks are merged exactly, read as they were stored.
+            let (codec, hold) = match codec(tag) {
+                Some(c) => (c, c == Codec::Deadband),
+                None if tag.starts_with('\0') => (Codec::Lossless, self.late[tag][0].1.hold),
+                None => return Err(format!("{tag}: not in the catalog").into()),
+            };
             let (p, q) = self.read_files(&self.late[tag])?;
             let late: Vec<(Point, Quality)> = p.into_iter().zip(q).collect();
             let times = late.iter().map(|(p, _)| p.0);
@@ -407,7 +516,7 @@ impl Archive {
             let mut series = Series {
                 points,
                 quality,
-                hold: codec == Codec::Deadband,
+                hold,
             };
             series.merge(late, codec != Codec::Lossless);
             // Each point goes to the file of the last block that begins at or before it (the
@@ -471,10 +580,13 @@ impl Archive {
             let mut rest: Vec<_> = rows.into_iter().collect(); // tags with no stored block
             rest.sort_by(|x, y| x.0.cmp(&y.0));
             for (tag, (points, quality)) in rest {
-                let hold = codec(&tag) == Some(Codec::Deadband);
+                let hold = match codec(&tag) {
+                    Some(c) => c == Codec::Deadband,
+                    None => self.late[&tag][0].1.hold, // a hidden tag's, as stored
+                };
                 blocks.extend(runs_of(&tag, hold, 0.0, points, quality));
             }
-            let name = format!("{:016x}.{}", hash(&blocks), self.format.extension());
+            let name = format!("{:016x}.{}", hash(&blocks, 0), self.format.extension());
             new.push((name, blocks));
         }
         let mut late: Vec<String> = self
@@ -658,6 +770,12 @@ fn runs_of(
     blocks
 }
 
+/// The name deletion `n` of `tag` hides its blocks under: with control characters, which no
+/// tag name has ([`crate::catalog::check_tag`]).
+fn hidden(n: usize, tag: &str) -> String {
+    format!("\0{n}\0{tag}")
+}
+
 /// The name of data file `name`'s summary file.
 fn summary_name(name: &str) -> Result<String> {
     let (f, stem) = Format::of(name).ok_or("archive file of unknown format")?;
@@ -672,7 +790,7 @@ fn remove(path: &Path) -> Result<()> {
     }
 }
 
-fn hash(blocks: &[Block]) -> u64 {
+fn hash(blocks: &[Block], seed: u64) -> u64 {
     let mut bytes = Vec::new();
     for b in blocks {
         bytes.extend(b.tag.as_bytes());
@@ -685,7 +803,7 @@ fn hash(blocks: &[Block]) -> u64 {
             bytes.extend(q.to_le_bytes());
         }
     }
-    XxHash64::oneshot(0, &bytes)
+    XxHash64::oneshot(seed, &bytes)
 }
 
 /// The data batch for `blocks` and the summary of each.
@@ -1413,6 +1531,69 @@ mod tests {
         let mut archive = Archive::open(&adir, Format::Vortex).unwrap();
         archive.write(last).unwrap();
         assert_eq!(fs::read_dir(&adir).unwrap().count(), exts.len());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_deleted_tag_stays_hidden_and_starts_empty() {
+        let dir = temp_dir("delete");
+        let block = |tag: &str, late: bool, points: Vec<Point>| Block {
+            tag: tag.to_string(),
+            step: 0.0,
+            hold: false,
+            late,
+            quality: vec![GOOD; points.len()],
+            points,
+            raw: None,
+        };
+        let old: Vec<Point> = (0..10).map(|i| (i, i as f64)).collect();
+        let seal = || {
+            vec![
+                block("a", false, old.clone()),
+                block("b", false, old.clone()),
+            ]
+        };
+        let mut archive = Archive::open(&dir, Format::Vortex).unwrap();
+        archive.write(seal()).unwrap();
+        archive
+            .write(vec![block("a", true, vec![(5, -1.0)])])
+            .unwrap();
+        archive.delete("a").unwrap();
+        let read = |a: &Archive, tag: &str| {
+            let (mut p, _) = a.read(tag).unwrap();
+            p.extend(a.read_late(tag, i64::MIN, i64::MAX).unwrap().0);
+            p
+        };
+        assert_eq!(read(&archive, "a"), []);
+        assert_eq!(read(&archive, "b"), old);
+        // Written again, even the same blocks (a data file of that name holds the hidden
+        // ones), the tag holds only the new points.
+        archive.write(seal()).unwrap();
+        archive
+            .write(vec![block("a", true, vec![(5, -2.0)])])
+            .unwrap();
+        let mut new = old.clone();
+        new.push((5, -2.0));
+        assert_eq!(read(&archive, "a"), new);
+        // As after a restart, and after a compaction, which keeps the hidden blocks hidden.
+        let mut archive = Archive::open(&dir, Format::Vortex).unwrap();
+        assert_eq!(read(&archive, "a"), new);
+        assert_eq!(read(&archive, "b"), [old.clone(), old.clone()].concat());
+        archive.compact(|_| Some(Codec::Lossless)).unwrap();
+        assert_eq!(archive.late_files(), 0);
+        let mut archive = Archive::open(&dir, Format::Vortex).unwrap();
+        let mut compacted = old.clone();
+        compacted[5].1 = -2.0;
+        assert_eq!(read(&archive, "a"), compacted);
+        let mut hidden = old.clone();
+        hidden[5].1 = -1.0;
+        assert_eq!(read(&archive, &super::hidden(0, "a")), hidden);
+        // A late file written now gets a number the record does not name.
+        archive
+            .write(vec![block("a", true, vec![(7, -3.0)])])
+            .unwrap();
+        let archive = Archive::open(&dir, Format::Vortex).unwrap();
+        assert_eq!(archive.read_late("a", 0, 10).unwrap().0, [(7, -3.0)]);
         fs::remove_dir_all(&dir).unwrap();
     }
 }

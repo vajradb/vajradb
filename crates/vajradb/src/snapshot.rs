@@ -326,6 +326,17 @@ impl Snapshot {
         Ok(())
     }
 
+    /// Forgets `tag`: its current value and its codec's state, as if it had never been
+    /// written. Errors, forgetting nothing, unless the log is empty (right after a seal):
+    /// otherwise a restart would replay its points.
+    pub fn forget(&mut self, tag: &str) -> Result<()> {
+        if self.wal.metadata()?.len() > 0 {
+            return Err("the write-ahead log is not empty: seal first".into());
+        }
+        self.tags.remove(tag);
+        Ok(())
+    }
+
     /// The on-time readings in the log of each tag that is not lossless, and their qualities.
     /// A reading is on time when it is after the tag's current value, as in [`Snapshot::apply`].
     // ponytail: reads the whole log at each seal, one seal's worth; keep raw points in memory
@@ -863,6 +874,29 @@ mod tests {
         drop(s);
         let s = Snapshot::open(&dir, settings, []).unwrap();
         assert_eq!(s.unsealed("exact").0.len(), 10);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn forgets_a_tag_only_once_sealed() {
+        let dir = temp_dir("forget");
+        let mut s = Snapshot::open(&dir, settings, []).unwrap();
+        for i in 0..10 {
+            s.write(&batch(i)).unwrap();
+        }
+        assert!(s.forget("door").is_err()); // its points are still in the log
+        assert_eq!(s.current("door").unwrap().0, (9, batch(9)[1].1.1));
+        s.seal(|_| Ok(())).unwrap();
+        s.forget("door").unwrap();
+        assert_eq!(s.current("door"), None);
+        assert_eq!(s.unsealed("door").0, []);
+        // Written again, it starts afresh: an older time is on time, not late.
+        s.write(&[("door", (3, 1.0), GOOD)]).unwrap();
+        assert_eq!(s.late("door"), []);
+        drop(s);
+        let s = Snapshot::open(&dir, settings, []).unwrap();
+        assert_eq!(s.current("door"), Some(((3, 1.0), GOOD)));
+        assert!(s.current("exact").is_none()); // sealed, and not resumed here
         fs::remove_dir_all(&dir).unwrap();
     }
 }

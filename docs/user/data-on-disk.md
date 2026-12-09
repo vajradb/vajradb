@@ -13,6 +13,7 @@ data/
   archive/<seq>.late.vortex         late readings of one seal, all tags, with
   archive/<seq>.late.summary.vortex   their summaries
   archive/compaction                only while a compaction runs: its journal
+  archive/deleted                   deleted tags and the files holding their history
 ```
 
 One process at a time opens a data directory: the server while it runs, or `vajradb-cli import --dir` / `export --dir` while the server is stopped. It holds a lock on the `lock` file, which the operating system releases when the process ends, however it ends; a second process exits with an error naming the directory. Deleting the `lock` file does not unlock it, and it never needs deleting.
@@ -48,6 +49,16 @@ The summary file also gives, per tag, the first and last reading, the minimum an
 Readings that arrived late are in the `.late` files, with the same columns, stored exactly (step 0), and numbered in the order written. VajraDB merges them in when it reads a tag.
 
 Once 16 late files have piled up, the server compacts the archive right after a seal: it merges the late readings into the data files they belong to, writes those data files again under new names, and removes the old ones and the late files. Queries answer exactly as before. A compacted tag can have several rows in one summary file, one per run of its block (readings on its grid, decoded with `step`, and readings stored exactly, with step 0), following one another in time. While a compaction runs, `archive/compaction` lists the files it replaces and the ones it writes; if the server stops part way, it finishes or undoes the compaction the next time it opens the directory. [`vajradb-cli compact --dir`](cli.md#compact) compacts a stopped directory on demand.
+
+## Deleted tags
+
+[Deleting a tag](server.md#deleting-a-tag) rewrites no archive file: it appends a line to `archive/deleted`, rewritten atomically, holding the tag and the names of the files (data and late) that held its blocks, separated by tabs:
+
+```text
+plant/area1/TI-101	0000000000000003.late.vortex	1f0c...9a2e.vortex	7b41...03d5.vortex
+```
+
+When the archive opens, it sets those blocks of that tag aside, so no query reads them; blocks of the tag in other files, written after it was defined again, are read as usual. A compaction that rewrites a file holding such blocks writes them under a name no tag can have (the line's number and the tag between NUL characters), so they stay hidden once the line's file names are gone. A directory without the file has no deleted tags. Do not edit it: removing a line brings that history back, under the tag if it is defined, mixed with any new readings. Tools that read the files directly, such as the DuckDB view below, still see a deleted tag's blocks.
 
 Files are never modified after they are written, which makes backup a matter of copying them. A compaction replaces some files with new ones, though, so a copy taken while one runs can miss readings: copy the directory with the server stopped.
 

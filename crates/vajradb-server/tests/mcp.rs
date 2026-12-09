@@ -222,6 +222,7 @@ fn mcp_answers_as_the_http_api() {
     assert_eq!(
         names,
         [
+            "delete_tag",
             "define_tag",
             "write_readings",
             "tags",
@@ -234,18 +235,19 @@ fn mcp_answers_as_the_http_api() {
             "sql"
         ]
     );
-    for t in &tools[..2] {
+    for t in &tools[..3] {
         assert_eq!(t["annotations"]["readOnlyHint"], false, "{t}");
         assert_eq!(t["annotations"]["destructiveHint"], true, "{t}");
-        assert_eq!(t["annotations"]["idempotentHint"], true, "{t}");
+        let idempotent = t["name"] != "delete_tag";
+        assert_eq!(t["annotations"]["idempotentHint"], idempotent, "{t}");
     }
     assert!(
-        tools[1]["description"]
+        tools[2]["description"]
             .as_str()
             .unwrap()
             .contains("milliseconds")
     );
-    for t in &tools[2..] {
+    for t in &tools[3..] {
         assert_eq!(t["annotations"]["readOnlyHint"], true, "{t}");
         assert_eq!(t["inputSchema"]["type"], "object", "{t}");
         assert!(
@@ -496,16 +498,18 @@ fn mcp_tools_follow_the_token_role() {
     const WRITE: &str = "write-token-0123456789abcdef0123456789abcdef";
     const ADMIN: &str = "admin-token-0123456789abcdef0123456789abcdef";
     const LIMITED: &str = "limited-token-0123456789abcdef0123456789abcdef";
+    const PLANT_ADMIN: &str = "plant-admin-token-0123456789abcdef0123456789abcdef";
     let tmp = std::env::temp_dir().join(format!("vajradb-mcp-auth-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
     let tokens = tmp.join("tokens");
     let lines = format!(
-        "{} read\n{} write\n{} admin\n{} write:plant/\n",
+        "{} read\n{} write\n{} admin\n{} write:plant/\n{} admin:plant/\n",
         hex_sha256(READ),
         hex_sha256(WRITE),
         hex_sha256(ADMIN),
-        hex_sha256(LIMITED)
+        hex_sha256(LIMITED),
+        hex_sha256(PLANT_ADMIN)
     );
     std::fs::write(&tokens, lines).unwrap();
     let (server, base) = start(&tmp.join("data"), &["--tokens", tokens.to_str().unwrap()]);
@@ -521,14 +525,14 @@ fn mcp_tools_follow_the_token_role() {
     assert!(
         !read
             .iter()
-            .any(|n| n == "write_readings" || n == "define_tag")
+            .any(|n| n == "write_readings" || n == "define_tag" || n == "delete_tag")
     );
     let write = names(&rpc(&base, Some(WRITE), "tools/list", json!({})));
     assert_eq!(write[0], "write_readings");
     assert_eq!(write.len(), 9);
     assert_eq!(
-        names(&rpc(&base, Some(ADMIN), "tools/list", json!({})))[..2],
-        ["define_tag", "write_readings"]
+        names(&rpc(&base, Some(ADMIN), "tools/list", json!({})))[..3],
+        ["delete_tag", "define_tag", "write_readings"]
     );
     let tag = json!({"tag": "flow", "codec": "swinging_door", "dev": 0.5, "step": 0.1});
     let readings = json!({"readings": [
@@ -538,6 +542,8 @@ fn mcp_tools_follow_the_token_role() {
     let message = refused(&base, READ, "write_readings", readings.clone());
     assert!(message.contains("needs the write role"), "{message}");
     assert!(refused(&base, WRITE, "define_tag", tag.clone()).contains("needs the admin role"));
+    let flow = json!({"tag": "flow"});
+    assert!(refused(&base, WRITE, "delete_tag", flow.clone()).contains("needs the admin role"));
     let tags = call_as(&base, READ, "tags", json!({}));
     assert_eq!(tags["structuredContent"]["tags"], json!([]));
 
@@ -633,6 +639,40 @@ fn mcp_tools_follow_the_token_role() {
         json!({"tag": "flow", "start": 0, "end": 100}),
     );
     assert_eq!(r["isError"], false, "{r}");
+
+    // An admin token deletes a tag, as DELETE /tags would; one limited to tags only those.
+    let r = call_as(&base, PLANT_ADMIN, "delete_tag", flow.clone());
+    assert_eq!(r["isError"], true, "{r}");
+    let r = call_as(&base, ADMIN, "delete_tag", flow.clone());
+    assert_eq!(r["structuredContent"], json!({"deleted": "flow"}), "{r}");
+    let r = call_as(&base, ADMIN, "delete_tag", flow.clone());
+    assert_eq!(r["isError"], true, "{r}");
+    let tags = call_as(&base, READ, "tags", json!({}));
+    assert_eq!(tags["structuredContent"]["tags"][0]["tag"], "plant/x");
+    assert_eq!(
+        tags["structuredContent"]["tags"].as_array().unwrap().len(),
+        1
+    );
+    let snap = call_as(&base, READ, "snapshot", json!({"tags": ["flow"]}));
+    assert_eq!(snap["structuredContent"]["missing"], json!(["flow"]));
+    let range = json!({"tag": "flow", "start": 0, "end": 100});
+    assert_eq!(call_as(&base, READ, "recorded", range)["isError"], true);
+    let one = json!({"readings": [{"tag": "flow", "t": 50, "v": 1.0}]});
+    assert_eq!(
+        call_as(&base, ADMIN, "write_readings", one)["isError"],
+        true
+    );
+    for table in ["tags", "snapshot"] {
+        let q = json!({"query": format!("SELECT tag FROM {table} ORDER BY tag")});
+        let r = call_as(&base, READ, "sql", q);
+        assert_eq!(
+            r["structuredContent"]["rows"],
+            json!([{"tag": "plant/x"}]),
+            "{r}"
+        );
+    }
+    let r = call_as(&base, PLANT_ADMIN, "delete_tag", json!({"tag": "plant/x"}));
+    assert_eq!(r["structuredContent"], json!({"deleted": "plant/x"}), "{r}");
 
     stop(server);
     std::fs::remove_dir_all(&tmp).unwrap();

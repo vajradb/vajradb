@@ -29,7 +29,7 @@ pub(crate) const MAX_VALUES: i64 = 1_000_000;
 pub fn router(db: Arc<Db>, tokens: Option<Arc<Tokens>>, local: bool) -> Router {
     let router = Router::new()
         .route_service("/mcp", crate::mcp::service(db.clone(), local))
-        .route("/tags", get(tags).put(set_tag))
+        .route("/tags", get(tags).put(set_tag).delete(delete_tag))
         .route("/points", post(write))
         .route("/snapshot", get(current))
         .route("/recorded", get(recorded))
@@ -152,6 +152,32 @@ pub(crate) fn define(db: &Db, tags: &Tags, t: &TagSettings) -> Answer<()> {
     };
     db.catalog.write().unwrap().set(&t.tag, settings)?;
     Ok(())
+}
+
+async fn delete_tag(
+    State(db): State<Arc<Db>>,
+    limit: Limit,
+    Query(q): Query<TagQuery>,
+) -> Answer<StatusCode> {
+    let tags = limit.map(|e| e.0).unwrap_or_default();
+    blocking(db, move |db| {
+        delete(db, &tags, &q.tag)?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
+/// Deletes `tag`: it leaves the catalog, its history is hidden from every query, and its
+/// current value and unsealed points are dropped, on disk before it returns. An error for a
+/// tag outside `tags` (403) or not in the catalog (404). Blocks on disk I/O and the store's
+/// lock, and seals.
+pub(crate) fn delete(db: &Db, tags: &Tags, tag: &str) -> Answer<()> {
+    tags.check(std::iter::once(tag)).map_err(forbidden)?;
+    match db.delete(tag) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(ApiError(StatusCode::NOT_FOUND, format!("no tag {tag:?}"))),
+        Err(e) => Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+    }
 }
 
 #[derive(Deserialize)]

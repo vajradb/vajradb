@@ -16,6 +16,7 @@ The server speaks the [Model Context Protocol](https://modelcontextprotocol.io) 
 | `sql` | `query`, `limit` | The query's `rows` as objects, at most `limit`, and `truncated`, true if there were more |
 | `write_readings` (`write`) | `readings`: a list of `tag`, `t`, `v`, `q` (default 0, Good) | `written`, how many |
 | `define_tag` (`admin`) | `tag`, `codec`, `dev`, `step`, `max_gap` | `defined`, the tag |
+| `delete_tag` (`admin`) | `tag` | `deleted`, the tag |
 
 The first eight are the [HTTP queries](server.md#queries) and [SQL](sql.md) (the same read-only session as Flight SQL, whether or not `--flight` is on), with these differences, which the tools' descriptions also tell the agent:
 
@@ -26,6 +27,8 @@ The first eight are the [HTTP queries](server.md#queries) and [SQL](sql.md) (the
 
 `write_readings` and `define_tag` are [`POST /points` and `PUT /tags`](server.md#writing-readings) as tools: the same checks, and the same answer once on disk. If any reading in a call is refused (a tag not in the catalog, a value that is not finite, a time finer than the unit), none is written. `t` is a whole number in the unit or an RFC 3339 timestamp. A reading at a time the tag already has replaces it, so writing the same readings twice changes nothing. Their annotations mark them as writes that may replace data, so a client asks before running them.
 
+`delete_tag` is [`DELETE /tags`](server.md#deleting-a-tag) as a tool: the tag leaves the catalog and its history, current value and unsealed readings are gone from every answer at once, and there is no undelete through the server. Its annotations mark it destructive and not idempotent (deleting a name again after it was defined again deletes the new history), and its description tells the agent to confirm with the user first.
+
 ## Which token
 
 The tools an agent is offered (`tools/list`) are the ones its token's role allows, and calling another is refused:
@@ -34,9 +37,9 @@ The tools an agent is offered (`tools/list`) are the ones its token's role allow
 |---|---|---|
 | answer questions about the data | `read` | the queries |
 | also record readings (a backfill from a file, a derived value, an operator note as a tag) | `write` | and `write_readings` |
-| also set up or change tags | `admin` | and `define_tag` |
+| also set up, change or delete tags | `admin` | and `define_tag` and `delete_tag` |
 
-Give an agent the lowest role that does the job, in a token of its own so it can be revoked alone. **An agent with `write` can write any tag in the catalog**, including ones fed by connectors, and a reading at an existing time replaces the recorded one, unless its token is [limited to tags starting with a prefix](server.md#1-make-tokens) (`write:derived/`, say): then `write_readings` and `define_tag` say so in their descriptions, and a call naming another tag is a tool error, with nothing written. The limit is on writes: the agent still reads every tag. Without `--tokens` every tool is offered.
+Give an agent the lowest role that does the job, in a token of its own so it can be revoked alone. **An agent with `write` can write any tag in the catalog**, including ones fed by connectors, and a reading at an existing time replaces the recorded one, unless its token is [limited to tags starting with a prefix](server.md#1-make-tokens) (`write:derived/`, say): then `write_readings`, `define_tag` and `delete_tag` say so in their descriptions, and a call naming another tag is a tool error, with nothing written. The limit is on writes: the agent still reads every tag. Without `--tokens` every tool is offered.
 
 ## Connect Claude Code
 
