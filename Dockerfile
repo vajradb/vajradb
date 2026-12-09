@@ -1,16 +1,20 @@
-# The historian server alone, in a small image: docs/user/server.md ("In a container").
+# The historian server and the two connectors, each in a small image of its own: the server by
+# default, a connector with --target (docs/user/install.md, "Container images").
 #
 #   docker build -t vajradb .
+#   docker build --target mqtt -t vajradb-mqtt .
+#   docker build --target opcua -t vajradb-opcua .
 #   docker run -p 8650:8650 -v vajradb-data:/data vajradb
 #
-# By default the server is compiled here. Releases instead put in the binary from their own
-# archives, so the image runs exactly the released binary and builds in seconds, for every
+# By default the programs are compiled here. Releases instead put in the binaries from their
+# own archives, so each image runs exactly the released binary and builds in seconds, for every
 # architecture without emulation (that path has no RUN step):
 #
 #   docker buildx build --build-arg BINARY=prebuilt --build-context binaries=DIR \
-#     --platform linux/amd64,linux/arm64 .
+#     --platform linux/amd64,linux/arm64 [--target mqtt|opcua] .
 #
-# where DIR holds amd64/ and arm64/, each with vajradb-server and an empty data/ directory.
+# where DIR holds amd64/ and arm64/, each with vajradb-server, vajradb-mqtt, vajradb-opcua and
+# an empty data/ directory.
 
 ARG BINARY=build
 
@@ -20,11 +24,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends libclang-dev \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY . .
+# ponytail: all three in one build, whichever image is asked for; the connectors share most
+# of their dependencies with the server, so they add little to it.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
-    cargo build --release --locked -p vajradb-server \
-    && strip -o /vajradb-server target/release/vajradb-server
-# The volume's mount point; owned by the server's user below, so a new volume is too.
+    cargo build --release --locked -p vajradb-server -p vajradb-mqtt -p vajradb-opcua \
+    && for p in vajradb-server vajradb-mqtt vajradb-opcua; do \
+         strip -o /$p target/release/$p; done
+# The volumes' mount point; owned by the programs' user below, so a new volume is too.
 RUN mkdir /data
 
 FROM scratch AS prebuilt
@@ -35,12 +42,32 @@ COPY --from=binaries ${TARGETARCH}/ /
 FROM ${BINARY} AS binary
 
 # glibc, libgcc and CA certificates, no shell; the same Debian release as the build stage.
-FROM gcr.io/distroless/cc-debian13:nonroot
+# Every image runs as distroless's nonroot user, its state in a volume that user owns.
+FROM gcr.io/distroless/cc-debian13:nonroot AS base
 LABEL org.opencontainers.image.source=https://github.com/vajradb/vajradb \
       org.opencontainers.image.licenses=Apache-2.0
+USER 65532:65532
+
+# The MQTT connector, its buffer in the volume /buffer. Give it --broker and --server.
+FROM base AS mqtt
+COPY --from=binary /vajradb-mqtt /usr/local/bin/vajradb-mqtt
+COPY --from=binary --chown=65532:65532 /data /buffer
+VOLUME /buffer
+ENTRYPOINT ["/usr/local/bin/vajradb-mqtt", "--buffer", "/buffer"]
+
+# The OPC UA connector, its buffer (and the OPC UA client's pki/ inside it) in the volume
+# /buffer, and its node list read from /config/nodes.tsv: mount a directory there, so that an
+# edited file is seen on SIGHUP (docker kill -s HUP). Give it --endpoint and --server.
+FROM base AS opcua
+COPY --from=binary /vajradb-opcua /usr/local/bin/vajradb-opcua
+COPY --from=binary --chown=65532:65532 /data /buffer
+VOLUME /buffer
+ENTRYPOINT ["/usr/local/bin/vajradb-opcua", "--buffer", "/buffer", "--nodes", "/config/nodes.tsv"]
+
+# The server, last so that it is what a build without --target makes.
+FROM base AS server
 COPY --from=binary /vajradb-server /usr/local/bin/vajradb-server
 COPY --from=binary --chown=65532:65532 /data /data
-USER 65532:65532
 VOLUME /data
 EXPOSE 8650
 # Every address in the container, so a published port reaches it: on any network other

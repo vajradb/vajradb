@@ -1,12 +1,12 @@
 # Install
 
-VajraDB is four programs: the historian server `vajradb-server`, the connectors `vajradb-mqtt` and `vajradb-opcua`, and the command-line tool `vajradb-cli`. Each [release](https://github.com/vajradb/vajradb/releases) has them built for Linux on x86_64 and aarch64, and the server as a container image. Or build them from source.
+VajraDB is four programs: the historian server `vajradb-server`, the connectors `vajradb-mqtt` and `vajradb-opcua`, and the command-line tool `vajradb-cli`. Each [release](https://github.com/vajradb/vajradb/releases) has them built for Linux on x86_64 and aarch64, and the server and connectors as container images. Or build them from source.
 
 Windows is planned, with the server and connectors as Windows services.
 
 ## From a release
 
-Each release has, per target, a `vajradb-VERSION-TARGET.tar.gz` holding the four programs, and its SHA-256 checksum in a `.sha256` file. The targets are `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu` (64-bit ARM, such as a Raspberry Pi 4 or 5 or most edge gateways). They need glibc 2.35 or newer: Ubuntu 22.04, Debian 12, Fedora 36 or newer. On an older system (RHEL 9 and its rebuilds have 2.34), use the [container image](#container-image) or [build from source](#from-source).
+Each release has, per target, a `vajradb-VERSION-TARGET.tar.gz` holding the four programs, and its SHA-256 checksum in a `.sha256` file. The targets are `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu` (64-bit ARM, such as a Raspberry Pi 4 or 5 or most edge gateways). They need glibc 2.35 or newer: Ubuntu 22.04, Debian 12, Fedora 36 or newer. On an older system (RHEL 9 and its rebuilds have 2.34), use the [container images](#container-images) or [build from source](#from-source).
 
 ```sh
 VERSION=0.1.1
@@ -99,15 +99,39 @@ Enable them as the server: `sudo systemctl enable --now vajradb-mqtt`. A connect
 
 These run without authentication, on `127.0.0.1` only. Before the server listens on any other address, give it tokens and a certificate ([Authentication and TLS](server.md#authentication-and-tls)): add `--tokens`, `--tls-cert` and `--tls-key` to its `ExecStart`, and `--server https://...`, `--server-ca` and `--token-file` to each connector's. Keep the token and key files readable by the `vajradb` user only (`chown vajradb: FILE; chmod 600 FILE`), never in the unit file.
 
-## Container image
+## Container images
 
-Each release publishes the server as `ghcr.io/vajradb/vajradb`, for x86_64 and aarch64, tagged with the version and `latest`:
+Each release publishes the server and the connectors as images, for x86_64 and aarch64, tagged with the version and `latest`: `ghcr.io/vajradb/vajradb`, `ghcr.io/vajradb/vajradb-mqtt` and `ghcr.io/vajradb/vajradb-opcua`. Each runs as a non-root user (uid 65532) with its state in a volume: the server's data directory at `/data`, a connector's buffer at `/buffer`.
 
 ```sh
 docker run -d --name vajradb -p 127.0.0.1:8650:8650 -v vajradb-data:/data ghcr.io/vajradb/vajradb:0.1.1
 ```
 
-See [In a container](server.md#in-a-container) for tokens and TLS in a container. The connectors have no image yet; run them from the release archive.
+See [In a container](server.md#in-a-container) for tokens and TLS in a container.
+
+A connector in a container is not on the server's machine as far as it can tell: give it `--server` (and `--broker` or `--endpoint`) explicitly, since the defaults, `127.0.0.1`, are the container itself. Here the server and the MQTT connector share a Docker network, so the connector reaches the server by its container name:
+
+```sh
+docker network create vajradb
+docker run -d --name vajradb --network vajradb -p 127.0.0.1:8650:8650 -v vajradb-data:/data \
+  ghcr.io/vajradb/vajradb:0.1.1
+docker run -d --name vajradb-mqtt --network vajradb -v vajradb-mqtt-buffer:/buffer \
+  ghcr.io/vajradb/vajradb-mqtt:0.1.1 --broker broker.plant:1883 --server http://vajradb:8650 \
+  --topic 'plant/#' --topic 'spBv1.0/#'
+```
+
+The OPC UA connector reads its [node list](opcua.md#nodes) from `/config/nodes.tsv`: mount the directory holding it at `/config` (a directory rather than the file, so that an edited file is seen: editors replace a file rather than write it in place). After editing it, send SIGHUP to reload it, as `systemctl reload` does for the service:
+
+```sh
+docker run -d --name vajradb-opcua --network vajradb -v vajradb-opcua-buffer:/buffer \
+  -v /etc/vajradb/opcua:/config:ro ghcr.io/vajradb/vajradb-opcua:0.1.1 \
+  --endpoint opc.tcp://plc1:4840/ --server http://vajradb:8650
+docker kill -s HUP vajradb-opcua    # after editing /etc/vajradb/opcua/nodes.tsv
+```
+
+Its OPC UA client keeps its certificates in `pki/` in the buffer volume. Options after the image name are added to the image's (`--buffer /buffer`, and for OPC UA `--nodes /config/nodes.tsv`); a later one wins. For a server with tokens and TLS, mount the token and CA files read-only as for the server and add `--token-file` and `--server-ca`; the files must be readable by uid 65532. `docker stop` sends SIGTERM, on which a connector syncs its buffer and exits; what the server has not taken yet stays in the volume for the next start.
+
+To build the images yourself, in the repository: `docker build -t vajradb .` for the server, and `--target mqtt` or `--target opcua` for a connector.
 
 ## From source
 

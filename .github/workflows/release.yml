@@ -86,10 +86,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
 
-  # The server's container image (Dockerfile), from the server binary in the release's own
-  # archives, so it runs exactly the released binary. That path of the Dockerfile has no RUN
-  # step, so one runner builds both architectures without emulation, in seconds. After the
-  # release, so the image's tags (and latest) only appear for a published release.
+  # The container images (Dockerfile): the server's, and with --target each connector's, from
+  # the binaries in the release's own archives, so they run exactly the released binaries.
+  # That path of the Dockerfile has no RUN step, so one runner builds both architectures
+  # without emulation, in seconds. After the release, so the images' tags (and latest) only
+  # appear for a published release.
   image:
     needs: release
     runs-on: ubuntu-latest
@@ -102,19 +103,23 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      - name: Server binaries by Docker architecture
+      - name: Binaries by Docker architecture
         run: |
           version=${GITHUB_REF_NAME#v}
           for arch in amd64:x86_64 arm64:aarch64; do
             dir=binaries/${arch%%:*}
             mkdir -p "$dir/data"
-            tar xzf "dist/vajradb-$version-${arch##*:}-unknown-linux-gnu.tar.gz" -C "$dir" \
-              --strip-components 1 "vajradb-$version-${arch##*:}-unknown-linux-gnu/vajradb-server"
+            name=vajradb-$version-${arch##*:}-unknown-linux-gnu
+            tar xzf "dist/$name.tar.gz" -C "$dir" --strip-components 1 \
+              "$name/vajradb-server" "$name/vajradb-mqtt" "$name/vajradb-opcua"
           done
-          image=ghcr.io/vajradb/vajradb
           # A pre-release (0.1.0-rc.1) gets its version tag only; latest stays on the last release.
-          tags="$image:$version"; case "$version" in *-*) ;; *) tags="$tags,$image:latest" ;; esac
-          echo "TAGS=$tags" >> "$GITHUB_ENV"
+          tags() {
+            echo -n "ghcr.io/vajradb/$1:$version"
+            case "$version" in *-*) ;; *) echo -n ",ghcr.io/vajradb/$1:latest" ;; esac
+          }
+          { echo "TAGS=$(tags vajradb)"; echo "TAGS_MQTT=$(tags vajradb-mqtt)"
+            echo "TAGS_OPCUA=$(tags vajradb-opcua)"; } >> "$GITHUB_ENV"
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         with:
@@ -129,4 +134,24 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ env.TAGS }}
+          provenance: false
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: mqtt
+          build-args: BINARY=prebuilt
+          build-contexts: binaries=binaries
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ env.TAGS_MQTT }}
+          provenance: false
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: opcua
+          build-args: BINARY=prebuilt
+          build-contexts: binaries=binaries
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ env.TAGS_OPCUA }}
           provenance: false
