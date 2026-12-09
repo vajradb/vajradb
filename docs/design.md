@@ -193,6 +193,15 @@ Points flow from `api` to `snapshot`, which logs them, updates the current value
 - **Other subsystems such historians have are not needed.** Logging replaces the message log; sealed files are immutable, so backup is copying files; totalizers, batch and licensing are out of scope.
 - **Codecs run streaming.** As in established historians, compression happens in the snapshot, one point at a time, so each codec is streaming: per-tag state that takes a point and returns any points now final, plus a call that ends a block. The slice functions in `codec` run the same code over a slice.
 
+### Where the server can be extended
+
+Builds that add to the server (a distribution, an integrator's, a hosted service) should not need to fork it. The places they would hook in are kept narrow now; each becomes a trait, a callback or a public API only when a second implementation needs it (see above), and until then changes keep these paths single.
+
+- **The server as a library.** `vajradb-server` is a binary with private modules. The first extension point is a library target exposing its startup (options, opening the data directory, serving) and its HTTP router, so another binary can add routes and middleware around the same server; `main.rs` then becomes a thin caller.
+- **Who the caller is, in one place.** The token middleware (`auth::check`) and Flight SQL's interceptor turn a request into an identity: a `Role` and the tags it may write (`auth::Tags`). Handlers and MCP tools read only that identity, never the token. Another way to authenticate replaces how the identity is produced (a function from a request's headers to an identity), not the checks that use it.
+- **Every change through few functions.** Readings, tag definitions and deletions go through `api::write_points`, `api::define` and `api::delete`, which HTTP and MCP share, and sealing through `Db::seal`. Recording or mirroring changes hooks in there; a new way to change data goes through them too, not around them.
+- **Replication from files.** Archive files never change once written and are named by their content, their summaries beside them; write-ahead log records are checksummed; compaction and deletion are journaled or recorded. Another copy of a data directory can therefore follow by receiving new archive files and log records, hooked at the seal (`archive.write`) and the log append, without a second storage format.
+
 ## Versioning
 
 From 0.1.0, releases follow [Semantic Versioning](https://semver.org) for what deployments depend on, and `CHANGELOG.md` lists every release's changes.

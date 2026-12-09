@@ -56,6 +56,7 @@ cargo test
 - **Keep it simple.** No abstraction until a second use needs it. No new dependency for what a few lines can do; a dependency that a design decision calls for (for example Vortex or Parquet, see docs/design.md) is fine.
 - **Document guarantees.** Public items say what they guarantee and when they panic.
 - **Every behaviour change has a test**, and updates `docs/` (the user guide too, when users would notice) and the README when it changes what they say, and adds a line under `## [Unreleased]` in `CHANGELOG.md` when users would notice. A new page goes in `docs/SUMMARY.md`. A change that breaks the binaries' options, the HTTP API or opening an older data directory is a breaking change under the versioning policy (docs/design.md): say so in the changelog.
+- **Keep the extension paths single.** Writes, tag definitions and deletions go through `api::write_points`, `api::define` and `api::delete`; a caller's identity comes only from `auth` (role and tags on the request). Don't add a path around them. See "Where the server can be extended" in docs/design.md.
 - **Decisions go in the docs.** A design decision is recorded in `docs/design.md` or `docs/compression.md`, not only in an issue or a commit.
 
 ## Commits and issues
@@ -67,4 +68,4 @@ cargo test
 
 ## Public repository
 
-Everything here is public. Never commit secrets, personal contact details, or private planning notes. Security issues are reported privately (SECURITY.md), never in public issues.
+Everything here is public. Never commit secrets, personal contact details, private planning notes or business plans. Security issues are reported privately (SECURITY.md), never in public issues.
