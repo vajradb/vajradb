@@ -671,6 +671,70 @@ fn metadata_loads_into_the_servers_catalog() {
 }
 
 #[test]
+fn metadata_loads_into_a_stopped_directory() {
+    let dir = temp_dir("metadata-dir");
+    let data = dir.join("data");
+    let d = data.to_str().unwrap();
+    let server = Server::start(&data);
+    for tag in ["plant/a", "plant/b"] {
+        let body = format!(r#"{{"tag":"{tag}","codec":"pla","dev":0.5,"step":0.1}}"#);
+        server.send("PUT", "/tags", &body);
+    }
+    server.send(
+        "PUT",
+        "/tags",
+        r#"{"tag":"plant/b","description":"kept","labels":{"x":"y"}}"#,
+    );
+    let file = dir.join("meta.tsv");
+    let f = file.to_str().unwrap();
+    std::fs::write(
+        &file,
+        "# tag\tdescription\tunit\nplant/a\tFlow\tm3/h\tarea=1\nplant/b\t\tdegC\nplant/zz\tGone\t\n",
+    )
+    .unwrap();
+    // Not while the server has the directory, and not with --server too.
+    let (success, text) = cli(&["metadata", "--dir", d, f]);
+    assert!(!success && text.contains("another process"), "{text}");
+    let (success, text) = cli(&["metadata", "--dir", d, "--server", &server.url(), f]);
+    assert!(!success && text.contains("not both"), "{text}");
+    server.stop();
+
+    let out = ok(&["metadata", "--dir", d, f]);
+    assert!(out.contains("2 tags' metadata set"), "{out}");
+    assert!(out.contains("skipped: plant/zz"), "{out}");
+    // A bad line, or metadata the catalog refuses on any tag: nothing is written.
+    std::fs::write(&file, "plant/a\tNew\t\nplant/b\tx\ty\tnolabel\n").unwrap();
+    let (success, text) = cli(&["metadata", "--dir", d, f]);
+    assert!(!success && text.contains("line 2"), "{text}");
+    std::fs::write(&file, "plant/a\tNew\t\nplant/b\tbell\x07\t\n").unwrap();
+    let (success, text) = cli(&["metadata", "--dir", d, f]);
+    assert!(!success && text.contains("plant/b"), "{text}");
+    // Not a data directory.
+    let nowhere = dir.join("nowhere");
+    let (success, text) = cli(&["metadata", "--dir", nowhere.to_str().unwrap(), f]);
+    assert!(
+        !success && text.contains("no such data directory"),
+        "{text}"
+    );
+    assert!(!nowhere.exists());
+
+    // The server reads the catalog as the server path would have left it.
+    let server = Server::start(&data);
+    let tags: Value = serde_json::from_str(&server.send("GET", "/tags", "")).unwrap();
+    assert_eq!(
+        tags,
+        json!([
+            {"tag": "plant/a", "codec": "pla", "dev": 0.5, "step": 0.1, "max_gap": 0,
+             "description": "Flow", "unit": "m3/h", "labels": {"area": "1"}},
+            {"tag": "plant/b", "codec": "pla", "dev": 0.5, "step": 0.1, "max_gap": 0,
+             "description": "kept", "unit": "degC", "labels": {"x": "y"}},
+        ])
+    );
+    server.stop();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn bench_runs_on_a_csv() {
     let dir = temp_dir("bench");
     let points: Vec<_> = (0..2000).map(|t| (t, reading(t))).collect();

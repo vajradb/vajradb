@@ -35,7 +35,7 @@ const USAGE: &str = "usage:
                      (FILE: a CSV series, or a file export wrote, CSV or .parquet;
                      Parquet with the same columns from other tools too)
   vajradb-cli export [--server URL | --dir DIR] [--tag TAG] [--page N] OUT
-  vajradb-cli metadata [--server URL] FILE
+  vajradb-cli metadata [--server URL | --dir DIR] FILE
                      (FILE: tag metadata, a line per tag: tag<TAB>description<TAB>unit, then
                      optionally a label per column, key=value; vajradb-opcua browse
                      --metadata writes one)
@@ -115,12 +115,13 @@ fn main() -> ExitCode {
             ],
             export,
         ),
-        "metadata" => run(&["--server", "--ca", "--token-file"], |a| {
-            match &a.files[..] {
+        "metadata" => run(
+            &["--server", "--dir", "--ca", "--token-file"],
+            |a| match &a.files[..] {
                 [file] => metadata(&a, file),
                 _ => Err(format!("metadata takes one file\n{USAGE}").into()),
-            }
-        }),
+            },
+        ),
         "compact" => run(&["--dir", "--format"], compact),
         "token" => run(&["--role", "--name"], token),
         "mcp" => run(&["--server", "--ca", "--token-file"], mcp::run),
@@ -636,30 +637,78 @@ fn metadata_file(text: &str) -> Result<Vec<TagMetadata>> {
     Ok(out)
 }
 
-/// Loads a tag metadata file ([`metadata_file`]) into a server's catalog, after checking the
-/// whole file; tags not in the catalog are skipped and named.
+/// Loads a tag metadata file ([`metadata_file`]) into a server's catalog, or with `--dir` into
+/// a stopped data directory's, after checking the whole file; tags not in the catalog are
+/// skipped and named.
 fn metadata(a: &Args, file: &str) -> Result<()> {
     let text = fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
     let lines = metadata_file(&text).map_err(|e| format!("{file}: {e}"))?;
-    let server = a.server()?;
-    let known: Vec<TagSettings> = serde_json::from_slice(&server.send("GET", "/tags", b"")?)?;
-    let known: std::collections::HashSet<String> = known.into_iter().map(|t| t.tag).collect();
-    let (mut set, mut skipped) = (0, vec![]);
-    for m in &lines {
-        if !known.contains(&m.tag) {
-            skipped.push(m.tag.as_str());
-            continue;
+    let (set, skipped) = match a.offline()? {
+        Some(dir) => metadata_offline(dir, &lines)?,
+        None => {
+            let server = a.server()?;
+            let known: Vec<TagSettings> =
+                serde_json::from_slice(&server.send("GET", "/tags", b"")?)?;
+            let known: std::collections::HashSet<String> =
+                known.into_iter().map(|t| t.tag).collect();
+            let (mut set, mut skipped) = (0, vec![]);
+            for m in &lines {
+                if !known.contains(&m.tag) {
+                    skipped.push(m.tag.as_str());
+                } else if m.description.is_some() || m.unit.is_some() || m.labels.is_some() {
+                    server.send("PUT", "/tags", &serde_json::to_vec(m)?)?;
+                    set += 1;
+                }
+            }
+            (set, skipped)
         }
-        if m.description.is_some() || m.unit.is_some() || m.labels.is_some() {
-            server.send("PUT", "/tags", &serde_json::to_vec(m)?)?;
-            set += 1;
-        }
-    }
+    };
     println!("{set} tags' metadata set");
     if !skipped.is_empty() {
         println!("not in the catalog, skipped: {}", skipped.join(", "));
     }
     Ok(())
+}
+
+/// Sets `lines`' metadata in the stopped data directory `dir`, locked as `import --dir` locks
+/// it, as the server's `PUT /tags` would: a field given replaces the tag's, one left out stays.
+/// Every tag's new metadata is checked ([`vajradb::catalog::Metadata::check`]) before any is written. Returns how
+/// many tags were set, and the tags not in the catalog.
+fn metadata_offline<'a>(dir: &Path, lines: &'a [TagMetadata]) -> Result<(usize, Vec<&'a str>)> {
+    if !dir.join("catalog.tsv").exists() && !dir.join("time_unit").exists() {
+        return Err(format!("{}: no such data directory", dir.display()).into());
+    }
+    let _lock = vajradb::lock(dir)?;
+    let mut catalog = Catalog::open_in(dir, None)?;
+    let (mut changes, mut skipped) = (vec![], vec![]);
+    for m in lines {
+        let Some(old) = catalog.metadata(&m.tag) else {
+            skipped.push(m.tag.as_str());
+            continue;
+        };
+        if m.description.is_none() && m.unit.is_none() && m.labels.is_none() {
+            continue;
+        }
+        let mut new = old.clone();
+        if let Some(d) = &m.description {
+            new.description = d.clone();
+        }
+        if let Some(u) = &m.unit {
+            new.unit = u.clone();
+        }
+        if let Some(l) = &m.labels {
+            new.labels = l.clone();
+        }
+        new.check().map_err(|e| format!("{}: {e}", m.tag))?;
+        changes.push((m.tag.as_str(), new));
+    }
+    // ponytail: the catalog is rewritten once per tag; one rewrite for all if files of many
+    // thousands of tags make this slow.
+    let set = changes.len();
+    for (tag, new) in changes {
+        catalog.define(tag, None, Some(new))?;
+    }
+    Ok((set, skipped))
 }
 
 /// Tag settings as `PUT /tags` takes them and `GET /tags` gives them.

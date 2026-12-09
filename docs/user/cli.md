@@ -84,9 +84,10 @@ Export reads each tag in pages of about 100,000 points (`--page N` to change it)
 
 ```sh
 vajradb-cli metadata metadata.tsv
+vajradb-cli metadata --dir ./data metadata.tsv
 ```
 
-Sets tags' [metadata](tags.md#names-paths-and-metadata) on a server from a file, a line per tag: the tag, its description and its unit, separated by tabs, then optionally a label per column, `key=value`. Blank lines and lines starting with `#` are skipped. An empty field, and no labels, leave the tag's as they are; labels given replace its labels. [`vajradb-opcua browse --metadata`](opcua.md#browse-a-server-for-its-nodes) writes such a file.
+Sets tags' [metadata](tags.md#names-paths-and-metadata) on a server, or with `--dir` in a stopped data directory, from a file, a line per tag: the tag, its description and its unit, separated by tabs, then optionally a label per column, `key=value`. Blank lines and lines starting with `#` are skipped. An empty field, and no labels, leave the tag's as they are; labels given replace its labels. [`vajradb-opcua browse --metadata`](opcua.md#browse-a-server-for-its-nodes) writes such a file.
 
 ```text
 # tag	description	unit	labels...
@@ -94,7 +95,9 @@ plant/area1/pump3/flow	Pump 3 discharge flow	m3/h	area=1	kind=pump
 plant/area1/TI-101		degC
 ```
 
-The whole file is checked first: a line without a tag, a tag listed twice, or a label without `=` stops it, naming the line, before anything is sent. Tags not in the server's catalog are skipped and named; the others are set through `PUT /tags`, so it needs an `admin` token (limited to tags, it may set only those). It works through a server only.
+The whole file is checked first: a line without a tag, a tag listed twice, or a label without `=` stops it, naming the line, before anything is sent. Tags not in the server's catalog are skipped and named; the others are set through `PUT /tags`, so it needs an `admin` token (limited to tags, it may set only those).
+
+With `--dir`, it works on a stopped data directory instead, for setting one up before the server first starts (define the tags first, with `import --dir --codec`): the directory is locked as `import --dir` locks it, so it refuses while a server has it, and it must already exist. It sets the metadata as `PUT /tags` would, and skips and names the tags not in the catalog the same way. Before writing, it also checks every tag's new metadata as the catalog will (no control characters; see [Names, paths and metadata](tags.md#names-paths-and-metadata)), so a refused line writes nothing; through a server, tags before it are already set.
 
 ## compact
 
