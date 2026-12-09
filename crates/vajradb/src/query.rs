@@ -1070,6 +1070,62 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Plot over intervals narrower than a seal, so that every block spans several: a day of
+    /// one-second readings sealed hourly, in 1,000 and 5,000 intervals, against what a
+    /// summary-only plot costs (24 intervals, a block each) (`cargo test --release
+    /// narrow_plot_intervals -- --ignored --nocapture`).
+    #[test]
+    #[ignore]
+    fn narrow_plot_intervals() {
+        for format in crate::file::Format::ALL {
+            let dir =
+                std::env::temp_dir().join(format!("vajradb-query-narrow-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let (mut snapshot, mut archive) = open_in(&dir, format);
+            for k in 0..24i64 {
+                for t in k * 3600..(k + 1) * 3600 {
+                    write_all(&mut snapshot, t, GOOD);
+                }
+                snapshot.seal(|b| archive.write(b)).unwrap();
+            }
+            let end = 24 * 3600 - 1;
+            let time = |f: &dyn Fn() -> usize| {
+                let started = std::time::Instant::now();
+                let mut n = 0;
+                for _ in 0..10 {
+                    n = f();
+                }
+                (started.elapsed() / 10, n)
+            };
+            for tag in RANGE_TAGS {
+                let codec = settings(tag).unwrap().codec;
+                let series = || Series::of(&archive, &snapshot, tag, codec, 0, end).unwrap();
+                let (read, points) = time(&|| series().points.len());
+                let s = series();
+                let (floor, _) = time(&|| {
+                    plot(&archive, &snapshot, tag, codec, 0, end, 24)
+                        .unwrap()
+                        .len()
+                });
+                eprintln!(
+                    "{format:?} {tag}: {points} points, read in {read:?}; 24 intervals from summaries {floor:?}"
+                );
+                for intervals in [1000, 5000] {
+                    let (from_points, kept) = time(&|| s.plot(0, end, intervals).len());
+                    let (whole, _) = time(&|| {
+                        plot(&archive, &snapshot, tag, codec, 0, end, intervals)
+                            .unwrap()
+                            .len()
+                    });
+                    eprintln!(
+                        "  {intervals} intervals: {kept} points kept, plot {whole:?}, of which {from_points:?} picking from the points read"
+                    );
+                }
+            }
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
     #[test]
     fn time_weighted_skips_bad_and_clips() {
         let s = series(false);
