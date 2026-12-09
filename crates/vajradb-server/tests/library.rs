@@ -108,3 +108,28 @@ fn extra_route_and_middleware() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+/// `GET /server` counts only the archive's own files, not another tool's beside them.
+#[test]
+fn server_counts_only_its_files() {
+    let tmp = std::env::temp_dir().join(format!("vajradb-library-count-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let archive = tmp.join("archive");
+    std::fs::create_dir_all(archive.join("export.parquet")).unwrap();
+    for f in [
+        "notes.vortex",
+        "0123.late.parquet",
+        "x.summary.vortex",
+        "export.parquet/a",
+    ] {
+        std::fs::write(archive.join(f), "not VajraDB's").unwrap();
+    }
+    let base = start(&tmp, None);
+    let (status, _, body) = get_(&base, "/server", None);
+    assert_eq!(status, 200);
+    let server: serde_json::Value = serde_json::from_str(&body).unwrap();
+    for count in ["data_files", "late_files", "summary_files"] {
+        assert_eq!(server[count], 0, "{count} in {body}");
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+}

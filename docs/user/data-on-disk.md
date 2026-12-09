@@ -20,6 +20,12 @@ One process at a time opens a data directory: the server while it runs, or `vajr
 
 A data directory written by VajraDB 0.1 or later opens in every later release as it is, with no migration step. Going back to an older release after a newer one has written to the directory is not supported, so back it up before upgrading if you might (see [Versioning](../design.md#versioning)).
 
+## Other files in the directory
+
+VajraDB reads, writes and removes only the names listed above, and their temporary files: `catalog.tsv.tmp` and `time_unit.tmp` while those are written, and in `archive/` a name above with `.tmp` added while it is written. `<hash>` and `<seq>` are 16 lowercase hexadecimal digits, and `vortex` may be `parquet`. When the archive opens, it removes the temporary files a crash left behind, and a data or late file whose summary was never written (a crash mid-seal); a compaction removes the files it replaced, and the journal names only files of the archive's own.
+
+Any other file or folder, at the top level or in `archive/`, is left alone: VajraDB never reads, moves or removes it, and it does not stop the directory from opening. A backup agent's marker, another tool's notes or exports, or a folder of copies can sit beside VajraDB's files. Keep them out of `snapshot/`, and do not give them names of the shapes above: `archive/notes.vortex` is left alone, but `archive/0123456789abcdef.vortex` is taken for an archive file. Files of other tools count toward the data directory's size in [`GET /server`](server.md), but not among its data, late or summary files.
+
 ## The time unit
 
 `time_unit` holds the unit of every timestamp in the directory, as one word and a newline: `s`, `ms`, `us` or `ns` (whole seconds, milliseconds, microseconds or nanoseconds since the Unix epoch). It is written once, when the directory is created, and never changes. A directory without it, made by a version from before units were recorded, is in milliseconds; the file is added the first time such a directory is opened. Do not edit it: changing it does not convert the stored times, it only misreads them (see [Time unit](server.md#time-unit)).

@@ -128,7 +128,9 @@ pub struct Archive {
 impl Archive {
     /// Opens the archive in `dir`, creating it if needed, writing new files in `format`.
     /// Files of every format are read. Data files whose summary was never written, and
-    /// temporary files, are left from a crash mid-write and are removed.
+    /// temporary files, are left from a crash mid-write and are removed. Only names the
+    /// archive writes are read or removed ([`kind`], the journal, the deletion record, and
+    /// their temporary files); any other file or folder is left alone.
     pub fn open(dir: &Path, format: Format) -> Result<Self> {
         fs::create_dir_all(dir)?;
         let mut archive = Archive {
@@ -146,10 +148,15 @@ impl Archive {
             .collect::<Result<_>>()?;
         names.sort(); // late files, with fixed-width numbers, in the order written
         for name in &names {
+            let written = name.strip_suffix(".tmp").unwrap_or(name);
+            if kind(written).is_none() && written != JOURNAL && written != DELETED {
+                continue; // not the archive's
+            }
+            if written != name {
+                fs::remove_file(dir.join(name))?;
+                continue;
+            }
             let Some((f, stem)) = Format::of(name) else {
-                if name.ends_with(".tmp") {
-                    fs::remove_file(dir.join(name))?;
-                }
                 continue;
             };
             let ext = f.extension();
@@ -775,6 +782,41 @@ fn runs_of(
 /// tag name has ([`crate::catalog::check_tag`]).
 fn hidden(n: usize, tag: &str) -> String {
     format!("\0{n}\0{tag}")
+}
+
+/// What an archive file is, by its name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// `<hash>.<ext>`: one seal's blocks, or a compaction's.
+    Data,
+    /// `<seq>.late.<ext>`: one seal's late blocks.
+    Late,
+    /// `<hash>.summary.<ext>` or `<seq>.late.summary.<ext>`: a data or late file's summary.
+    Summary,
+}
+
+/// The kind of archive file `name` is, or `None` if the archive never writes that name
+/// (`<16 hex digits>[.late][.summary].<ext>`, `<ext>` a [`Format`]'s extension). The archive
+/// reads and removes only files it names, and leaves any other alone.
+pub fn kind(name: &str) -> Option<Kind> {
+    let (_, stem) = Format::of(name)?;
+    let (stem, summary) = match stem.strip_suffix(".summary") {
+        Some(s) => (s, true),
+        None => (stem, false),
+    };
+    let (stem, late) = match stem.strip_suffix(".late") {
+        Some(s) => (s, true),
+        None => (stem, false),
+    };
+    let hex = |c: u8| c.is_ascii_digit() || (b'a'..=b'f').contains(&c);
+    if stem.len() != 16 || !stem.bytes().all(hex) {
+        return None;
+    }
+    Some(match (summary, late) {
+        (true, _) => Kind::Summary,
+        (false, true) => Kind::Late,
+        (false, false) => Kind::Data,
+    })
 }
 
 /// The name of data file `name`'s summary file.

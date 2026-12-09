@@ -11,10 +11,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
-use vajradb::archive::Archive;
+use vajradb::archive::{self, Archive};
 use vajradb::catalog::{Codec, Settings, Unit};
 use vajradb::codec::Point;
-use vajradb::file::Format;
 use vajradb::query::{self, Series};
 use vajradb::snapshot::{Quality, Snapshot};
 
@@ -486,26 +485,18 @@ pub(crate) fn server_of(db: &Db) -> Answer<Server> {
     };
     let io = |e: std::io::Error| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     s.bytes = size(&r.dir).map_err(io)?;
-    // ponytail: counted by name (see the archive module's file names), not from the
-    // archive's index, so a query never waits on the store's lock for it.
+    // ponytail: counted by name (`archive::kind`), not from the archive's index, so a query
+    // never waits on the store's lock for it.
     for e in std::fs::read_dir(r.dir.join("archive"))
         .map_err(io)?
         .flatten()
     {
-        let name = e.file_name();
-        let name = name.to_string_lossy();
-        let Some((stem, ext)) = name.rsplit_once('.') else {
-            continue;
-        };
-        if !Format::ALL.iter().any(|f| f.extension() == ext) {
-            continue; // the compaction journal, a file being written
-        }
-        if stem.ends_with(".summary") {
-            s.summary_files += 1;
-        } else if stem.ends_with(".late") {
-            s.late_files += 1;
-        } else {
-            s.data_files += 1;
+        match archive::kind(&e.file_name().to_string_lossy()) {
+            Some(archive::Kind::Data) => s.data_files += 1,
+            Some(archive::Kind::Late) => s.late_files += 1,
+            Some(archive::Kind::Summary) => s.summary_files += 1,
+            // The compaction journal, a file being written, a file of another tool's.
+            None => {}
         }
     }
     Ok(s)

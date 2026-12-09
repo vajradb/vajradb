@@ -20,6 +20,7 @@ Every notable change to VajraDB is listed here. The format follows [Keep a Chang
 
 ### Fixed
 
+- Files and folders of other tools in the data directory are left alone: the archive no longer removes an unknown file with a `.vortex`, `.parquet` or `.tmp` extension in `archive/`, nor refuses to open beside a folder or an unreadable file with such a name, and `GET /server` no longer counts them among its files. The names VajraDB owns are listed in docs/user/data-on-disk.md (Other files in the directory).
 - `vajradb-opcua` deletes a second subscription, or a second monitored item for a node, should a reconnect leave one, so a node's values are not received twice.
 - After a compaction that rewrote a data file with the same contents, queries no longer return that file's readings twice until the server restarts.
 
