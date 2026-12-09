@@ -1,23 +1,33 @@
-//! Runs an OPC UA server in-process (async-opcua's), a `vajradb-server` and the connector,
+//! Runs an OPC UA server in-process (async-opcua's, with a node manager that refuses nodes it
+//! does not have), a `vajradb-server` and the connector,
 //! changes values (Good, Uncertain, Bad, and some that are not numbers) and checks the server
 //! stored them under the right tags with their quality, then restarts the OPC UA server and
-//! checks the connector subscribes again. Also checks that a stopped connector exits 0 and keeps
-//! what it took.
+//! checks the connector subscribes again. Also checks that a node refused at first is taken
+//! once the running server gains it, and that a stopped connector exits 0 and keeps what it took.
 //!
 //! The server binary must be built: `cargo test` at the workspace root builds it; alone, run
 //! `cargo build -p vajradb-server` first.
 #![cfg(unix)]
 
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use opcua::server::node_manager::memory::{SimpleNodeManager, simple_node_manager};
-use opcua::server::{ServerBuilder, ServerHandle, diagnostics::NamespaceMetadata};
-use opcua::types::{DataValue, DateTime, NodeId, StatusCode, Variant};
+use opcua::server::address_space::AddressSpace;
+use opcua::server::node_manager::memory::{
+    InMemoryNodeManager, InMemoryNodeManagerBuilder, InMemoryNodeManagerImpl,
+    InMemoryNodeManagerImplBuilder, SimpleNodeManagerBuilder,
+};
+use opcua::server::node_manager::{MonitoredItemRef, RequestContext, ServerContext};
+use opcua::server::{
+    CreateMonitoredItem, ServerBuilder, ServerHandle, diagnostics::NamespaceMetadata,
+};
+use opcua::sync::RwLock;
+use opcua::types::{DataValue, DateTime, NodeId, StatusCode, TimestampsToReturn, Variant};
 use serde_json::{Value, json};
 
 /// A child process, killed when dropped so a failed test leaves none behind.
@@ -127,32 +137,74 @@ const VARIABLES: [(&str, &str); 5] = [
 ];
 const GOOD: u32 = 0;
 
-/// A second namespace, which only [`UaServer::start_with_later`] has, holding variable
-/// `Later`; it is namespace [`LATER_NS`].
-const LATER: &str = "urn:vajradb-test-later";
-const LATER_NS: u16 = 3;
+/// The test server's node manager: async-opcua's in-memory one, except that it refuses a
+/// monitored item for a node it does not have (BadNodeIdUnknown), as real servers do (the
+/// stock managers take it and report its value Bad), and counts the monitored items it holds
+/// for each node.
+struct Refusing {
+    namespaces: Vec<NamespaceMetadata>,
+    items: Mutex<HashMap<NodeId, usize>>,
+}
+
+#[async_trait::async_trait]
+impl InMemoryNodeManagerImpl for Refusing {
+    async fn init(&self, _: &mut AddressSpace, _: ServerContext) {}
+
+    fn name(&self) -> &str {
+        "test"
+    }
+
+    fn namespaces(&self) -> Vec<NamespaceMetadata> {
+        self.namespaces.clone()
+    }
+
+    async fn create_value_monitored_items(
+        &self,
+        context: &RequestContext,
+        address_space: &RwLock<AddressSpace>,
+        items: &mut [&mut &mut CreateMonitoredItem],
+    ) {
+        let space = address_space.read();
+        let mut held = self.items.lock().unwrap();
+        for item in items.iter_mut() {
+            let node = item.item_to_monitor().node_id.clone();
+            if !space.node_exists(&node) {
+                item.set_status(StatusCode::BadNodeIdUnknown);
+                continue;
+            }
+            let value = space.read(
+                context,
+                item.item_to_monitor(),
+                0.0,
+                TimestampsToReturn::Both,
+            );
+            item.set_initial_value(value);
+            item.set_status(StatusCode::Good);
+            *held.entry(node).or_default() += 1;
+        }
+    }
+
+    async fn delete_monitored_items(&self, _: &RequestContext, items: &[&MonitoredItemRef]) {
+        let mut held = self.items.lock().unwrap();
+        for item in items {
+            *held.entry(item.node_id().clone()).or_default() -= 1;
+        }
+    }
+}
+
+type Nodes = InMemoryNodeManager<Refusing>;
 
 /// An OPC UA server, anonymous with security None, on `127.0.0.1:port`, with the
-/// [`VARIABLES`] in namespace [`NAMESPACE`]; stopped when dropped.
+/// [`VARIABLES`] in namespace [`NAMESPACE`], managed by [`Refusing`]; stopped when dropped.
 struct UaServer {
     handle: ServerHandle,
-    nodes: Arc<SimpleNodeManager>,
+    nodes: Arc<Nodes>,
     ns: u16,
-    later: Option<Arc<SimpleNodeManager>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl UaServer {
     fn start(port: u16, pki: &Path) -> UaServer {
-        Self::start_as(port, pki, false)
-    }
-
-    /// With namespace [`LATER`] too.
-    fn start_with_later(port: u16, pki: &Path) -> UaServer {
-        Self::start_as(port, pki, true)
-    }
-
-    fn start_as(port: u16, pki: &Path, later: bool) -> UaServer {
         let (tx, rx) = std::sync::mpsc::channel();
         let pki = pki.to_path_buf();
         let thread = std::thread::spawn(move || {
@@ -166,33 +218,24 @@ impl UaServer {
                     namespace_uri: NAMESPACE.into(),
                     ..Default::default()
                 };
-                let mut builder = ServerBuilder::new_anonymous("vajradb test server")
+                // The simple manager's builder registers the namespace.
+                let refusing = |context, space: &mut AddressSpace| Refusing {
+                    namespaces: SimpleNodeManagerBuilder::new(namespace, "test")
+                        .build(context, space)
+                        .namespaces(),
+                    items: Mutex::default(),
+                };
+                let (server, handle) = ServerBuilder::new_anonymous("vajradb test server")
                     .application_uri("urn:vajradb-test-server")
                     .host("127.0.0.1")
                     .port(port)
                     .pki_dir(pki)
                     .create_sample_keypair(false)
-                    .with_node_manager(simple_node_manager(namespace, "test"));
-                if later {
-                    let namespace = NamespaceMetadata {
-                        namespace_uri: LATER.into(),
-                        ..Default::default()
-                    };
-                    builder = builder.with_node_manager(simple_node_manager(namespace, "later"));
-                }
-                let (server, handle) = builder.build().unwrap();
-                let managers = handle.node_managers();
-                let nodes = managers.get_by_name::<SimpleNodeManager>("test").unwrap();
+                    .with_node_manager(InMemoryNodeManagerBuilder::new(refusing))
+                    .build()
+                    .unwrap();
+                let nodes = handle.node_managers().get_by_name::<Nodes>("test").unwrap();
                 let ns = handle.get_namespace_index(NAMESPACE).unwrap();
-                let later = managers.get_by_name::<SimpleNodeManager>("later");
-                if let Some(later) = &later {
-                    use opcua::nodes::Variable;
-                    assert_eq!(handle.get_namespace_index(LATER), Some(LATER_NS));
-                    let id = NodeId::new(LATER_NS, "Later");
-                    let variable = Variable::new(&id, "Later", "Later", 0.0f64);
-                    let mut space = later.address_space().write();
-                    space.add_variables(vec![variable], &NodeId::objects_folder_id());
-                }
                 {
                     use opcua::nodes::Variable;
                     let mut space = nodes.address_space().write();
@@ -214,11 +257,11 @@ impl UaServer {
                         .collect();
                     space.add_variables(variables, &folder);
                 }
-                tx.send((handle.clone(), nodes, ns, later)).unwrap();
+                tx.send((handle.clone(), nodes, ns)).unwrap();
                 server.run().await.unwrap();
             });
         });
-        let (handle, nodes, ns, later) = rx.recv().unwrap();
+        let (handle, nodes, ns) = rx.recv().unwrap();
         // Wait until it listens.
         let deadline = Instant::now() + Duration::from_secs(10);
         while TcpStream::connect(("127.0.0.1", port)).is_err() {
@@ -229,9 +272,21 @@ impl UaServer {
             handle,
             nodes,
             ns,
-            later,
             thread: Some(thread),
         }
+    }
+
+    /// Adds a variable `name` (a Double, 0) to folder `Plant` while the server runs.
+    fn add(&self, name: &str) {
+        let variable = opcua::nodes::Variable::new(&NodeId::new(self.ns, name), name, name, 0.0f64);
+        let mut space = self.nodes.address_space().write();
+        space.add_variables(vec![variable], &NodeId::new(self.ns, "Plant"));
+    }
+
+    /// How many monitored items the server holds for each node it has taken one for.
+    fn items(&self) -> HashMap<String, usize> {
+        let held = self.nodes.inner().items.lock().unwrap();
+        held.iter().map(|(n, &k)| (n.to_string(), k)).collect()
     }
 
     /// Sets variable `name` to `value` with `status`, at `t` (milliseconds since the epoch) as
@@ -246,11 +301,8 @@ impl UaServer {
             server_timestamp: Some(DateTime::now()),
             ..Default::default()
         };
-        let (nodes, id) = match (&self.later, name) {
-            (Some(later), "Later") => (later, NodeId::new(LATER_NS, name)),
-            _ => (&self.nodes, NodeId::new(self.ns, name)),
-        };
-        nodes
+        let id = NodeId::new(self.ns, name);
+        self.nodes
             .set_value(self.handle.subscriptions(), &id, None, dv)
             .unwrap();
         // More than a publishing interval, so the server's queue of one change never overflows.
@@ -484,16 +536,16 @@ fn refused_nodes_are_asked_for_again() {
     let (s, ua, _server) = Setup::new("refused", None);
     let settings = json!({"tag": "plant/later", "codec": "lossless"}).to_string();
     assert_eq!(http(&s.addr, "PUT", "/tags", &settings).0, 204);
-    // In a namespace this OPC UA server does not have: refused.
-    let mut list = std::fs::read_to_string(&s.nodes).unwrap();
-    list += &format!("ns={LATER_NS};s=Later\tplant/later\n");
+    // A node this OPC UA server does not have yet: refused.
+    let later = format!("ns={};s=Later", ua.ns);
+    let list = std::fs::read_to_string(&s.nodes).unwrap() + &format!("{later}\tplant/later\n");
     std::fs::write(&s.nodes, list).unwrap();
     let _connector = s.connector_saying("100", "subscribed to 5 of 6 nodes");
+    assert_eq!(ua.items().get(&later), None);
 
-    // The OPC UA server is replaced by one that has the node (a new configuration, say): the
-    // connector, still running, reconnects and asks again, and the server takes it now.
-    drop(ua);
-    let ua = UaServer::start_with_later(s.ua_port, &s.pki);
+    // The server gains the node while both run (a new PLC program, say): the connector asks
+    // again and the server takes it now.
+    ua.add("Later");
     let t0 = now_ms() + 60_000;
     let got = set_until_stored(&s, &ua, "Later", "plant/later", t0);
     assert!(
@@ -505,12 +557,10 @@ fn refused_nodes_are_asked_for_again() {
             .all(|&(t, v, q)| t == t0 + v as i64 * 1000 && q == GOOD),
         "{got:?}"
     );
-    // The nodes taken from the start came back too.
-    let got = set_until_stored(&s, &ua, "Temp", "plant/TI-101", t0);
-    assert!(
-        !got.is_empty(),
-        "nothing stored for a node subscribed from the start"
-    );
+    // One monitored item for each node, the one refused at first included.
+    let items = ua.items();
+    assert_eq!(items.len(), 6, "{items:?}");
+    assert!(items.values().all(|&k| k == 1), "{items:?}");
     drop(_connector);
     drop(_server);
     let _ = std::fs::remove_dir_all(&s.dir);

@@ -19,6 +19,8 @@ arrow-flight = { version = "60.2", features = ["flight-sql"] }
 arrow-schema = "60.2"
 arrow-select = "60.2"
 async-opcua = { version = "0.19", default-features = false }
+# The OPC UA connector's tests implement async-opcua's node-manager trait, an async_trait.
+async-trait = "0.1"
 axum = "0.8"
 # HTTPS for the server, with rustls (no OpenSSL).
 axum-server = { version = "0.9", features = ["tls-rustls"] }

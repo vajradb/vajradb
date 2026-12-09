@@ -15,4 +15,5 @@ vajradb-connect.workspace = true
 [dev-dependencies]
 aws-lc-rs.workspace = true
 async-opcua = { workspace = true, features = ["server"] }
+async-trait.workspace = true
 serde_json.workspace = true
