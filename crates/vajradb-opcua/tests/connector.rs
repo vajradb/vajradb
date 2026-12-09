@@ -566,6 +566,37 @@ fn refused_nodes_are_asked_for_again() {
     let _ = std::fs::remove_dir_all(&s.dir);
 }
 
+#[test]
+fn a_reconnect_asks_for_refused_nodes_at_once() {
+    let (s, ua, _server) = Setup::new("backoff", None);
+    let settings = json!({"tag": "plant/later", "codec": "lossless"}).to_string();
+    assert_eq!(http(&s.addr, "PUT", "/tags", &settings).0, 204);
+    let list = std::fs::read_to_string(&s.nodes).unwrap()
+        + &format!("ns={};s=Later\tplant/later\n", ua.ns);
+    std::fs::write(&s.nodes, list).unwrap();
+    let _connector = s.connector_saying("100", "subscribed to 5 of 6 nodes");
+    // Refused at once and after 5 seconds: the next try is 10 seconds later, 15 from the start.
+    std::thread::sleep(Duration::from_secs(6));
+
+    // The OPC UA server is replaced by one that has the node: the connector reconnects and
+    // asks at once, rather than when the wait it had reached runs out.
+    drop(ua);
+    let ua = UaServer::start(s.ua_port, &s.pki);
+    ua.add("Later");
+    let back = Instant::now();
+    let t0 = now_ms() + 60_000;
+    let got = set_until_stored(&s, &ua, "Later", "plant/later", t0);
+    assert!(!got.is_empty(), "nothing stored for the refused node");
+    let took = back.elapsed();
+    assert!(
+        took < Duration::from_secs(5),
+        "taken {took:?} after the restart"
+    );
+    drop(_connector);
+    drop(_server);
+    let _ = std::fs::remove_dir_all(&s.dir);
+}
+
 /// Sends `signal` (`HUP`, `TERM`) to `p`.
 fn signal(p: &Process, signal: &str) {
     let pid = p.0.id().to_string();

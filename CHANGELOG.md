@@ -9,6 +9,10 @@ Every notable change to VajraDB is listed here. The format follows [Keep a Chang
 - **`GET /server` and MCP's `server` tool** (role `read`): how the server runs, read-only: the version, the time unit, `--seal-every` and when the last seal ended, `--format`, Flight SQL's address, whether TLS and tokens are on, and the data directory's size and data, late and summary file counts; never a path or a secret (docs/user/server.md, How the server runs).
 - **Tokens limited to tags**: in the tokens file, `write:PREFIX` or `admin:PREFIX` lets a token write readings and define tags only for tags starting with `PREFIX`; a batch with any other tag gets `403` (a tool error over MCP) and nothing is written. Reads are not limited. Existing tokens files are read as before (docs/user/server.md, Make tokens).
 
+### Changed
+
+- `vajradb-opcua` asks for refused nodes at once when the connection to the OPC UA server comes back, and the waits between tries start again from 5 seconds, instead of going on from up to a minute.
+
 ## [0.1.1] - 2026-12-08
 
 Compaction, plot and time-weighted queries from summaries, MCP for AI agents, OPC UA browsing and node-list reloads, and streaming imports, including Parquet from other tools.

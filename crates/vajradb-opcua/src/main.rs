@@ -35,6 +35,7 @@ use opcua::types::{
     DataValue, EndpointDescription, MessageSecurityMode, MonitoredItemCreateRequest, NodeId,
     StatusCode, TimestampsToReturn, UserTokenPolicy,
 };
+use tokio::sync::Notify;
 use vajradb_connect::{Buffer, Counts};
 
 const USAGE: &str = "usage: vajradb-opcua --nodes FILE [--endpoint URL] [--server URL] \
@@ -177,12 +178,13 @@ fn run() -> Result<(), String> {
     let _guard = rt.enter();
     // ponytail: with security None the client needs no certificate, but the stack still makes
     // its PKI folders; they go in the buffer directory until encryption needs a `--pki` option.
-    let session = connect(&c.endpoint, &c.buffer.join("pki"))?;
+    let (session, reconnected) = connect(&c.endpoint, &c.buffer.join("pki"))?;
     let (tx, rx) = std::sync::mpsc::channel();
     // The node list, replaced as a whole when it is reloaded (SIGHUP).
     let tags: Tags = Arc::new(Mutex::new(nodes.into_iter().collect()));
     rt.spawn(subscribe(
         session.clone(),
+        reconnected,
         tags.clone(),
         c.nodes.clone(),
         tx,
@@ -261,7 +263,7 @@ fn run_browse() -> Result<(), String> {
         .expect("runtime");
     rt.block_on(async {
         let pki = std::env::temp_dir().join("vajradb-opcua-pki");
-        let session = connect(&endpoint, &pki)?;
+        let (session, _) = connect(&endpoint, &pki)?;
         tokio::time::timeout(CONNECT, session.wait_for_connection())
             .await
             .map_err(|_| format!("--endpoint {endpoint}: no connection within {CONNECT:?}"))?;
@@ -288,8 +290,9 @@ const CONNECT: Duration = Duration::from_secs(10);
 
 /// A session with `endpoint` (security policy None, anonymous), its event loop running on the
 /// current runtime: it connects, and reconnects whenever the connection is lost, forever. The
-/// client stack's certificate folders go in `pki`.
-fn connect(endpoint: &str, pki: &Path) -> Result<Arc<Session>, String> {
+/// client stack's certificate folders go in `pki`. The `Notify` is notified each time the
+/// session connects, once the client stack has moved or recreated the subscriptions.
+fn connect(endpoint: &str, pki: &Path) -> Result<(Arc<Session>, Arc<Notify>), String> {
     let mut client = ClientBuilder::new()
         .application_name("VajraDB OPC UA connector")
         .application_uri("urn:vajradb-opcua")
@@ -311,14 +314,23 @@ fn connect(endpoint: &str, pki: &Path) -> Result<Arc<Session>, String> {
     let (session, event_loop) = client
         .connect_to_endpoint_directly(description, IdentityToken::Anonymous)
         .map_err(|e| format!("--endpoint {endpoint}: {e}"))?;
-    tokio::spawn(watch(event_loop, session.clone(), endpoint.to_string()));
-    Ok(session)
+    let reconnected = Arc::new(Notify::new());
+    let watching = watch(
+        event_loop,
+        session.clone(),
+        reconnected.clone(),
+        endpoint.to_string(),
+    );
+    tokio::spawn(watching);
+    Ok((session, reconnected))
 }
 
-/// Runs the session's event loop, logging when the connection is lost and comes back.
+/// Runs the session's event loop, logging when the connection is lost and comes back, and
+/// notifying `reconnected` when it is back.
 async fn watch(
     event_loop: SessionEventLoop<TcpConnector>,
     session: Arc<Session>,
+    reconnected: Arc<Notify>,
     endpoint: String,
 ) {
     let events = event_loop.enter();
@@ -334,6 +346,7 @@ async fn watch(
                 // the subscription was transferred or recreated: without a nudge it never asks
                 // for data again.
                 session.trigger_publish_now();
+                reconnected.notify_one();
             }
             Ok(_) => {}
             Err(s) => eprintln!("OPC UA server {endpoint}: {s}"),
@@ -342,8 +355,8 @@ async fn watch(
 }
 
 /// The first wait before refused nodes are asked for again, doubled after each refusal up to
-/// [`RETRY_MAX`]; also how often a subscription with every node is checked, to catch nodes the
-/// client stack could not recreate after a reconnect.
+/// [`RETRY_MAX`] and back to this after each reconnect; also how often a subscription with
+/// every node is checked, to catch nodes the client stack could not recreate after a reconnect.
 const RETRY_MIN: Duration = Duration::from_secs(5);
 /// The longest wait between two tries at refused nodes.
 const RETRY_MAX: Duration = Duration::from_secs(60);
@@ -355,11 +368,13 @@ type Tags = Arc<Mutex<HashMap<NodeId, String>>>;
 /// once the OPC UA server takes it, and prints `subscribed to N of M nodes` after the first try
 /// at the nodes. Nodes the server refuses (an unknown node id, say) are logged and asked for
 /// again, after [`RETRY_MIN`] then doubling up to [`RETRY_MAX`], until the server takes them;
-/// and so are nodes the client stack could not subscribe to again after a reconnect. On SIGHUP
-/// it rereads the node list from `path` ([`reload`]) and subscribes at once to the nodes added
-/// and drops those removed. Data changes go to `tx`.
+/// and so are nodes the client stack could not subscribe to again after a reconnect. Each
+/// reconnect (`reconnected`) asks at once, and the waits start again from [`RETRY_MIN`]. On
+/// SIGHUP it rereads the node list from `path` ([`reload`]) and subscribes at once to the nodes
+/// added and drops those removed. Data changes go to `tx`.
 async fn subscribe(
     session: Arc<Session>,
+    reconnected: Arc<Notify>,
     tags: Tags,
     path: PathBuf,
     tx: Sender<(NodeId, DataValue)>,
@@ -395,6 +410,7 @@ async fn subscribe(
                 reload(&path, &tags);
                 wait = RETRY_MIN;
             }
+            _ = reconnected.notified() => wait = RETRY_MIN,
         }
     }
 }
