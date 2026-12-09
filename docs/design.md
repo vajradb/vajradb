@@ -127,7 +127,6 @@ They live in the core library (`query`), so the server, the command-line tool an
   - **The server's log record, in segments.** Each append is one record (length, xxh64 checksum, payload), as in the server's write-ahead log, so a record torn by a crash is cut off on open. Records go to numbered segment files (16 MB, or a quarter of the buffer if smaller); a `read` file holds how far the server has taken, written by rename after each batch. A segment is deleted once fully taken, so the buffer shrinks while it drains instead of only when it is empty. One process owns a buffer: `Buffer::open` takes the standard library's advisory file lock (`File::try_lock`) on a `lock` file in the directory and holds it while the buffer is open; the operating system drops it with the process, so a kill never leaves it held, and there is no stale-lock cleanup to get wrong. A second connector on the directory exits with an error naming it. `vajradb-connect` does not use the `vajradb` library: that would put Arrow, Vortex and Parquet on every edge gateway for a few dozen lines of record code.
   - **At least once.** The read position is not synced, and a batch the server stored before the connector died is not marked taken, so either is sent again; a reading at a time that already has one replaces it, so the server keeps one copy.
   - **Full means new readings are dropped**, loudly (logged once when it fills, counted, logged again when there is room), and their messages still acknowledged. Holding off the broker instead would stall the MQTT connection (its keep-alives run on the same loop) and only move the overflow to the broker, whose limits are less visible; dropping old readings would mean rewriting the oldest segment. Dropping the newest keeps the buffer a plain append-only log, and the size is a setting.
-- Asset hierarchy and event frames as metadata, in a separate relational store. Later, if at all.
 
 ## Deployment
 
@@ -190,12 +189,12 @@ Points flow from `api` to `snapshot`, which logs them, updates the current value
 
 ### Where the server can be extended
 
-Builds that add to the server (a distribution, an integrator's, a hosted service) should not need to fork it. The places they would hook in are kept narrow now; each becomes a trait, a callback or a public API only when a second implementation needs it (see above), and until then changes keep these paths single.
+Programs that add to the server (a distribution, an integration, a test harness) should not need to fork it. The places they would hook in are kept narrow now; each becomes a trait, a callback or a public API only when a second implementation needs it (see above), and until then changes keep these paths single.
 
 - **The server as a library.** `vajradb-server` is a binary with private modules. The first extension point is a library target exposing its startup (options, opening the data directory, serving) and its HTTP router, so another binary can add routes and middleware around the same server; `main.rs` then becomes a thin caller.
 - **Who the caller is, in one place.** The token middleware (`auth::check`) and Flight SQL's interceptor turn a request into an identity: a `Role` and the tags it may write (`auth::Tags`). Handlers and MCP tools read only that identity, never the token. Another way to authenticate replaces how the identity is produced (a function from a request's headers to an identity), not the checks that use it.
 - **Every change through few functions.** Readings, tag definitions and deletions go through `api::write_points`, `api::define` and `api::delete`, which HTTP and MCP share, and sealing through `Db::seal`. Recording or mirroring changes hooks in there; a new way to change data goes through them too, not around them.
-- **Replication from files.** Archive files never change once written and are named by their content, their summaries beside them; write-ahead log records are checksummed; compaction and deletion are journaled or recorded. Another copy of a data directory can therefore follow by receiving new archive files and log records, hooked at the seal (`archive.write`) and the log append, without a second storage format.
+- **Seal and log append in one place each.** New archive files are written only at a seal (`archive.write`, called from `Db::seal`), and readings reach the write-ahead log only through the snapshot's write, so anything that must see every new file or record attaches there.
 
 ## Versioning
 
