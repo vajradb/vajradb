@@ -40,6 +40,7 @@ const USAGE: &str = "usage:
                      optionally a label per column, key=value; vajradb-opcua browse
                      --metadata writes one)
   vajradb-cli compact --dir DIR [--format vortex|parquet]
+  vajradb-cli delete --dir DIR --tag TAG [--format vortex|parquet]
   vajradb-cli inspect FILE
   vajradb-cli bench [FILE]
   vajradb-cli token --role read|write|admin [--name NAME] OUT
@@ -60,7 +61,8 @@ const USAGE: &str = "usage:
             none)
   --batch   points per write (default 10000)
   --page    export: about how many points to read and write at a time (default 100000)
-  --format  file format of the archive files import --dir or compact writes (default: vortex)
+  --format  file format of the archive files import --dir, compact or delete writes
+            (default: vortex)
   --unit    import: the unit of the file's times, s, ms, us or ns (default: the unit an
             exported file names, else the server's or the directory's); they are converted to
             the server's or directory's unit, and a time that would lose precision or overflow
@@ -123,6 +125,7 @@ fn main() -> ExitCode {
             },
         ),
         "compact" => run(&["--dir", "--format"], compact),
+        "delete" => run(&["--dir", "--tag", "--format"], delete),
         "token" => run(&["--role", "--name"], token),
         "mcp" => run(&["--server", "--ca", "--token-file"], mcp::run),
         "inspect" => run(&[], |a| match &a.files[..] {
@@ -933,11 +936,43 @@ impl Dir {
 /// stopping, then folds every late file into the archive's data files ([`Archive::compact`]),
 /// and says how many it folded in.
 fn compact(a: Args) -> Result<()> {
+    let mut d = stopped(&a, "compact")?;
+    // Sealed first, so the snapshot holds no late points and answers stay bit for bit.
+    d.snapshot.seal(|blocks| d.archive.write(blocks))?;
+    let late = d.archive.late_files();
+    d.archive
+        .compact(|tag| d.catalog.get(tag).map(|s| s.codec))?;
+    println!("folded {late} late files into the archive");
+    Ok(())
+}
+
+/// Deletes a tag in a stopped data directory as the server does (`DELETE /tags`): seals, so
+/// its unsealed points leave the log, hides its history in the archive, forgets its current
+/// value, then removes it from the catalog. An unknown tag is an error, changing nothing.
+fn delete(a: Args) -> Result<()> {
+    let Some(tag) = a.get("--tag") else {
+        return Err(format!("delete needs --tag\n{USAGE}").into());
+    };
+    let mut d = stopped(&a, "delete")?;
+    if d.catalog.get(tag).is_none() {
+        return Err(format!("{tag}: no such tag").into());
+    }
+    d.snapshot.seal(|blocks| d.archive.write(blocks))?;
+    d.archive.delete(tag)?;
+    d.snapshot.forget(tag)?;
+    d.catalog.remove(tag)?;
+    println!("deleted {tag}");
+    Ok(())
+}
+
+/// The existing data directory `--dir` names, locked and opened, new archive files in the
+/// `--format` given; for `command`, which takes no file.
+fn stopped(a: &Args, command: &str) -> Result<Dir> {
     let Some(dir) = a.get("--dir").map(Path::new) else {
-        return Err(format!("compact needs --dir\n{USAGE}").into());
+        return Err(format!("{command} needs --dir\n{USAGE}").into());
     };
     if let Some(f) = a.files.first() {
-        return Err(format!("compact takes no file: {f:?}\n{USAGE}").into());
+        return Err(format!("{command} takes no file: {f:?}\n{USAGE}").into());
     }
     if !dir.join("catalog.tsv").exists() && !dir.join("time_unit").exists() {
         return Err(format!("{}: no such data directory", dir.display()).into());
@@ -949,14 +984,7 @@ fn compact(a: Args) -> Result<()> {
             .find(|x| x.extension() == f)
             .ok_or(format!("--format: no format {f:?}"))?,
     };
-    let mut d = Dir::open(dir, format, None, |_| Ok(()))?;
-    // Sealed first, so the snapshot holds no late points and answers stay bit for bit.
-    d.snapshot.seal(|blocks| d.archive.write(blocks))?;
-    let late = d.archive.late_files();
-    d.archive
-        .compact(|tag| d.catalog.get(tag).map(|s| s.codec))?;
-    println!("folded {late} late files into the archive");
-    Ok(())
+    Dir::open(dir, format, None, |_| Ok(()))
 }
 
 /// Makes a token: 32 random bytes in hex, written to a new file readable by its owner only;

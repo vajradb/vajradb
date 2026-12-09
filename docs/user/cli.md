@@ -1,6 +1,6 @@
 # The command-line tool
 
-`vajradb-cli` does admin and offline work: importing CSV series, exporting tags as plain files, compacting a stopped data directory, looking inside archive files, and measuring compression.
+`vajradb-cli` does admin and offline work: importing CSV series, exporting tags as plain files, compacting a stopped data directory or deleting a tag in one, looking inside archive files, and measuring compression.
 
 ```sh
 cargo run --release -p vajradb-cli -- COMMAND [OPTIONS]
@@ -106,6 +106,14 @@ vajradb-cli compact --dir data
 ```
 
 Folds the late readings of a stopped data directory into its archive's data files and removes the late files (see [Data on disk](data-on-disk.md)), as the server does after a seal once 16 late files have piled up: after an offline import of late readings, say, or whenever you want reads to stop merging them. It first seals what the directory's snapshot holds, as the server does when it stops, then prints how many late files it folded in. Every query answers as before. Like an offline import, it takes the directory's lock and refuses a directory a running server holds, and it refuses a path that is not a data directory. `--format vortex|parquet` picks the file format of the data files it rewrites (Vortex by default; old and new files can differ).
+
+## delete
+
+```sh
+vajradb-cli delete --dir data --tag plant/area1/TI-101
+```
+
+Deletes a tag in a stopped data directory, exactly as [`DELETE /tags`](server.md#deleting-a-tag) does on a running server: it seals what the directory's snapshot holds, hides the tag's history in the archive, drops its current value, then removes it from the catalog. A server started on the directory afterwards answers as after a delete through the API, and defining the tag again starts it empty. A tag not in the catalog is an error naming it, and nothing changes. It takes the directory's lock, as `compact` does, and `--format vortex|parquet` picks the format of the file the seal writes.
 
 ## inspect
 

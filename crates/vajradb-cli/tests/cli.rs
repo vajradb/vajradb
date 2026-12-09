@@ -1,6 +1,7 @@
 //! Runs `vajradb-cli` against the server binary: imports CSV series, reads them back through
 //! the server, exports every tag and checks the export bit for bit; imports into and exports
 //! from a data directory offline, refused while a server holds it; compacts one offline;
+//! deletes a tag offline;
 //! inspects archive files; runs the benchmark on a CSV; makes tokens and
 //! imports and exports through a server that requires them, over HTTPS.
 //!
@@ -1545,5 +1546,129 @@ fn compact_folds_an_offline_import_s_late_files_in() {
     assert!(!dir.join("none").exists());
     let (success, text) = cli(&["compact"]);
     assert!(!success && text.contains("needs --dir"), "{text}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Copies data directory `from` to `to`, which must not exist, leaving out the lock.
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        if e.file_type().unwrap().is_dir() {
+            copy_dir(&e.path(), &to.join(e.file_name()));
+        } else if e.file_name() != "lock" {
+            std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
+        }
+    }
+}
+
+/// Every file of a data directory but the lock, by path, with its bytes.
+fn contents(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut all = BTreeMap::new();
+    for e in std::fs::read_dir(dir).unwrap() {
+        let e = e.unwrap();
+        if e.file_type().unwrap().is_dir() {
+            all.extend(contents(&e.path()));
+        } else if e.file_name() != "lock" {
+            all.insert(e.path(), std::fs::read(e.path()).unwrap());
+        }
+    }
+    all
+}
+
+/// A data directory with `TI-1` (swinging door) and `TI-2` (lossless) imported offline, each
+/// with a late file; `TI-3`, too, with `with_third`. Then a server writes on-time points for
+/// each and is killed, so the log holds them unsealed.
+fn deletable(dir: &Path, with_third: bool) -> PathBuf {
+    let data = dir.join("data");
+    let d = data.to_str().unwrap();
+    let on_time: Vec<_> = (0..3000)
+        .filter(|t| t % 7 != 3)
+        .map(|t| (t, reading(t)))
+        .collect();
+    let late: Vec<_> = (0..3000)
+        .filter(|t| t % 7 == 3)
+        .map(|t| (t, reading(t)))
+        .collect();
+    let tags: &[(&str, &[&str])] = &[
+        ("TI-1", &["--codec", "swinging_door", "--dev", "0.5"]),
+        ("TI-2", &["--codec", "lossless"]),
+        ("TI-3", &["--codec", "deadband", "--dev", "0.5"]),
+    ];
+    for (tag, codec) in &tags[..2 + with_third as usize] {
+        let file = csv(dir, &format!("{tag}.csv"), &on_time);
+        let mut args = vec!["import", "--dir", d, "--tag", tag];
+        args.extend(*codec);
+        args.push(&file);
+        ok(&args);
+        let file = csv(dir, &format!("{tag}-late.csv"), &late);
+        ok(&["import", "--dir", d, "--tag", tag, &file]);
+    }
+    let server = Server::start(&data);
+    let points: Vec<Value> = (3000..3010)
+        .flat_map(|t| ["TI-1", "TI-2"].map(|tag| json!({"tag": tag, "t": t, "v": reading(t)})))
+        .collect();
+    server.send("POST", "/points", &Value::from(points).to_string());
+    drop(server); // SIGKILL: the points stay in the log
+    data
+}
+
+/// What a server on `data` answers: its tags, every query of `tags`, then of `TI-1` defined
+/// again as lossless with two new readings, before all of its old ones.
+/// [`every_query`]'s answers.
+type Answers = (String, Vec<(f64, i64)>);
+
+fn after_delete(data: &Path, tags: &[&str]) -> (String, Vec<Answers>) {
+    let server = Server::start(data);
+    let listed = server.send("GET", "/tags", "");
+    let mut answers: Vec<_> = tags.iter().map(|t| every_query(&server, t)).collect();
+    server.send("PUT", "/tags", r#"{"tag": "TI-1", "codec": "lossless"}"#);
+    server.send(
+        "POST",
+        "/points",
+        r#"[{"tag": "TI-1", "t": 5, "v": 1.5}, {"tag": "TI-1", "t": 6, "v": 2.5}]"#,
+    );
+    let recorded = server.send("GET", "/recorded?tag=TI-1&start=-100&end=5000", "");
+    let at: Value = serde_json::from_str(&recorded).unwrap();
+    assert_eq!(
+        at.as_array().unwrap().len(),
+        2,
+        "only the new readings: {at}"
+    );
+    answers.push((recorded, Vec::new()));
+    server.stop();
+    (listed, answers)
+}
+
+#[test]
+fn delete_offline_answers_as_a_delete_through_the_server() {
+    let dir = temp_dir("delete");
+    let data = deletable(&dir, false);
+    let (api, offline) = (dir.join("api"), dir.join("offline"));
+    copy_dir(&data, &api);
+    copy_dir(&data, &offline);
+
+    let server = Server::start(&api);
+    server.send("DELETE", "/tags?tag=TI-1", "");
+    server.stop();
+    let d = offline.to_str().unwrap();
+    // An unknown tag is an error, changing nothing.
+    let before = contents(&offline);
+    let (success, text) = cli(&["delete", "--dir", d, "--tag", "TI-9"]);
+    assert!(!success && text.contains("TI-9: no such tag"), "{text}");
+    assert_eq!(contents(&offline), before);
+    let (success, text) = cli(&["delete", "--dir", d]);
+    assert!(!success && text.contains("needs --tag"), "{text}");
+    let text = ok(&["delete", "--dir", d, "--tag", "TI-1"]);
+    assert!(text.contains("deleted TI-1"), "{text}");
+    assert!(offline.join("archive/deleted").exists());
+
+    let want = after_delete(&api, &["TI-2"]);
+    assert!(
+        !want.0.contains("TI-1") && want.0.contains("TI-2"),
+        "{}",
+        want.0
+    );
+    assert_eq!(after_delete(&offline, &["TI-2"]), want);
     std::fs::remove_dir_all(&dir).unwrap();
 }
