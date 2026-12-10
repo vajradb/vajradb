@@ -591,9 +591,14 @@ struct TagQuery {
     tag: String,
 }
 
-#[derive(Deserialize)]
+/// Most tags one query may name.
+pub(crate) const MAX_TAGS: usize = 100;
+
+/// The parameters of a query over a time range: one or more tags (`tag` repeated), `start`,
+/// `end`, and the query's own. Parameters it does not know are ignored.
+#[derive(Default)]
 struct RangeQuery {
-    tag: String,
+    tags: Vec<String>,
     start: String,
     end: String,
     interval: Option<i64>,
@@ -622,6 +627,41 @@ pub(crate) fn time(text: &str, unit: Unit, round: Round) -> Result<i64, String> 
 }
 
 impl RangeQuery {
+    /// The query string's `pairs` as a [`RangeQuery`]; 400 for a missing tag, `start` or
+    /// `end`, a number that is not one, a tag given twice, or more than [`MAX_TAGS`] tags.
+    fn parse(pairs: Vec<(String, String)>) -> Answer<RangeQuery> {
+        let mut q = RangeQuery::default();
+        let (mut start, mut end) = (None, None);
+        for (key, value) in pairs {
+            let number = |v: &str| {
+                let n = v.trim().parse::<i64>();
+                n.map(Some)
+                    .map_err(|_| bad_request(format!("{key} must be a whole number")))
+            };
+            match key.as_str() {
+                "tag" if q.tags.len() == MAX_TAGS => {
+                    return Err(bad_request(format!("at most {MAX_TAGS} tags")));
+                }
+                "tag" if q.tags.contains(&value) => {
+                    return Err(bad_request(format!("tag {value:?} is given twice")));
+                }
+                "tag" => q.tags.push(value),
+                "start" => start = Some(value),
+                "end" => end = Some(value),
+                "interval" => q.interval = number(&value)?,
+                "intervals" => q.intervals = number(&value)?,
+                "limit" => q.limit = number(&value)?,
+                _ => {}
+            }
+        }
+        if q.tags.is_empty() {
+            return Err(bad_request("tag is missing"));
+        }
+        q.start = start.ok_or_else(|| bad_request("start is missing"))?;
+        q.end = end.ok_or_else(|| bad_request("end is missing"))?;
+        Ok(q)
+    }
+
     /// `start` and `end` in the data directory's unit, rounded inwards (as SQL and MCP round
     /// them), so the range holds exactly the stored points it would at a finer unit.
     fn times(&self, db: &Db) -> Answer<(i64, i64)> {
@@ -694,27 +734,49 @@ struct Page {
     next: Option<i64>,
 }
 
-/// The stored points in the range; with `limit`, at most that many as a [`Page`].
-async fn recorded(State(db): State<Arc<Db>>, Query(q): Query<RangeQuery>) -> Answer<Response> {
+/// The query's pairs, repeated keys kept (`tag`).
+type Pairs = Query<Vec<(String, String)>>;
+
+/// `one`'s answer for each of `tags`: for one tag its answer alone, for several an object
+/// of the answers by tag.
+fn per_tag<T: Serialize>(
+    tags: &[String],
+    mut one: impl FnMut(&str) -> Answer<T>,
+) -> Answer<Response> {
+    if let [tag] = tags {
+        return Ok(Json(one(tag)?).into_response());
+    }
+    let mut all = BTreeMap::new();
+    for tag in tags {
+        all.insert(tag.as_str(), one(tag)?);
+    }
+    Ok(Json(all).into_response())
+}
+
+/// The stored points in the range; with `limit`, at most that many per tag as a [`Page`]
+/// each.
+async fn recorded(State(db): State<Arc<Db>>, Query(pairs): Pairs) -> Answer<Response> {
+    let q = RangeQuery::parse(pairs)?;
+    let most = MAX_VALUES / q.tags.len() as i64;
     let limit = match q.limit {
         None => None,
-        Some(n @ 1..=MAX_VALUES) => Some(n as usize),
-        Some(_) => return Err(bad_request(format!("limit must be from 1 to {MAX_VALUES}"))),
+        Some(n) if (1..=most).contains(&n) => Some(n as usize),
+        Some(_) => return Err(bad_request(format!("limit must be from 1 to {most}"))),
     };
     blocking(db, move |db| {
         let (start, end) = q.times(db)?;
         let Some(limit) = limit else {
-            let s = series(db, &q.tag, start, end)?;
-            let points: Vec<Out> = s
-                .recorded(start, end)
-                .into_iter()
-                .map(Out::stored)
-                .collect();
-            return Ok(Json(points).into_response());
+            return per_tag(&q.tags, |tag| {
+                let s = series(db, tag, start, end)?;
+                let points = s.recorded(start, end).into_iter().map(Out::stored);
+                Ok(points.collect::<Vec<_>>())
+            });
         };
-        let (points, next) = page(db, &q.tag, start, end, limit)?;
-        let points = points.into_iter().map(Out::stored).collect();
-        Ok(Json(Page { points, next }).into_response())
+        per_tag(&q.tags, |tag| {
+            let (points, next) = page(db, tag, start, end, limit)?;
+            let points = points.into_iter().map(Out::stored).collect();
+            Ok(Page { points, next })
+        })
     })
     .await
 }
@@ -745,43 +807,49 @@ pub(crate) fn page(
     Ok((points, next))
 }
 
-async fn interpolated(
-    State(db): State<Arc<Db>>,
-    Query(q): Query<RangeQuery>,
-) -> Answer<Json<Vec<Out>>> {
+async fn interpolated(State(db): State<Arc<Db>>, Query(pairs): Pairs) -> Answer<Response> {
+    let q = RangeQuery::parse(pairs)?;
     let interval = q
         .interval
         .filter(|&i| i > 0)
         .ok_or_else(|| bad_request("interval must be a positive number"))?;
     blocking(db, move |db| {
         let (start, end) = q.times(db)?;
-        if end < start || (end as i128 - start as i128) / interval as i128 >= MAX_VALUES as i128 {
+        let each = (end as i128 - start as i128) / interval as i128 + 1;
+        if end < start || each * q.tags.len() as i128 > MAX_VALUES as i128 {
             return Err(bad_request(format!(
-                "need start <= end and at most {MAX_VALUES} values"
+                "need start <= end and at most {MAX_VALUES} values, all tags together"
             )));
         }
-        let s = series(db, &q.tag, start, end)?;
-        let values = s.interpolated(start, end, interval);
-        Ok(Json(
-            values
+        per_tag(&q.tags, |tag| {
+            let values = series(db, tag, start, end)?.interpolated(start, end, interval);
+            Ok(values
                 .into_iter()
                 .map(|(t, at)| Out {
                     t,
                     v: at.and_then(|a| a.0),
                     q: at.map(|a| a.1),
                 })
-                .collect(),
-        ))
+                .collect::<Vec<_>>())
+        })
     })
     .await
 }
 
-async fn plot(State(db): State<Arc<Db>>, Query(q): Query<RangeQuery>) -> Answer<Json<Vec<Out>>> {
+async fn plot(State(db): State<Arc<Db>>, Query(pairs): Pairs) -> Answer<Response> {
+    let q = RangeQuery::parse(pairs)?;
     blocking(db, move |db| {
         let (start, end) = q.times(db)?;
         let intervals = plot_intervals(start, end, q.intervals, q.interval).map_err(bad_request)?;
-        let plot = plot_of(db, &q.tag, start, end, intervals)?;
-        Ok(Json(plot.into_iter().map(Out::stored).collect()))
+        if intervals * q.tags.len() > MAX_INTERVALS as usize {
+            return Err(bad_request(format!(
+                "at most {MAX_INTERVALS} intervals, all tags together"
+            )));
+        }
+        per_tag(&q.tags, |tag| {
+            let plot = plot_of(db, tag, start, end, intervals)?;
+            Ok(plot.into_iter().map(Out::stored).collect::<Vec<_>>())
+        })
     })
     .await
 }
@@ -795,18 +863,18 @@ struct TimeWeighted {
     duration: i64,
 }
 
-async fn time_weighted(
-    State(db): State<Arc<Db>>,
-    Query(q): Query<RangeQuery>,
-) -> Answer<Json<TimeWeighted>> {
+async fn time_weighted(State(db): State<Arc<Db>>, Query(pairs): Pairs) -> Answer<Response> {
+    let q = RangeQuery::parse(pairs)?;
     blocking(db, move |db| {
         let (start, end) = q.times(db)?;
-        let (integral, duration) = time_weighted_of(db, &q.tag, start, end)?;
-        Ok(Json(TimeWeighted {
-            average: (duration > 0).then(|| integral / duration as f64),
-            integral,
-            duration,
-        }))
+        per_tag(&q.tags, |tag| {
+            let (integral, duration) = time_weighted_of(db, tag, start, end)?;
+            Ok(TimeWeighted {
+                average: (duration > 0).then(|| integral / duration as f64),
+                integral,
+                duration,
+            })
+        })
     })
     .await
 }

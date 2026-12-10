@@ -249,6 +249,15 @@ curl 'localhost:8650/interpolated?tag=plant%2Farea1%2FTI-101&start=1000&end=2000
 curl 'localhost:8650/recorded?tag=plant%2Farea1%2FTI-101&start=2026-01-01T00:00:00Z&end=2026-01-01T01:00:00Z'
 ```
 
+**Several tags in one query.** `/recorded`, `/interpolated`, `/plot` and `/time-weighted` take up to 100 tags, `tag` repeated (`tag=a&tag=b`). With one tag the answer is as above; with several it is an object of those answers by tag, each exactly what the tag alone would answer:
+
+```sh
+curl 'localhost:8650/plot?tag=plant%2Farea1%2FTI-101&tag=plant%2Farea1%2FTI-102&start=1000&end=2000&intervals=100'
+# {"plant/area1/TI-101": [{"t": 1000, "v": 21.37, "q": 0}, ...], "plant/area1/TI-102": [...]}
+```
+
+A tag given twice is refused with `400`, and a tag not in the catalog with `404`, for the whole query. The bounds below count all the tags together: `/interpolated`'s values and `/plot`'s intervals are summed over the tags, and `/recorded`'s `limit` times the number of tags is at most 1,000,000.
+
 How values are read:
 
 - **Between stored points** a value is interpolated linearly, or held from the earlier point for a `deadband` tag. Every value read this way is within the tag's `dev` of the reading at that time, except in the newest stretch, from the last point the codec has fixed to the current value, which is still open until the next seal.
@@ -258,7 +267,7 @@ How values are read:
 - **Snapshot** is the last reading received. After a restart, for a tag whose readings have all been sealed, it is the last point as stored: within `dev` of the reading.
 - A query returns at most 1,000,000 values.
 - **Plot by count or by width.** `/plot` takes either `intervals`, a count, or `interval`, a width in the time unit (Grafana's `${__interval_ms}` in a millisecond directory): the range is then cut into the fewest equal parts no wider than `interval`. Either way it makes 1 to 250,000 parts (so at most 1,000,000 points); both, neither, or a width that would make more parts is refused with `400`.
-- **Recorded in pages.** With `limit` (1 to 1,000,000), `/recorded` answers `{"points": [...], "next": t}`: the first `limit` points of the range, and `next`, the time of the first point left out, from which to ask for the next page (same `end`), or `null` when the range is done. Without `limit` the answer is the plain list of points. A query reads only the stored files its range needs, and a page only as far as it needs.
+- **Recorded in pages.** With `limit` (1 to 1,000,000), `/recorded` answers `{"points": [...], "next": t}`: the first `limit` points of the range, and `next`, the time of the first point left out, from which to ask for the next page (same `end`), or `null` when the range is done. Without `limit` the answer is the plain list of points. With several tags, each tag gets its own page of up to `limit` points and its own `next`: continue each tag whose `next` is not `null` from that time, alone or with the tags that share it. A query reads only the stored files its range needs, and a page only as far as it needs.
 
 ```sh
 curl 'localhost:8650/recorded?tag=plant%2Farea1%2FTI-101&start=0&end=9223372036854775807&limit=100000'

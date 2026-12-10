@@ -37,7 +37,9 @@ fn http(base: &str, method: &str, path: &str, body: &str) -> (u16, String) {
         _ => agent.post(&url).content_type("application/json").send(body),
     }
     .unwrap();
-    let text = answer.body_mut().read_to_string().unwrap();
+    let text = (answer.body_mut().with_config().limit(1 << 30))
+        .read_to_string()
+        .unwrap();
     (answer.status().as_u16(), text)
 }
 
@@ -160,4 +162,109 @@ fn plot_by_interval_width() {
     // At the bound exactly.
     let at = get(&base, "/plot?tag=a&start=0&end=249999&interval=1");
     assert_eq!(at.as_array().unwrap().len(), 1000);
+}
+
+#[test]
+fn several_tags_in_one_query() {
+    let base = start("tags", Unit::Milliseconds);
+    fill(&base, &["site/a"], 0..100);
+    fill(&base, &["site/b"], 50..150);
+    let (a, b) = ("tag=site%2Fa", "tag=site%2Fb");
+    for query in [
+        "recorded?start=0&end=200",
+        "recorded?start=0&end=200&limit=30",
+        "interpolated?start=-10&end=200&interval=7",
+        "plot?start=0&end=200&intervals=5",
+        "plot?start=0&end=200&interval=50",
+        "time-weighted?start=0&end=200",
+    ] {
+        // One tag answers as it always has; several, an object of those answers by tag.
+        let both = get(&base, &format!("/{query}&{a}&{b}"));
+        let want = json!({
+            "site/a": get(&base, &format!("/{query}&{a}")),
+            "site/b": get(&base, &format!("/{query}&{b}")),
+        });
+        assert_eq!(both, want, "{query}");
+    }
+
+    // Pages are per tag: each continues from its own `next`, as for one tag alone.
+    let page = get(
+        &base,
+        &format!("/recorded?{a}&{b}&start=0&end=200&limit=30"),
+    );
+    assert_eq!(page["site/a"]["next"], json!(30));
+    assert_eq!(page["site/b"]["next"], json!(80));
+    for (tag, q, n) in [("site/a", a, 100), ("site/b", b, 100)] {
+        let mut points = page[tag]["points"].as_array().unwrap().clone();
+        let mut next = page[tag]["next"].clone();
+        while let Some(start) = next.as_i64() {
+            let p = get(
+                &base,
+                &format!("/recorded?{q}&start={start}&end=200&limit=30"),
+            );
+            points.extend(p["points"].as_array().unwrap().iter().cloned());
+            next = p["next"].clone();
+        }
+        assert_eq!(points.len(), n, "{tag}");
+        assert_eq!(
+            json!(points),
+            get(&base, &format!("/recorded?{q}&start=0&end=200"))
+        );
+    }
+
+    let many: String = (0..101).map(|i| format!("&tag=t{i}")).collect();
+    for (q, status, why) in [
+        (
+            format!("recorded?{a}&{a}&start=0&end=9"),
+            400,
+            "given twice",
+        ),
+        (
+            format!("recorded?start=0&end=9{many}"),
+            400,
+            "at most 100 tags",
+        ),
+        ("recorded?start=0&end=9".into(), 400, "tag is missing"),
+        (format!("recorded?{a}&end=9"), 400, "start is missing"),
+        (
+            format!("recorded?{a}&start=0&end=9&limit=x"),
+            400,
+            "limit must be a whole number",
+        ),
+        (
+            format!("recorded?{a}&tag=nope&start=0&end=9"),
+            404,
+            "no tag \"nope\"",
+        ),
+        // The bounds hold for all the tags together.
+        (
+            format!("recorded?{a}&{b}&start=0&end=9&limit=500001"),
+            400,
+            "from 1 to 500000",
+        ),
+        (
+            format!("interpolated?{a}&{b}&start=0&end=999999&interval=2"),
+            200,
+            "",
+        ),
+        (
+            format!("interpolated?{a}&{b}&start=0&end=999999&interval=1"),
+            400,
+            "all tags together",
+        ),
+        (
+            format!("plot?{a}&{b}&start=0&end=9&intervals=125000"),
+            200,
+            "",
+        ),
+        (
+            format!("plot?{a}&{b}&start=0&end=9&intervals=125001"),
+            400,
+            "all tags together",
+        ),
+    ] {
+        let (got, message) = http(&base, "GET", &format!("/{q}"), "");
+        assert_eq!(got, status, "{q}: {message}");
+        assert!(message.contains(why), "{q}: {message}");
+    }
 }
