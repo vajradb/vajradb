@@ -273,6 +273,7 @@ fn mcp_answers_as_the_http_api() {
     assert_eq!(running["unit"], "ms");
     assert_eq!(running["seal_every"], 100000);
     assert_eq!(running["format"], "vortex");
+    assert_eq!(running["max_ahead"], 600);
     assert_eq!(running["flight"], Value::Null);
     assert_eq!(running["tls"], false);
     assert_eq!(running["tokens"], false);

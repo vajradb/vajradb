@@ -353,7 +353,7 @@ curl localhost:8650/server
 
 ```json
 {"version": "0.2.0", "unit": "ms", "seal_every": 600, "format": "vortex",
- "flight": "127.0.0.1:8651", "tls": false, "tokens": false,
+ "max_ahead": 600, "flight": "127.0.0.1:8651", "tls": false, "tokens": false,
  "bytes": 18734120, "data_files": 42, "late_files": 3, "summary_files": 45,
  "last_seal": 1765190400000}
 ```
@@ -365,6 +365,7 @@ curl localhost:8650/server
 | `seal_every` | `--seal-every`: seconds between seals. Readings are answered from the write-ahead log until a seal puts them in archive files |
 | `last_seal` | When the last seal since the server started ended, in the time unit since the Unix epoch; `null` before the first |
 | `format` | `--format`: the file format of new archive files |
+| `max_ahead` | `--max-ahead`: seconds a reading may be ahead of the server's clock before its batch is refused; `0` with the check off |
 | `flight` | The address [Flight SQL](sql.md) listens on, `null` when it is off |
 | `tls`, `tokens` | Whether the server speaks HTTPS, and whether every request needs a token |
 | `bytes` | The data directory's size, every file in it counted |

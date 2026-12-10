@@ -1185,6 +1185,9 @@ pub(crate) struct Server {
     seal_every: u64,
     /// `--format`: the file format of new archive files.
     format: &'static str,
+    /// `--max-ahead`, in seconds: how far ahead of the server's clock a reading may be; 0
+    /// with the check off.
+    max_ahead: u64,
     /// The address Flight SQL listens on, or null when it is off.
     flight: Option<String>,
     tls: bool,
@@ -1215,6 +1218,7 @@ pub(crate) fn server_of(db: &Db) -> Answer<Server> {
         unit: unit.name(),
         seal_every: r.seal_every.as_secs(),
         format: r.format.extension(),
+        max_ahead: r.max_ahead.as_secs(),
         flight: r.flight.get().map(|a| a.to_string()),
         tls: r.tls,
         tokens: r.tokens,

@@ -354,7 +354,8 @@ impl Historian {
                      reach archive files at a seal, and are answered from the write-ahead log \
                      until then), `last_seal` (when the last seal since the server started \
                      ended; null before the first), the `format` of new archive files, \
-                     `flight` (the Flight SQL address, null when off), whether `tls` is on \
+                     `max_ahead` (seconds a reading may be ahead of the server's clock before \
+                     its batch is refused; 0 with the check off), `flight` (the Flight SQL address, null when off), whether `tls` is on \
                      and `tokens` are required, and the data directory's size in `bytes` \
                      and its `data_files`, `late_files` and `summary_files`. Read-only: the \
                      settings change only on the server's command line. {times}"
