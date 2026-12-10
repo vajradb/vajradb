@@ -47,9 +47,9 @@
 //! moved under a name no tag can have ([`hidden`]), and a compaction that rewrites a file
 //! holding them writes them under that name, so they stay hidden after the record's file
 //! names are gone. [`Archive::purge`] removes them from disk in bounded steps, each behind
-//! the same journal: late files folded in as a compaction does, dropping hidden late blocks;
-//! then the files holding hidden blocks rewritten without them, a group of up to
-//! [`PURGE_BYTES`] at a time; then the record removed. A data file name the record holds is
+//! the same journal: the oldest late files folded in as a compaction does, dropping hidden
+//! late blocks; then the files holding hidden blocks rewritten without them; each a group of
+//! up to [`PURGE_BYTES`] at a time; then the record removed. A data file name the record holds is
 //! never given to new blocks, so a block written later is never hidden.
 //!
 //! Every summary is kept in memory, one per tag per data file, so [`Archive::write`] merges
@@ -57,7 +57,7 @@
 //! that follow one another in time joined into one, its points unchanged. The summaries then
 //! grow with the points stored rather than with the seals.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -576,7 +576,7 @@ impl Archive {
     /// is no late file. [`Archive::apply`] finishes it. See [`Change`] for what may happen
     /// in between, and for errors.
     pub fn compaction(&self, codec: impl Fn(&str) -> Option<Codec>) -> Result<Option<Change>> {
-        self.fold(&codec, false, &mut || Ok(()))
+        self.fold(&codec, false, None, &mut || Ok(()))
     }
 
     /// The merge [`Archive::write`] does before storing a seal, as a [`Change`] (see
@@ -639,12 +639,17 @@ impl Archive {
     /// that step alone (on an error the archive is reopened that way at once), and every other
     /// tag answers as before throughout ([`Archive::compact`]'s guarantees):
     ///
-    /// 1. a deleted tag's late blocks are held: every late file is folded in, as
-    ///    [`Archive::compact`] does, dropping those blocks;
+    /// 1. a deleted tag's late blocks are held: the oldest late files are folded in, as
+    ///    [`Archive::compact`] does, dropping those blocks, as many as keep the files the
+    ///    fold reads and rewrites within [`PURGE_BYTES`] (at least one late file; the rest
+    ///    are still read in order on top);
     /// 2. a data file holds hidden blocks: the next group of such files, up to
     ///    [`PURGE_BYTES`] of them (at least one file), is rewritten without them, a file left
-    ///    with no block removed, so the extra disk a step needs is about one group's;
+    ///    with no block removed;
     /// 3. the deletion record is removed.
+    ///
+    /// So the extra disk a step needs is about one group's. Late files without hidden blocks
+    /// may stay.
     ///
     /// The steps look at the archive as it is, so writes and deletions may come between them:
     /// a deletion made part way is purged too. A tag deleted, purged and written again holds
@@ -694,7 +699,8 @@ impl Archive {
         }
         let hidden = |tag: &String| tag.starts_with('\0');
         if self.late.keys().any(hidden) {
-            return self.fold(codec, true, step);
+            let group = self.late_group(bytes)?;
+            return self.fold(codec, true, Some(&group), step);
         }
         let mut held: Vec<&String> = (self.index.iter())
             .filter(|(tag, _)| hidden(tag))
@@ -733,52 +739,110 @@ impl Archive {
         purge: bool,
         step: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Purged> {
-        match self.fold(codec, purge, step)? {
+        match self.fold(codec, purge, None, step)? {
             Some(change) => self.apply_with(change, step),
             None => Ok(Purged::default()),
         }
     }
 
-    /// The change of [`Archive::compact_with`], `None` with no late file.
+    /// The oldest late files, in the order written, that one fold of a purge takes: as many
+    /// as keep the files it reads and rewrites (the late files, and the data files holding the
+    /// blocks [`Archive::span`] gives for each tag's late points in them) within `bytes`, and
+    /// at least one. Folding the oldest first keeps the order: the late files left are read
+    /// on top of the folded points, as they were on top of the older late files.
+    // ponytail: sums the files' sizes again for each late file added, quadratic in late
+    // files; keep running totals if purges fold thousands at once.
+    fn late_group(&self, bytes: u64) -> Result<HashSet<String>> {
+        let mut by_file: BTreeMap<&str, Vec<&Summary>> = BTreeMap::new(); // in sequence order
+        for (f, s) in self.late.values().flatten() {
+            by_file.entry(f).or_default().push(s);
+        }
+        let mut group: HashSet<String> = HashSet::new();
+        // Per tag that is not hidden (hidden blocks are dropped, not folded): its late
+        // points' first and last time in the group.
+        let mut ranges: HashMap<&str, (i64, i64)> = HashMap::new();
+        for (file, blocks) in by_file {
+            let mut next = ranges.clone();
+            for s in blocks.into_iter().filter(|s| !s.tag.starts_with('\0')) {
+                let r = next.entry(&s.tag).or_insert((s.first.0.0, s.last.0.0));
+                *r = (r.0.min(s.first.0.0), r.1.max(s.last.0.0));
+            }
+            let mut files: HashSet<&str> = group.iter().map(|f| f.as_str()).collect();
+            files.insert(file);
+            for (tag, (start, end)) in &next {
+                files.extend(self.span(tag, *start, *end).iter().map(|(f, _)| f.as_str()));
+            }
+            let mut size = 0;
+            for f in files {
+                size += fs::metadata(self.dir.join(f))?.len();
+            }
+            if !group.is_empty() && size > bytes {
+                break;
+            }
+            group.insert(file.to_string());
+            ranges = next;
+        }
+        Ok(group)
+    }
+
+    /// `tag`'s blocks a merge of late points from `start` to `end` reads, as `read_around`
+    /// picks them: those overlapping the range and the nearest either side, which hold every
+    /// point the merge can change or reads, widened to whole files (a compacted file can hold
+    /// several runs of a tag).
+    fn span(&self, tag: &str, start: i64, end: i64) -> &[(String, Summary)] {
+        let files = self.index.get(tag).map_or(&[][..], |f| &f[..]);
+        let mut a = files
+            .partition_point(|(_, s)| s.last.0.0 < start)
+            .saturating_sub(1);
+        let mut b = (files.partition_point(|(_, s)| s.first.0.0 <= end) + 1).min(files.len());
+        while a > 0 && files[a - 1].0 == files[a].0 {
+            a -= 1;
+        }
+        while b > 0 && b < files.len() && files[b].0 == files[b - 1].0 {
+            b += 1;
+        }
+        files.get(a..b).unwrap_or_default()
+    }
+
+    /// The change of [`Archive::compact_with`], `None` with no late file; with `only`, of
+    /// folding only those late files (the oldest, so the rest still read in order on top).
     fn fold(
         &self,
         codec: &dyn Fn(&str) -> Option<Codec>,
         purge: bool,
+        only: Option<&HashSet<String>>,
         step: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Option<Change>> {
-        if self.late.is_empty() {
+        let folded = |f: &String| only.is_none_or(|o| o.contains(f));
+        // Per tag: its late blocks folded, in the order written.
+        let mut folding: Vec<(&String, Vec<(String, Summary)>)> = (self.late.iter())
+            .map(|(tag, blocks)| {
+                let blocks = blocks.iter().filter(|(f, _)| folded(f)).cloned();
+                (tag, blocks.collect::<Vec<_>>())
+            })
+            .filter(|(_, blocks)| !blocks.is_empty())
+            .collect();
+        if folding.is_empty() {
             return Ok(None);
         }
+        folding.sort_by(|x, y| x.0.cmp(y.0));
         // Per data file, per tag: its points there once the late points are merged in.
         let mut changed: HashMap<Option<String>, HashMap<String, Points>> = HashMap::new();
-        let mut tags: Vec<&String> = self.late.keys().collect();
-        tags.sort();
-        for tag in tags.into_iter().filter(|t| !(purge && t.starts_with('\0'))) {
+        for (tag, blocks) in &folding {
+            if purge && tag.starts_with('\0') {
+                continue; // dropped
+            }
             // A deleted tag's hidden blocks are merged exactly, read as they were stored.
             let (codec, hold) = match codec(tag) {
                 Some(c) => (c, c == Codec::Deadband),
-                None if tag.starts_with('\0') => (Codec::Lossless, self.late[tag][0].1.hold),
+                None if tag.starts_with('\0') => (Codec::Lossless, blocks[0].1.hold),
                 None => return Err(format!("{tag}: not in the catalog").into()),
             };
-            let (p, q) = self.read_files(&self.late[tag])?;
+            let (p, q) = self.read_files(blocks)?;
             let late: Vec<(Point, Quality)> = p.into_iter().zip(q).collect();
             let times = late.iter().map(|(p, _)| p.0);
             let (start, end) = (times.clone().min().unwrap_or(0), times.max().unwrap_or(0));
-            // As `read_around` picks them: the blocks overlapping the late points and the
-            // nearest either side, which hold every point the merge can change or reads,
-            // widened to whole files (a compacted file can hold several runs of a tag).
-            let files = self.index.get(tag).map_or(&[][..], |f| &f[..]);
-            let mut a = files
-                .partition_point(|(_, s)| s.last.0.0 < start)
-                .saturating_sub(1);
-            let mut b = (files.partition_point(|(_, s)| s.first.0.0 <= end) + 1).min(files.len());
-            while a > 0 && files[a - 1].0 == files[a].0 {
-                a -= 1;
-            }
-            while b > 0 && b < files.len() && files[b].0 == files[b - 1].0 {
-                b += 1;
-            }
-            let span = files.get(a..b).unwrap_or_default();
+            let span = self.span(tag, start, end);
             let (points, quality) = self.read_files(span)?;
             let mut series = Series {
                 points,
@@ -800,17 +864,14 @@ impl Archive {
                 // the seal's data file) gets a file of its own.
                 let file = starts.get(i).map(|(_, f)| f.to_string());
                 let rows = changed.entry(file).or_default();
-                let (points, quality) = rows.entry(tag.clone()).or_default();
+                let (points, quality) = rows.entry(tag.to_string()).or_default();
                 points.push(p);
                 quality.push(q);
             }
         }
 
-        let mut late: Vec<String> = self
-            .late
-            .values()
-            .flatten()
-            .map(|(f, _)| f.clone())
+        let mut late: Vec<String> = (folding.into_iter())
+            .flat_map(|(_, blocks)| blocks.into_iter().map(|(f, _)| f))
             .collect();
         late.sort();
         late.dedup();
@@ -2291,13 +2352,17 @@ mod tests {
             let result = loop {
                 let start = bytes(&dir);
                 let folding = archive.late.keys().any(|t| t.starts_with('\0'));
-                // One byte a group: a group step per file holding hidden blocks.
+                // One byte a group: a fold step per late file, a group step per file holding
+                // hidden blocks.
                 let done =
                     archive.purge_with(&|_| Some(Codec::Lossless), 1, &mut purged, &mut || {
                         n += 1;
-                        // A group step needs at most one group's extra disk (and the journal).
+                        // A step needs at most one group's extra disk (and the journal): a
+                        // group step one file, a fold step the data files its late file's
+                        // points are merged into, a block and its neighbours here.
                         let extra = bytes(&dir).saturating_sub(start);
-                        assert!(folding || extra <= largest + 512, "{extra} > {largest}");
+                        let group = if folding { 3 * largest } else { largest };
+                        assert!(extra <= group + 512, "{extra} > {group}");
                         if Some(n) == stop {
                             return Err("crash".into());
                         }
@@ -2311,12 +2376,15 @@ mod tests {
             assert_eq!(result.is_ok(), stop.is_none());
             if stop.is_none() {
                 assert_eq!(
-                    groups, 4,
-                    "the late files folded, then three files one by one"
+                    groups, 6,
+                    "the three late files holding b's late blocks folded one by one, then three \
+                     files one by one"
                 );
                 assert_eq!(purged.tags, ["b"]);
-                // Folding: four late files and the three data files a's late points touch;
-                // then the three files holding b's hidden blocks.
+                // Folding: three late files and four data files (where a's late points are
+                // merged in, and a neighbour read for them whose b blocks then take their
+                // hidden name); then the three files holding b's hidden blocks. b's new late
+                // file stays.
                 assert_eq!(purged.files, 10);
                 assert!(purged.bytes > 0, "{purged:?}");
             }
@@ -2339,10 +2407,12 @@ mod tests {
             let purged = archive.purge(|_| Some(Codec::Lossless)).unwrap();
             assert_eq!(purged.tags.len(), deletions, "{stop:?}");
             assert_eq!(answers(&archive), before, "{format:?} {stop:?}, purged");
-            // Nothing hidden on disk, no late file, no record, no journal.
+            // Nothing hidden on disk, no record, no journal; b's new late file folded in by
+            // a fold whose group took it too, or not.
             let archive = Archive::open(&dir, format).unwrap();
             assert_eq!(answers(&archive), before);
-            assert_eq!((hidden_blocks(&archive), archive.late_files()), (0, 0));
+            assert_eq!(hidden_blocks(&archive), 0);
+            assert!(archive.late_files() <= 1);
             for e in fs::read_dir(&dir).unwrap() {
                 let name = e.unwrap().file_name().to_string_lossy().into_owned();
                 assert!(kind(&name).is_some(), "{stop:?}: {name} left");

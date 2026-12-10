@@ -127,7 +127,7 @@ Removes deleted tags' history from a stopped data directory for good, to get the
 purged 1 deletion (plant/area1/TI-101): 12 files removed, 48213990 bytes freed
 ```
 
-It is a [compaction](#compact) too: it seals first and folds every late file into the data files, so the late files go as well. Every other tag answers exactly as before, while it runs and after; if it is stopped part way (killed, or the power fails), the next open of the directory finishes or undoes the group it was in, and running it again carries on from there. A name deleted, purged and defined again starts empty. A directory with nothing deleted (such as one from 0.1) is left exactly as it is, and it prints `nothing to purge`. It takes the directory's lock, as `compact` does, and `--format vortex|parquet` picks the format of the files it writes. There is no undo: back up the directory first if you might want the data.
+It is a [compaction](#compact) too, as long as deleted tags have late readings: it seals first and folds the oldest late files into the data files, a group of up to 256 MiB of files at a time, so those late files go as well. Every other tag answers exactly as before, while it runs and after; if it is stopped part way (killed, or the power fails), the next open of the directory finishes or undoes the group it was in, and running it again carries on from there. A name deleted, purged and defined again starts empty. A directory with nothing deleted (such as one from 0.1) is left exactly as it is, and it prints `nothing to purge`. It takes the directory's lock, as `compact` does, and `--format vortex|parquet` picks the format of the files it writes. There is no undo: back up the directory first if you might want the data.
 
 ## inspect
 

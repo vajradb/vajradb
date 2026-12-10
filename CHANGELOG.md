@@ -25,6 +25,7 @@ Every notable change to VajraDB is listed here. The format follows [Keep a Chang
 
 ### Changed
 
+- **A purge folds late files in a bounded group at a time** (`POST /purge`, `vajradb-cli purge`): the oldest late files, up to about 256 MiB of files read and rewritten, rather than every late file at once, so its extra disk stays about one group's throughout; late files without deleted tags' readings may stay, read as before (docs/design.md, Storage).
 - **Compaction, merging and purging no longer hold up writes and queries**: the server writes their new files without its store lock and takes it only to swap the files in, so writes and queries wait for that swap rather than a whole compaction or a purge step's 256 MiB group. Merging small files now runs right after a seal instead of before it. Crash safety is unchanged (docs/design.md, Storage).
 - **The Grafana guide's HTTP panels** use these: RFC 3339 times (any time unit), `/plot` by `${__interval_ms}`, `bad=null` in place of a JSONata step, and several tags in one query; its SQL trend gives `plot` an interval in place of arithmetic (docs/user/grafana.md).
 - **A server listening on a loopback address answers only requests addressed to a loopback host** (`localhost`, `127.x.x.x`, `[::1]`), on every path as `/mcp` already did; others get `403`. A client reaching it through another host name that resolves to 127.0.0.1 must use `localhost` or the address (docs/user/server.md, Authentication and TLS).
