@@ -329,7 +329,8 @@ fn imports_read_back_through_the_server_and_export_bit_for_bit() {
         let path = format!("/recorded?tag={tag}&start=0&end=1&limit={limit}");
         write!(
             s,
-            "GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+            "GET {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+            server.addr
         )
         .unwrap();
         let mut answer = String::new();

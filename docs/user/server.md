@@ -55,6 +55,8 @@ The files must be readable by uid 65532. `docker stop` sends SIGTERM, so the ser
 
 With `--tokens`, every request needs a bearer token, and each token has a role that says what it may do. With `--tls-cert` and `--tls-key`, the server speaks HTTPS only, so tokens and data are encrypted on the network. Use both whenever the server listens beyond `127.0.0.1`.
 
+On a loopback address (`127.0.0.1`, the default, or `[::1]`), the server answers only requests addressed to `localhost`, `127.x.x.x` or `[::1]`, and refuses others with `403`. This keeps web pages open in a browser on the same machine from reaching it under another host name. A host name of your own that points at 127.0.0.1 is refused too: use `localhost` or the address.
+
 | Role | May |
 |---|---|
 | `read` | Query: `GET /tags`, `/browse`, `/server`, `/metrics`, `/snapshot`, `/recorded`, `/interpolated`, `/plot`, `/time-weighted`, [SQL](sql.md) and [MCP](mcp.md) (`/mcp`) |

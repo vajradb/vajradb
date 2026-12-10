@@ -277,3 +277,62 @@ mod tests {
         assert!(Role::Read < Role::Write && Role::Write < Role::Admin);
     }
 }
+
+/// Middleware for a server listening on a loopback address: answers `403` to a request whose
+/// `Host` (or, over HTTP/2, authority) is not a loopback name (`localhost`, `127.0.0.0/8`,
+/// `::1`, any port), so a web page whose domain name resolves to 127.0.0.1 cannot read or
+/// write the server from a browser (DNS rebinding). A request naming no host is refused too.
+pub(crate) async fn loopback_host(request: Request, next: Next) -> Response {
+    let host = (request.headers().get(header::HOST))
+        .and_then(|h| h.to_str().ok())
+        .or_else(|| request.uri().authority().map(|a| a.as_str()));
+    if host.is_some_and(is_loopback_host) {
+        next.run(request).await
+    } else {
+        let msg = "this server listens on a loopback address and answers only requests naming a \
+                   loopback host (localhost, 127.0.0.1 or [::1])";
+        (StatusCode::FORBIDDEN, msg).into_response()
+    }
+}
+
+/// Whether `host` (a `Host` header: a name or address, optionally with a port) names the
+/// local machine's loopback interface.
+fn is_loopback_host(host: &str) -> bool {
+    let name = match host.strip_prefix('[') {
+        Some(rest) => rest.split(']').next().unwrap_or(""),
+        None => host.rsplit_once(':').map_or(host, |(name, _)| name),
+    };
+    name.eq_ignore_ascii_case("localhost")
+        || name
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+#[cfg(test)]
+mod host_tests {
+    use super::is_loopback_host;
+
+    #[test]
+    fn loopback_hosts() {
+        for h in [
+            "localhost",
+            "LOCALHOST:8650",
+            "127.0.0.1",
+            "127.1.2.3:80",
+            "[::1]",
+            "[::1]:8650",
+        ] {
+            assert!(is_loopback_host(h), "{h}");
+        }
+        for h in [
+            "",
+            "example.com",
+            "localhost.example.com:8650",
+            "10.0.0.1",
+            "[::2]:80",
+            "127.0.0.1.nip.io",
+        ] {
+            assert!(!is_loopback_host(h), "{h}");
+        }
+    }
+}

@@ -133,3 +133,40 @@ fn server_counts_only_its_files() {
     }
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+/// The status of `GET path` sent to `base` with `host` as its `Host` header.
+fn status_with_host(base: &str, path: &str, host: &str) -> u16 {
+    use std::io::{Read, Write};
+    let mut s = std::net::TcpStream::connect(base.trim_start_matches("http://")).unwrap();
+    write!(
+        s,
+        "GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut answer = String::new();
+    s.read_to_string(&mut answer).unwrap();
+    answer[9..12].parse().unwrap()
+}
+
+#[test]
+fn a_loopback_server_answers_only_loopback_hosts() {
+    let tmp = std::env::temp_dir().join(format!("vajradb-host-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let base = start(&tmp, None);
+    let port = base.rsplit(':').next().unwrap();
+    for host in [
+        format!("127.0.0.1:{port}"),
+        format!("localhost:{port}"),
+        "[::1]".into(),
+    ] {
+        assert_eq!(status_with_host(&base, "/tags", &host), 200, "{host}");
+    }
+    // A page, its data and the extra routes alike.
+    for path in ["/tags", "/", "/hello"] {
+        assert_eq!(
+            status_with_host(&base, path, &format!("rebound.example:{port}")),
+            403
+        );
+    }
+    std::fs::remove_dir_all(&tmp).unwrap();
+}

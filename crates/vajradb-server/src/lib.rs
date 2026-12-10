@@ -423,7 +423,13 @@ impl Server {
             None => app,
         }
         // After the token check: the page holds no data, and asks for a token itself.
-        .merge(page::router())
+        .merge(page::router());
+        // On a loopback address, every request must name a loopback host.
+        let app = if addr.ip().is_loopback() {
+            app.layer(axum::middleware::from_fn(auth::loopback_host))
+        } else {
+            app
+        }
         // Outside the token check, so refused requests are timed too.
         .layer(axum::middleware::from_fn_with_state(
             db.clone(),
