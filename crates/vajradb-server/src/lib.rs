@@ -46,6 +46,7 @@ mod mcp;
 mod metrics;
 mod page;
 mod sql;
+mod subscribe;
 
 pub use auth::{Role, Tags};
 
@@ -190,6 +191,8 @@ struct Db {
     building: Option<Box<dyn Fn() + Send + Sync>>,
     running: Running,
     metrics: metrics::Metrics,
+    /// Hands readings written to subscribers (`GET /subscribe`).
+    subscribers: subscribe::Hub,
     /// The data directory's lock, held while the server is.
     _lock: std::fs::File,
 }
@@ -246,6 +249,7 @@ impl Db {
             #[cfg(test)]
             building: None,
             metrics,
+            subscribers: subscribe::Hub::new(),
             running: Running {
                 dir: c.dir.clone(),
                 seal_every: c.seal_every,
@@ -433,7 +437,8 @@ impl Server {
         let db = Arc::new(Db::open(&c)?);
         let listener = TcpListener::bind(&c.listen)?;
         let local = listener.local_addr()?.ip().is_loopback();
-        let app = api::router(db.clone(), local);
+        let subscribe = axum::routing::get(subscribe::subscribe).with_state(db.clone());
+        let app = api::router(db.clone(), local).route("/subscribe", subscribe);
         Ok(Server {
             config: c,
             tokens,
@@ -549,8 +554,11 @@ impl Server {
         let stop = handle.clone();
         // Registered before "listening on" is printed, so a stop right after it still seals.
         let stopped = shutdown();
+        let subscribed = db.clone();
         tokio::spawn(async move {
             stopped.await;
+            // Subscriptions never end on their own: end them, or the stop waits for them.
+            subscribed.subscribers.stop();
             stop.graceful_shutdown(Some(DRAIN));
         });
         println!("listening on {addr}");

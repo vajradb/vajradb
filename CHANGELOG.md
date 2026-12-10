@@ -12,6 +12,7 @@ Every notable change to VajraDB is listed here. The format follows [Keep a Chang
 ### Changed
 
 - **Breaking: readings too far ahead of the clock are refused.** A batch holding a reading more than `--max-ahead` seconds (default 600, 10 minutes) ahead of the server's clock is answered `400` naming the readings, over HTTP, MCP and from every connector (which logs and drops it), instead of becoming the tag's current value and making every real reading after it late. A writer that stores future times, forecasts say, needs the server started with `--max-ahead 0`. `vajradb-cli import` refuses such a file before writing anything, into a server or offline (`--dir`), unless given `--max-ahead 0` (docs/user/server.md, Writing readings; docs/user/cli.md, import).
+- **Subscribing to new readings**: `GET /subscribe` (role `read`) sends each new reading of the tags named, or of the tags under a path, as it is written, once on disk, as server-sent events, late ones marked; with `after`, a cursor, the stored points after it first, so a client that reconnects gets what it missed. A client 65,536 readings behind is dropped with a message instead of holding up writes (docs/user/server.md, Subscribing to new readings).
 
 ## [0.2.0] - 2026-12-10
 

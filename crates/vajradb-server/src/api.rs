@@ -587,7 +587,7 @@ pub(crate) fn write_points(db: &Db, tags: &Tags, points: &[(&str, Point, Quality
         .map_err(refused)?;
     let mut store = db.store.lock().unwrap();
     let started = std::time::Instant::now();
-    let written = store.snapshot.write(points);
+    let written = db.subscribers.write(&mut store.snapshot, points);
     let took = started.elapsed();
     db.metrics.store(&store, false);
     drop(store);

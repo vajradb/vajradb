@@ -60,7 +60,7 @@ On a loopback address (`127.0.0.1`, the default, or `[::1]`), the server answers
 
 | Role | May |
 |---|---|
-| `read` | Query: `GET /tags`, `/browse`, `/server`, `/metrics`, `/snapshot`, `/recorded`, `/interpolated`, `/plot`, `/time-weighted`, [SQL](sql.md) and [MCP](mcp.md) (`/mcp`) |
+| `read` | Query: `GET /tags`, `/browse`, `/server`, `/metrics`, `/snapshot`, `/recorded`, `/interpolated`, `/plot`, `/time-weighted`, [`/subscribe`](#subscribing-to-new-readings), [SQL](sql.md) and [MCP](mcp.md) (`/mcp`) |
 | `write` | What `read` may, and write readings (all tags, or [those starting with a prefix](#1-make-tokens)): `POST /points` and MCP's `write_readings`. For connectors and importers |
 | `admin` | What `write` may, and change and delete tags (their metadata too): `PUT /tags`, `DELETE /tags`, `POST /purge` and MCP's `define_tag`, `delete_tag` and `purge` |
 
@@ -277,6 +277,40 @@ curl 'localhost:8650/recorded?tag=plant%2Farea1%2FTI-101&start=0&end=92233720368
 ```
 
 The same queries, and ordinary SQL on top of them, are available over [Arrow Flight SQL](sql.md), and to AI agents over [MCP](mcp.md). [Grafana](grafana.md) charts them over either.
+
+## Subscribing to new readings
+
+`GET /subscribe` (role `read`) keeps the connection open and sends each new reading of the tags asked for as it is written, as [server-sent events](https://html.spec.whatwg.org/multipage/server-sent-events.html): plain HTTP that passes through proxies, read by a browser's `EventSource` or any HTTP client. A dashboard, a model scoring each new value or another system copying a tag no longer has to poll.
+
+| Parameter | |
+|---|---|
+| `tag` | A tag to follow; repeat it for several. A tag not in the catalog is refused with `404` |
+| `path` | Follow every tag whose name starts with it (`plant/area1/`), those defined later too |
+| `after` | Optional cursor: a time (a whole number in the [time unit](#time-unit) or RFC 3339). The stored points after it come first |
+
+At least one `tag` or a `path` is needed. Each event is one reading, its data a JSON object:
+
+```sh
+curl -N -H "Authorization: Bearer $(cat dashboard.token)" \
+  'localhost:8650/subscribe?path=plant%2Farea1%2F&after=1767225600000'
+```
+
+```text
+event: recorded
+data: {"tag":"plant/area1/TI-101","t":1767225601000,"v":21.37,"q":0}
+
+event: reading
+data: {"tag":"plant/area1/TI-101","t":1767225660000,"v":21.40,"q":0}
+
+event: reading
+data: {"tag":"plant/area1/TI-101","t":1767225630000,"v":21.38,"q":0,"late":true}
+```
+
+- **`reading`**: a reading as written, sent only once it is on disk (after the write is acknowledged), in the order written. A [late](#writing-readings) one has `"late": true`. A value that is not a number is `null`.
+- **`recorded`**: with `after`, first each tag's stored points after the cursor, as `/recorded` gives them (thinned by the tag's codec once sealed, late readings merged in), tag by tag; then the live `reading`s, none of them twice. To pick up where a lost connection left off, subscribe again with `after` set to the last time received (the smallest, over several tags: points of a tag at or before its own last time come again, so drop those). A late reading at or before the cursor that was written while away is not sent again; `/recorded` has it. A cursor covers at most 100 tags (`400` beyond), and at most 100,000 points per tag: beyond that the subscription is dropped (below), and the points are read with `/recorded` in pages first.
+- **`dropped`**: the subscription ends, its data a message saying why: the client fell 65,536 readings behind (a slow client never holds up writes), or its catch-up was too long. Subscribe again from a cursor.
+
+A comment line is sent every 15 seconds while there are no readings, so proxies keep the connection open. When the server stops, subscriptions end; a browser's `EventSource` reconnects by itself, without a cursor.
 
 ## How the server runs
 
