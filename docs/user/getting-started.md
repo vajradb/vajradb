@@ -57,10 +57,26 @@ curl 'localhost:8650/interpolated?tag=plant%2Farea1%2FTI-101&start=1767225600000
 
 The reading of 21.0 was not stored: the line from 20.0 to 22.1 passes within 0.5 of it, so reading the tag at that time gives 21.05. That is the error bound at work; a tag whose every reading must be kept uses the `lossless` codec. `q` is each point's [quality](quality.md), 0 for Good.
 
+## See it in the browser
+
+The server serves a [web page](web.md) for browsing tags and drawing their trends. Its trend opens on the last 24 hours, so first write readings that fall in it: an hour of them ending now, one a second and oldest first, a slow wave with a little noise:
+
+```sh
+python3 -c '
+import json, math, random, time
+now = int(time.time() * 1000)
+print(json.dumps([{"tag": "plant/area1/TI-101", "t": now - i * 1000,
+  "v": round(21 + 2 * math.sin(i / 300) + random.gauss(0, 0.1), 2)} for i in range(3599, -1, -1)]))
+' | curl -X POST localhost:8650/points -H 'Content-Type: application/json' -d @-
+```
+
+Then open <http://127.0.0.1:8650/> (or `http://localhost:8650/`; the server refuses other names for itself), open `plant` and `area1`, and pick `TI-101`: its settings, current value and trend, and its recorded values below, which download as CSV.
+
 From here:
 
 - [Running the server](server.md): the other queries (snapshot, plot values, time-weighted averages), tokens and HTTPS.
 - [SQL](sql.md): the same queries in SQL, from Python or a JDBC client such as DBeaver.
+- [The web page](web.md): what the page shows, and the token it asks for when the server needs one.
 - [Grafana](grafana.md): trends and tables on a dashboard.
 - [MQTT connector](mqtt.md), [OPC UA connector](opcua.md) and [Modbus connector](modbus.md): readings from a broker, a PLC or a field device instead of `curl`.
 - [Tags and compression](tags.md): choosing each tag's codec and error bound.
