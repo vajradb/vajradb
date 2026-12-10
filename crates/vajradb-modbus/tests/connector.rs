@@ -532,3 +532,128 @@ fn rtu_over_a_serial_line() {
     drop(slave);
     let _ = std::fs::remove_dir_all(&s.dir);
 }
+
+/// A map of bits, byte-swapped and 64-bit values (device `plc`), the registers holding them
+/// from address 0 (holding, then input), and the value each tag stores.
+const WIDE_MAP: &str = "\
+plc\tholding\t0\tbool.0\tw/bit0
+plc\tholding\t0\tbool.1\tw/bit1
+plc\tholding\t0\tbool.15\tw/bit15
+plc\tholding\t1\tu16-byteswap\tw/u16-byteswap
+plc\tholding\t2\ti16-byteswap\tw/i16-byteswap
+plc\tholding\t3\tf32-byteswap\tw/f32-byteswap
+plc\tholding\t5\tf32-swap-byteswap\tw/f32-swap-byteswap
+plc\tholding\t7\tu32-byteswap\tw/u32-byteswap
+plc\tholding\t10\tu64\tw/u64
+plc\tholding\t14\tu64-swap\tw/u64-swap
+plc\tholding\t18\ti64\tw/i64
+plc\tholding\t22\ti64-swap-byteswap\tw/i64-swap-byteswap
+plc\tholding\t26\tf64\tw/f64
+plc\tholding\t30\tf64-swap\tw/f64-swap
+plc\tholding\t34\tf64-byteswap\tw/f64-byteswap
+plc\tholding\t38\tu64\tw/u64-beyond-2^53
+plc\tinput\t0\tbool.3\tw/input-bit3
+";
+
+const WIDE_VALUES: [(&str, f64); 17] = [
+    ("w/bit0", 1.0),
+    ("w/bit1", 0.0),
+    ("w/bit15", 1.0),
+    ("w/u16-byteswap", 4660.0),
+    ("w/i16-byteswap", -300.0),
+    ("w/f32-byteswap", 21.5),
+    ("w/f32-swap-byteswap", 21.5),
+    ("w/u32-byteswap", 4e9),
+    ("w/u64", 1_234_567_890_123.0),
+    ("w/u64-swap", 1_234_567_890_123.0),
+    ("w/i64", -1_234_567_890_123.0),
+    ("w/i64-swap-byteswap", -1_234_567_890_123.0),
+    ("w/f64", -1234.5678),
+    ("w/f64-swap", -1234.5678),
+    ("w/f64-byteswap", -1234.5678),
+    // 2^53 + 1 is stored as the nearest f64, 2^53.
+    ("w/u64-beyond-2^53", 9_007_199_254_740_992.0),
+    ("w/input-bit3", 1.0),
+];
+
+/// A device holding the registers [`WIDE_MAP`] reads.
+fn wide_device() -> Device {
+    let mut holding = vec![0u16; 100];
+    let words = |v: u64| {
+        [
+            (v >> 48) as u16,
+            (v >> 32) as u16,
+            (v >> 16) as u16,
+            v as u16,
+        ]
+    };
+    let lo_first = |v: u64| {
+        let mut w = words(v);
+        w.reverse();
+        w
+    };
+    let bytes = |w: [u16; 4]| w.map(u16::swap_bytes);
+    holding[0] = 0x8005;
+    holding[1] = 0x3412;
+    holding[2] = (-300i16 as u16).swap_bytes();
+    holding[3..5].copy_from_slice(&[0xAC41, 0x0000]);
+    holding[5..7].copy_from_slice(&[0x0000, 0xAC41]);
+    holding[7..9].copy_from_slice(&[0x6BEE, 0x0028]);
+    let n = 1_234_567_890_123u64;
+    holding[10..14].copy_from_slice(&words(n));
+    holding[14..18].copy_from_slice(&lo_first(n));
+    holding[18..22].copy_from_slice(&words(n.wrapping_neg()));
+    holding[22..26].copy_from_slice(&bytes(lo_first(n.wrapping_neg())));
+    let f = (-1234.5678f64).to_bits();
+    holding[26..30].copy_from_slice(&words(f));
+    holding[30..34].copy_from_slice(&lo_first(f));
+    holding[34..38].copy_from_slice(&bytes(words(f)));
+    holding[38..42].copy_from_slice(&words((1 << 53) + 1));
+    let mut inputs = vec![0u16; 100];
+    inputs[0] = 0b1000;
+    Device(Arc::new(Mutex::new(Table {
+        coils: vec![false; 100],
+        discretes: vec![false; 100],
+        inputs,
+        holding,
+        reads: vec![],
+    })))
+}
+
+/// Defines every tag of [`WIDE_VALUES`], lossless, on `s`'s server.
+fn define_wide_tags(s: &Setup) {
+    for (tag, _) in WIDE_VALUES {
+        let settings = json!({"tag": tag, "codec": "lossless"}).to_string();
+        assert_eq!(
+            http_as(Some(TOKEN), &s.addr, "PUT", "/tags", &settings).0,
+            204
+        );
+    }
+}
+
+/// Checks every tag of [`WIDE_VALUES`] gets its value, Good, from `t0` on.
+fn check_wide_values(s: &Setup, t0: i64) {
+    for (tag, v) in WIDE_VALUES {
+        let (_, got, q) = s.until(tag, t0, |_| true)[0];
+        assert_eq!((got, q), (v, GOOD), "{tag}");
+    }
+}
+
+#[test]
+fn bits_byte_swapped_and_64_bit_values_are_stored_under_their_tags() {
+    let (s, _server) = Setup::new("wide");
+    define_wide_tags(&s);
+    let port = free_port();
+    let device = wide_device();
+    let _tcp = TcpDevice::start(port, device.clone());
+    s.write_map(&format!("tcp:127.0.0.1:{port}"), WIDE_MAP);
+    let t0 = now_ms();
+    let _connector = s.connector("polling 17 tags on 1 devices");
+    check_wide_values(&s, t0);
+    // One read for the holding registers, a 64-bit value whole in it, and one for the input.
+    let reads = device.0.lock().unwrap().reads.clone();
+    let distinct: std::collections::HashSet<_> = reads.iter().collect();
+    let want = [(3, 0, 9), (3, 10, 32), (4, 0, 1)];
+    assert_eq!(distinct, want.iter().collect(), "{reads:?}");
+    let _ = std::fs::remove_dir_all(&s.dir);
+}

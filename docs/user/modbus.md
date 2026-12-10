@@ -65,20 +65,32 @@ Several devices may share a link: unit ids behind one TCP gateway, or several de
   | Type | Registers | Value |
   |---|---|---|
   | `bool` | 1 | A coil or discrete input; on a register, 1 if it is not 0 |
+  | `bool.N` | 1 | Bit `N` of a register, 0 (the least significant) to 15, as 1 or 0: one flag of a status word |
   | `u16`, `i16` | 1 | 16-bit integer, unsigned or signed (two's complement) |
   | `u32`, `i32` | 2 | 32-bit integer, unsigned or signed |
   | `f32` | 2 | 32-bit IEEE 754 float |
+  | `u64`, `i64` | 4 | 64-bit integer, unsigned or signed, such as an energy counter |
+  | `f64` | 4 | 64-bit IEEE 754 float |
 
-  Coils and discrete inputs are always `bool`. A 32-bit value takes the register at its address and the next one. Modbus does not say which comes first: `u32`, `i32` and `f32` take the high word first (at the lower address), which most devices use; add `-swap` (`u32-swap`, `i32-swap`, `f32-swap`) for a device that puts the low word first. The bytes within each register are always high byte first, as Modbus sends them. For example, 21.5 as a float is `0x41AC0000`: with `f32` the device holds `0x41AC` at the address and `0x0000` after it; with `f32-swap`, `0x0000` then `0x41AC`.
+  Coils and discrete inputs are always `bool`; `bool.N` is for holding and input registers, and several tags may read bits of the same register. A 32-bit value takes the register at its address and the next one, a 64-bit value the register at its address and the next three. Modbus does not say which comes first: the 32- and 64-bit types take the highest word first (at the lowest address), which most devices use; add `-swap` (`u32-swap`, `f64-swap` and so on) for a device that puts the lowest word first, the words in reverse order. Within each register the bytes come high byte first, as Modbus sends them; add `-byteswap` to any number type (`u16-byteswap`, `f32-byteswap`, `f64-swap-byteswap`; `-swap` comes first) for a device that puts the low byte first. For example, 21.5 as a float is `0x41AC0000`, held at the address and the next register as:
+
+  | Type | Registers | Order, often called |
+  |---|---|---|
+  | `f32` | `0x41AC 0x0000` | ABCD, big-endian |
+  | `f32-swap` | `0x0000 0x41AC` | CDAB, word-swapped |
+  | `f32-byteswap` | `0xAC41 0x0000` | BADC, byte-swapped |
+  | `f32-swap-byteswap` | `0x0000 0xAC41` | DCBA, little-endian |
+
+  The server stores every value as a 64-bit float, which holds integers exactly up to 2^53 (9,007,199,254,740,992); a `u64` or `i64` beyond that is stored as the nearest float, off by at most one part in 2^53.
 - **Scale and offset**: the value stored is the raw value times the scale plus the offset, so a temperature sent in tenths of a degree is `0.1`, and one sent as hundredths offset by 40 degrees is `0.01	-40`. Both default to no change (1 and 0).
 
-A device or tag listed twice, a tag naming a device not in the map, a coil that is not `bool`, or a 32-bit value at address 65535 is an error, naming the line, so the connector does not start.
+A device or tag listed twice, a tag naming a device not in the map, a coil that is not `bool`, `-swap` on a 16-bit type or `-byteswap` on a Boolean, or a value running past address 65535 (a 32-bit value at 65535, a 64-bit one from 65533) is an error, naming the line, so the connector does not start.
 
 The connector never creates tags: a reading is stored only if its tag is in the server's [catalog](tags.md). Add the tags you want to keep, with their codec and error bound, before or while the connector runs; readings of other tags are skipped, as for the [MQTT connector](mqtt.md#tags).
 
 ### How it reads
 
-Each poll reads a device's tags in as few requests as Modbus allows: tags of one kind whose registers touch or overlap share a request, up to 125 registers or 2000 coils or discrete inputs. Registers between two tags are not read (devices often refuse registers they do not have), so list neighbouring registers to read them together. Each poll of a device starts its interval after the last poll was due; if a poll takes longer than the interval, the polls it missed are skipped, not made up.
+Each poll reads a device's tags in as few requests as Modbus allows: tags of one kind whose registers touch or overlap share a request, up to 125 registers or 2000 coils or discrete inputs. A 32- or 64-bit value is never split between two requests. Registers between two tags are not read (devices often refuse registers they do not have), so list neighbouring registers to read them together. Each poll of a device starts its interval after the last poll was due; if a poll takes longer than the interval, the polls it missed are skipped, not made up.
 
 ### Change the map while it runs
 
@@ -105,6 +117,6 @@ As for the other connectors:
 ## Not yet
 
 - Writing to devices.
-- A single bit of a register as a Boolean, 64-bit values, strings, and byte-swapped registers.
+- Strings, which wait for the server to store text values.
 - Modbus RTU over TCP (an RTU frame through a serial-to-Ethernet converter) and Modbus ASCII.
 - Running as a Windows service.
