@@ -42,6 +42,9 @@ const USAGE: &str = "usage:
                      (FILE: tag metadata, a line per tag: tag<TAB>description<TAB>unit, then
                      optionally a label per column, key=value; vajradb-opcua browse
                      --metadata writes one)
+  vajradb-cli settings [--server URL | --dir DIR] FILE
+                     (FILE: tag settings, a PUT /tags JSON body per line, as suggest --out
+                     writes them; each tag's max_gap is kept unless its line sets it)
   vajradb-cli compact --dir DIR [--format vortex|parquet]
   vajradb-cli delete --dir DIR --tag TAG [--format vortex|parquet]
   vajradb-cli purge --dir DIR [--format vortex|parquet]
@@ -139,6 +142,13 @@ fn main() -> ExitCode {
                 "--token-file",
             ],
             export,
+        ),
+        "settings" => run(
+            &["--server", "--dir", "--ca", "--token-file"],
+            |a| match &a.files[..] {
+                [file] => settings(&a, file),
+                _ => Err(format!("settings takes one file\n{USAGE}").into()),
+            },
         ),
         "metadata" => run(
             &["--server", "--dir", "--ca", "--token-file"],
@@ -779,15 +789,113 @@ fn metadata_offline<'a>(dir: &Path, lines: &'a [TagMetadata]) -> Result<(usize, 
     Ok((set, skipped))
 }
 
-/// Tag settings as `PUT /tags` takes them and `GET /tags` gives them.
+/// Tag settings as `PUT /tags` takes them and `GET /tags` gives them; `max_gap` left out of
+/// a `PUT` body when it is `None`.
 #[derive(Serialize, Deserialize)]
 struct TagSettings {
     tag: String,
     codec: String,
     dev: f64,
     step: f64,
-    #[serde(default)]
-    max_gap: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_gap: Option<i64>,
+}
+
+impl TagSettings {
+    /// These settings for the catalog, `max_gap` as given or else `keep`, 0 for a new tag; an
+    /// error for an unknown codec, a bad tag name or settings the catalog refuses.
+    fn settings(&self, keep: Option<i64>) -> Result<Settings> {
+        check_tag(&self.tag)?;
+        let codec = Codec::from_name(&self.codec).ok_or(format!("no codec {:?}", self.codec))?;
+        let s = Settings {
+            codec,
+            dev: self.dev,
+            step: self.step,
+            max_gap: self.max_gap.or(keep).unwrap_or(0),
+        };
+        s.check()?;
+        Ok(s)
+    }
+}
+
+/// A settings file: a `PUT /tags` body per line with `tag`, `codec`, `dev`, `step` and
+/// optionally `max_gap` (in the server's or directory's unit), as `suggest --out` writes it;
+/// blank lines skipped. An error naming the line on a line that does not parse, settings the
+/// catalog refuses, or a tag listed twice.
+fn settings_file(text: &str) -> Result<Vec<TagSettings>> {
+    let mut out = vec![];
+    let mut seen = std::collections::HashSet::new();
+    for (i, line) in text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let at = |m: String| format!("line {}: {m}", i + 1);
+        let v: serde_json::Value = serde_json::from_str(line).map_err(|e| at(e.to_string()))?;
+        let fields = ["tag", "codec", "dev", "step", "max_gap"];
+        if let Some(f) = (v.as_object().into_iter().flatten()).find(|f| !fields.contains(&&f.0[..]))
+        {
+            return Err(at(format!("{:?}: a settings line holds only {fields:?}", f.0)).into());
+        }
+        let t: TagSettings = serde_json::from_value(v).map_err(|e| at(e.to_string()))?;
+        t.settings(None).map_err(|e| at(e.to_string()))?;
+        if !seen.insert(t.tag.clone()) {
+            return Err(at(format!("repeated tag {:?}", t.tag)).into());
+        }
+        out.push(t);
+    }
+    Ok(out)
+}
+
+/// Loads a settings file ([`settings_file`]) into a server's catalog, or with `--dir` into a
+/// stopped data directory's (locked), after checking the whole file: each tag defined or its
+/// settings changed, as `PUT /tags` does, its `max_gap` kept unless the line sets it.
+fn settings(a: &Args, file: &str) -> Result<()> {
+    let text = fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
+    let lines = settings_file(&text).map_err(|e| format!("{file}: {e}"))?;
+    let new = match a.offline()? {
+        Some(dir) => {
+            if !dir.join("catalog.tsv").exists() && !dir.join("time_unit").exists() {
+                return Err(format!("{}: no such data directory", dir.display()).into());
+            }
+            let _lock = vajradb::lock(dir)?;
+            let mut catalog = Catalog::open_in(dir, None)?;
+            let changes = (lines.iter())
+                .map(|t| {
+                    let old = catalog.get(&t.tag);
+                    let s = t.settings(old.map(|o| o.max_gap));
+                    s.map(|s| (t.tag.as_str(), s, old.is_none()))
+                        .map_err(|e| format!("{}: {e}", t.tag))
+                })
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            // ponytail: the catalog is rewritten once per tag, as `metadata --dir` does.
+            for (tag, s, _) in &changes {
+                catalog.define(tag, Some(*s), None)?;
+            }
+            changes.iter().filter(|c| c.2).count()
+        }
+        None => {
+            let server = a.server()?;
+            let known: Vec<TagSettings> =
+                serde_json::from_slice(&server.send("GET", "/tags", b"")?)?;
+            let gaps: HashMap<String, Option<i64>> =
+                known.into_iter().map(|t| (t.tag, t.max_gap)).collect();
+            let mut new = 0;
+            for t in &lines {
+                let body = TagSettings {
+                    tag: t.tag.clone(),
+                    codec: t.codec.clone(),
+                    dev: t.dev,
+                    step: t.step,
+                    max_gap: t.max_gap.or(gaps.get(&t.tag).copied().flatten()),
+                };
+                new += usize::from(!gaps.contains_key(&t.tag));
+                server.send("PUT", "/tags", &serde_json::to_vec(&body)?)?;
+            }
+            new
+        }
+    };
+    println!("{} tags' settings set, {new} of them new", lines.len());
+    Ok(())
 }
 
 /// A point as `GET /recorded` gives it.
@@ -873,7 +981,7 @@ fn import(a: Args) -> Result<()> {
                 codec: s.codec.name().to_string(),
                 dev: s.dev,
                 step: s.step,
-                max_gap: s.max_gap,
+                max_gap: Some(s.max_gap),
             };
             server.send("PUT", "/tags", &serde_json::to_vec(&body)?)?;
         }
@@ -1185,7 +1293,8 @@ fn suggest(a: Args) -> Result<()> {
             codec: codec.name().to_string(),
             dev,
             step,
-            max_gap: 0,
+            // Left out, so loading the line with `settings` keeps the tag's.
+            max_gap: None,
         };
         lines += &(serde_json::to_string(&body)? + "\n");
     }

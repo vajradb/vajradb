@@ -20,8 +20,8 @@ use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, Stream
 use rmcp::{ErrorData, RoleServer, ServerHandler};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use vajradb::catalog::{Metadata, Unit};
-use vajradb::codec::Point;
+use vajradb::catalog::{Codec, Metadata, Unit};
+use vajradb::codec::{Point, default_step, noise, suggest_dev};
 use vajradb::snapshot::{Quality, is_bad};
 
 use crate::Db;
@@ -33,6 +33,8 @@ use crate::sql::{Round, Sql};
 const DEFAULT_LIMIT: usize = 1000;
 /// Most rows one call may ask for.
 pub(crate) const MAX_LIMIT: usize = 10_000;
+/// Most readings `suggest_bound` reads from a tag, as `vajradb-cli suggest` reads by default.
+const SUGGEST_POINTS: usize = 100_000;
 /// Tags or paths `find_tags` and `browse` answer with when the call gives no `limit`: each is
 /// a line of metadata, so fewer than points.
 pub(crate) const TAG_LIMIT: usize = 100;
@@ -347,6 +349,24 @@ impl Historian {
                 schema(json!({"tag": tag}), &["tag"]),
             ),
             tool(
+                "suggest_bound",
+                format!(
+                    "Suggests an error bound for a lossless tag from its recorded readings, \
+                     for onboarding a tag: its noise floor (`noise`, the standard deviation \
+                     of the noise, from second differences), a `dev` three times it rounded \
+                     up to 1, 2 or 5, the `step` grid for it and the `codec` (`swinging_door`, \
+                     or `lossless` when no noise is found, a step or coarsely quantised \
+                     signal), from at most {SUGGEST_POINTS} Good readings from `start` \
+                     (default the first) to `end` (default the last), and how many were \
+                     `readings`. A lossy tag is refused: its readings are already compressed, \
+                     their noise gone. To apply a suggestion, `define_tag` with it. {times}"
+                ),
+                schema(
+                    json!({"tag": tag, "start": time("Start, inclusive"), "end": time("End, inclusive")}),
+                    &["tag"],
+                ),
+            ),
+            tool(
                 "server",
                 format!(
                     "How the server runs, as `GET /server` answers it: `version`, the data \
@@ -570,6 +590,57 @@ impl Historian {
                 v["current"] = current.map(point).unwrap_or(Value::Null);
                 v["stale"] = stale.into();
                 Ok(v)
+            }
+            "suggest_bound" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Args {
+                    tag: String,
+                    start: Option<Value>,
+                    end: Option<Value>,
+                }
+                let a: Args = parse(args)?;
+                let codec = db.catalog.read().unwrap().get(&a.tag).map(|s| s.codec);
+                match codec {
+                    None => return Err(format!("no tag {:?}", a.tag)),
+                    Some(Codec::Lossless) => {}
+                    Some(c) => {
+                        return Err(format!(
+                            "{} is {}: suggest_bound reads lossless tags",
+                            a.tag,
+                            c.name()
+                        ));
+                    }
+                }
+                let start = a
+                    .start
+                    .map_or(Ok(i64::MIN), |t| time(&t, unit, Round::Up))?;
+                let end = a
+                    .end
+                    .map_or(Ok(i64::MAX), |t| time(&t, unit, Round::Down))?;
+                let (points, _) = tokio::task::spawn_blocking(move || {
+                    api::page(&db, &a.tag, start, end, SUGGEST_POINTS).map_err(|e| e.1)
+                })
+                .await
+                .map_err(|e| e.to_string())??;
+                let good: Vec<Point> = (points.into_iter())
+                    .filter(|p| !is_bad(p.1))
+                    .map(|p| p.0)
+                    .collect();
+                let floor = noise(&good);
+                let dev = suggest_dev(floor);
+                let codec = if dev > 0.0 {
+                    Codec::SwingingDoor
+                } else {
+                    Codec::Lossless
+                };
+                Ok(json!({
+                    "readings": good.len(),
+                    "noise": floor,
+                    "codec": codec.name(),
+                    "dev": dev,
+                    "step": default_step(dev),
+                }))
             }
             "server" => {
                 parse::<Empty>(args)?;

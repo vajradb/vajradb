@@ -1,6 +1,6 @@
 # The command-line tool
 
-`vajradb-cli` does admin and offline work: importing CSV series, exporting tags as plain files, compacting a stopped data directory, deleting a tag in one or purging deleted tags' history from it, looking inside archive files, and measuring compression.
+`vajradb-cli` does admin and offline work: importing CSV series, exporting tags as plain files, loading tag metadata and settings from files, compacting a stopped data directory, deleting a tag in one or purging deleted tags' history from it, looking inside archive files, and measuring compression.
 
 ```sh
 cargo run --release -p vajradb-cli -- COMMAND [OPTIONS]
@@ -12,7 +12,7 @@ cargo run --release -p vajradb-cli -- COMMAND [OPTIONS]
 vajradb-cli export --server https://historian:8650 --ca cert.pem --token-file ops.token all.parquet
 ```
 
-`import` needs a `write` token, or `admin` with `--codec` (it defines the tag); `metadata` needs `admin`; `export` needs `read`; `mcp` needs the role its tools need. Run `vajradb-cli --help` for the full list of options.
+`import` needs a `write` token, or `admin` with `--codec` (it defines the tag); `metadata` and `settings` need `admin`; `export` needs `read`; `mcp` needs the role its tools need. Run `vajradb-cli --help` for the full list of options.
 
 ## import
 
@@ -198,15 +198,23 @@ TI-101: 20000 readings, noise 0.0994: swinging_door dev 0.5 step 0.1
 
 Each file is a tag, named after the file as `import` names it. Without files it reads from a server: `--tag TAG`, or every lossless tag in its catalog (a compressed tag's readings have lost their noise already, so import a stretch of a tag losslessly first), `--points` readings of each (default 100,000) from `--start` on (a whole number in the server's time unit; default the first reading). Bad readings are left out; the readings should be evenly spaced in time. A series with no noise to measure (a step tag, or values quantised more coarsely than their noise) is suggested lossless.
 
-`--out FILE` writes the suggestions as a `PUT /tags` body per line, to review, edit and load, for example with:
+`--out FILE` writes the suggestions as a `PUT /tags` body per line (codec, `dev` and `step`), to review, edit and load with [`settings`](#settings). An agent can ask for the same suggestion over [MCP](mcp.md), with the `suggest_bound` tool.
+
+## settings
 
 ```sh
-while read -r line; do
-  curl -X PUT http://historian:8650/tags -H 'Content-Type: application/json' -d "$line"
-done < suggested.jsonl
+vajradb-cli settings suggested.jsonl
+vajradb-cli settings --dir ./data suggested.jsonl
 ```
 
-A line sets the tag's codec, `dev` and `step`, and `max_gap` to 0: edit it first for a tag with a maximum gap. Readings already stored keep their settings; new settings apply from the next seal.
+Sets tags' settings on a server, or with `--dir` in a stopped data directory, from a file of `PUT /tags` bodies, one per line, as `suggest --out` writes them: `tag`, `codec`, `dev`, `step` and optionally `max_gap` (in the server's or directory's time unit). Blank lines are skipped.
+
+```text
+{"tag":"TI-101","codec":"swinging_door","dev":0.5,"step":0.1}
+{"tag":"FI-7","codec":"pla","dev":2,"step":0.1,"max_gap":60000}
+```
+
+The whole file is checked first: a line that is not such a body (a metadata field too), an unknown codec, settings the catalog refuses (see [Tags and compression](tags.md)) or a tag listed twice stops it, naming the line, before anything is set. Each tag keeps its `max_gap` unless its line sets one; a tag not in the catalog is defined (with `max_gap` 0 unless set). Through a server it goes through `PUT /tags`, so it needs an `admin` token. With `--dir`, the directory is locked as `import --dir` locks it, so it refuses while a server has it, and it must already exist. Readings already stored keep their settings; new settings apply from the next seal.
 
 ## token
 

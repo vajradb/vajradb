@@ -1832,11 +1832,102 @@ fn suggest_proposes_a_bound_from_the_noise() {
     let line: Value = serde_json::from_str(lines.trim()).unwrap();
     assert_eq!(
         line,
-        json!({"tag": "TI-9", "codec": "swinging_door", "dev": 0.2, "step": 0.01, "max_gap": 0})
+        json!({"tag": "TI-9", "codec": "swinging_door", "dev": 0.2, "step": 0.01})
     );
-    server.send("PUT", "/tags", lines.trim());
     let (success, text) = cli(&["suggest", "--server", &url, "--tag", "lossy"]);
     assert!(!success && text.contains("lossless"), "{text}");
+    server.stop();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// `settings` loads the lines `suggest --out` writes into a server, or a stopped directory,
+/// keeping each tag's `max_gap` unless a line sets it and defining tags not in the catalog;
+/// a bad line anywhere and nothing is set.
+#[test]
+fn settings_load_into_a_server_and_a_stopped_directory() {
+    let dir = temp_dir("settings");
+    let data = dir.join("data");
+    let d = data.to_str().unwrap();
+    let server = Server::start(&data);
+    let url = server.url();
+    server.send(
+        "PUT",
+        "/tags",
+        r#"{"tag": "TI-9", "codec": "lossless", "max_gap": 5000}"#,
+    );
+    let file = dir.join("suggested.jsonl");
+    let f = file.to_str().unwrap();
+    let tags = |server: &Server| -> Value {
+        serde_json::from_str(&server.send("GET", "/tags", "")).unwrap()
+    };
+
+    // A bad line, a repeated tag or a field that is not a setting: nothing is sent.
+    let good = r#"{"tag": "TI-9", "codec": "swinging_door", "dev": 0.2, "step": 0.01}"#;
+    for (bad, why) in [
+        (
+            r#"{"tag": "PI-1", "codec": "pla", "dev": -1, "step": 0}"#,
+            "dev",
+        ),
+        (
+            r#"{"tag": "PI-1", "codec": "nope", "dev": 1, "step": 0}"#,
+            "no codec",
+        ),
+        (good, "repeated tag"),
+        (
+            r#"{"tag": "PI-1", "codec": "pla", "dev": 1, "step": 0, "unit": "x"}"#,
+            "unit",
+        ),
+        ("not json", "line 3"),
+    ] {
+        std::fs::write(&file, format!("{good}\n\n{bad}\n")).unwrap();
+        let (success, text) = cli(&["settings", "--server", &url, f]);
+        assert!(
+            !success && text.contains("line 3") && text.contains(why),
+            "{text}"
+        );
+    }
+    assert_eq!(tags(&server)[0]["codec"], "lossless");
+
+    let new = r#"{"tag": "PI-1", "codec": "pla", "dev": 1, "step": 0.1, "max_gap": 7}"#;
+    std::fs::write(&file, format!("{good}\n{new}\n")).unwrap();
+    let out = ok(&["settings", "--server", &url, f]);
+    assert!(out.contains("2 tags' settings set, 1 of them new"), "{out}");
+    assert_eq!(
+        tags(&server),
+        json!([
+            {"tag": "PI-1", "codec": "pla", "dev": 1.0, "step": 0.1, "max_gap": 7},
+            {"tag": "TI-9", "codec": "swinging_door", "dev": 0.2, "step": 0.01, "max_gap": 5000},
+        ])
+    );
+
+    // Offline: not while the server has the directory, nor with --server too.
+    let changed = r#"{"tag": "TI-9", "codec": "deadband", "dev": 0.5, "step": 0}
+{"tag": "PI-1", "codec": "pla", "dev": 2, "step": 0.1, "max_gap": 9}
+{"tag": "FI-2", "codec": "lossless", "dev": 0, "step": 0}
+"#;
+    std::fs::write(&file, changed).unwrap();
+    let (success, text) = cli(&["settings", "--dir", d, f]);
+    assert!(!success && text.contains("another process"), "{text}");
+    let (success, text) = cli(&["settings", "--dir", d, "--server", &url, f]);
+    assert!(!success && text.contains("not both"), "{text}");
+    server.stop();
+    let out = ok(&["settings", "--dir", d, f]);
+    assert!(out.contains("3 tags' settings set, 1 of them new"), "{out}");
+    let nowhere = dir.join("nowhere");
+    let (success, text) = cli(&["settings", "--dir", nowhere.to_str().unwrap(), f]);
+    assert!(
+        !success && text.contains("no such data directory"),
+        "{text}"
+    );
+    let server = Server::start(&data);
+    assert_eq!(
+        tags(&server),
+        json!([
+            {"tag": "FI-2", "codec": "lossless", "dev": 0.0, "step": 0.0, "max_gap": 0},
+            {"tag": "PI-1", "codec": "pla", "dev": 2.0, "step": 0.1, "max_gap": 9},
+            {"tag": "TI-9", "codec": "deadband", "dev": 0.5, "step": 0.0, "max_gap": 5000},
+        ])
+    );
     server.stop();
     std::fs::remove_dir_all(&dir).unwrap();
 }

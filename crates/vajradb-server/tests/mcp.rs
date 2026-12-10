@@ -230,6 +230,7 @@ fn mcp_answers_as_the_http_api() {
             "browse",
             "find_tags",
             "describe_tag",
+            "suggest_bound",
             "server",
             "snapshot",
             "recorded",
@@ -420,6 +421,37 @@ fn mcp_answers_as_the_http_api() {
     }
     assert_eq!(json!(rows), want);
     assert_eq!(rows.len(), 120);
+
+    // A lossless tag's suggested bound, from its Good readings, as the library suggests it;
+    // a lossy tag refused.
+    let recorded = get(&base, "/recorded?tag=exact&start=0&end=1199");
+    let good: Vec<(i64, f64)> = (recorded.as_array().unwrap().iter())
+        .filter(|p| p["q"].as_u64().unwrap() < 0x8000_0000)
+        .map(|p| (p["t"].as_i64().unwrap(), p["v"].as_f64().unwrap()))
+        .collect();
+    let floor = vajradb::codec::noise(&good);
+    let dev = vajradb::codec::suggest_dev(floor);
+    assert!(dev > 0.0);
+    let mut suggested = call(&base, "suggest_bound", json!({"tag": "exact"}));
+    assert!(
+        (suggested["noise"].as_f64().unwrap() - floor).abs() < 1e-12,
+        "{suggested}"
+    );
+    suggested.as_object_mut().unwrap().remove("noise");
+    assert_eq!(
+        suggested,
+        json!({"readings": 1150, "codec": "swinging_door", "dev": dev,
+               "step": vajradb::codec::default_step(dev)})
+    );
+    let part = call(
+        &base,
+        "suggest_bound",
+        json!({"tag": "exact", "start": 500, "end": "1970-01-01T00:00:00.599Z"}),
+    );
+    assert_eq!(part["readings"], 100, "{part}");
+    let refused = fails(&base, "suggest_bound", json!({"tag": "door"}));
+    assert!(refused.contains("swinging_door"), "{refused}");
+    assert!(fails(&base, "suggest_bound", json!({"tag": "nope"})).contains("no tag"));
 
     // Times as RFC 3339 timestamps, a start finer than the unit rounding up.
     let by_number = call(
@@ -812,8 +844,8 @@ fn mcp_tools_follow_the_token_role() {
 
     // Each role sees the tools it may call, and is refused the ones above it.
     let read = names(&rpc(&base, Some(READ), "tools/list", json!({})));
-    assert_eq!(read.len(), 13);
-    for n in ["browse", "find_tags", "describe_tag"] {
+    assert_eq!(read.len(), 14);
+    for n in ["browse", "find_tags", "describe_tag", "suggest_bound"] {
         assert!(read.iter().any(|r| r == n), "{n}");
     }
     assert!(read.iter().any(|n| n == "server"));
@@ -824,7 +856,7 @@ fn mcp_tools_follow_the_token_role() {
     );
     let write = names(&rpc(&base, Some(WRITE), "tools/list", json!({})));
     assert_eq!(write[0], "write_readings");
-    assert_eq!(write.len(), 14);
+    assert_eq!(write.len(), 15);
     assert_eq!(
         names(&rpc(&base, Some(ADMIN), "tools/list", json!({})))[..4],
         ["purge", "delete_tag", "define_tag", "write_readings"]

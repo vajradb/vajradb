@@ -21,7 +21,7 @@ A release candidate for 0.3.0, and the first run of the release workflow that pu
 ### Added
 
 - **A Python client**, `pip install vajradb`: the historian queries (several tags per call, `recorded` without the 1,000,000-value bound) and SQL over Flight SQL as Arrow tables (to pandas or Polars), times as timestamps in the directory's unit; writing readings from lists of dicts or tables, defining tags; tokens and TLS. Released with the server, the same version (docs/user/python.md).
-- **A suggested error bound from the data**: `vajradb-cli suggest` estimates each tag's noise floor from its readings (CSV files, or a server's lossless tags through `/recorded`) and proposes `dev` (three times the noise's standard deviation, rounded up to 1, 2 or 5) and `step`, with `bench`'s compression at them; `--out` writes them as `PUT /tags` lines to review and load (docs/user/cli.md, suggest; docs/user/tags.md, The error bound).
+- **A suggested error bound from the data**: `vajradb-cli suggest` estimates each tag's noise floor from its readings (CSV files, or a server's lossless tags through `/recorded`) and proposes `dev` (three times the noise's standard deviation, rounded up to 1, 2 or 5) and `step`, with `bench`'s compression at them; `--out` writes them as `PUT /tags` lines to review and load with `vajradb-cli settings`, into a server or a stopped directory (`--dir`), checked whole first, each tag keeping its `max_gap` unless its line sets one. MCP's `suggest_bound` tool (role `read`) gives an agent the same suggestion from a lossless tag's recorded readings (docs/user/cli.md, suggest and settings; docs/user/mcp.md; docs/user/tags.md, The error bound).
 
 ### Changed
 
