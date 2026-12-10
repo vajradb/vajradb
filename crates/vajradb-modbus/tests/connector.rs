@@ -86,6 +86,8 @@ fn listen(port: u16) -> TcpListener {
 
 /// The API token the test server accepts (as admin), and the connector sends.
 const TOKEN: &str = "modbus-connector-test-token";
+/// A write token the test server accepts for tags under `m/` only.
+const LIMITED: &str = "modbus-connector-limited-token";
 
 /// Sends an HTTP request with `token`, if any, and returns the status and the body.
 fn http_as(token: Option<&str>, addr: &str, method: &str, path: &str, body: &str) -> (u16, String) {
@@ -341,11 +343,19 @@ impl Setup {
             map: dir.join("map.tsv"),
             dir,
         };
-        let hash = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, TOKEN.as_bytes());
-        let hex: String = hash.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        let hex = |token: &str| -> String {
+            let hash = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, token.as_bytes());
+            hash.as_ref().iter().map(|b| format!("{b:02x}")).collect()
+        };
         let tokens = s.dir.join("tokens");
-        std::fs::write(&tokens, format!("{hex} admin test\n")).unwrap();
+        let lines = format!(
+            "{} admin test\n{} write:m/ limited\n",
+            hex(TOKEN),
+            hex(LIMITED)
+        );
+        std::fs::write(&tokens, lines).unwrap();
         std::fs::write(s.dir.join("token"), TOKEN).unwrap();
+        std::fs::write(s.dir.join("limited"), LIMITED).unwrap();
         let data = s.dir.join("data");
         let args = [
             "--dir",
@@ -813,5 +823,51 @@ fn the_connector_writes_its_health_tags() {
     let down_at = down.last().unwrap().0;
     let _tcp = TcpDevice::start(port, Device::new());
     s.until(&connected, down_at + 1, |p| p.1 == 1.0 && p.2 == GOOD);
+    let _ = std::fs::remove_dir_all(&s.dir);
+}
+
+#[test]
+fn health_refused_by_a_limited_token_does_not_hold_up_readings() {
+    let (s, _server) = Setup::new("limited");
+    let tcp = TcpDevice::start(0, Device::new());
+    s.write_map(&format!("tcp:127.0.0.1:{}", tcp.port), MAP);
+    // A health tag defined by an admin, which the connector's token, limited to `m/`, may not
+    // write: the server refuses every batch holding it.
+    let health = "_vajradb/connector/modbus-limited/readings/received";
+    let settings = json!({"tag": health, "codec": "lossless"}).to_string();
+    assert_eq!(
+        http_as(Some(TOKEN), &s.addr, "PUT", "/tags", &settings).0,
+        204
+    );
+    let server = format!("http://{}", s.addr);
+    let (token, buffer) = (s.dir.join("limited"), s.dir.join("buffer"));
+    let args = [
+        "--token-file",
+        token.to_str().unwrap(),
+        "--server",
+        &server,
+        "--map",
+        s.map.to_str().unwrap(),
+        "--buffer",
+        buffer.to_str().unwrap(),
+        "--timeout-ms",
+        "200",
+        "--batch-ms",
+        "50",
+        "--name",
+        "modbus-limited",
+        "--health-ms",
+        "100",
+    ];
+    let (connector, line) = start(&binaries().0, &args);
+    assert_eq!(line, "polling 16 tags on 1 devices");
+    connector.logs("sending health readings forbidden");
+    // Readings go on arriving while health is refused, health after health.
+    for _ in 0..3 {
+        let t0 = now_ms();
+        s.until("m/u16", t0, |p| p.0 >= t0 && p.1 == 60000.0);
+    }
+    assert_eq!(recorded(&s.addr, health, now_ms() - 60_000), vec![]);
+    drop(connector);
     let _ = std::fs::remove_dir_all(&s.dir);
 }

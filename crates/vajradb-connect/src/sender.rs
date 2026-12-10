@@ -46,7 +46,9 @@ impl Counts {
 /// `stop`, and removes from the buffer each batch the server takes or rejects. Readings of tags
 /// not in the catalog are dropped, except that a tag under [`ROOT`] (a health tag) is first
 /// defined, lossless, if the server lets the client (an `admin` token, or no tokens); once it
-/// refuses, nothing more is defined until the connector restarts. Times, milliseconds in the buffer, are sent in the unit the
+/// refuses, nothing more is defined until the connector restarts. Health readings go in requests of their own, after the batch's
+/// other readings, and are dropped on 403 (a token that may not write them), logged once
+/// until the server takes them again; the other readings are retried on 401 and 403. Times, milliseconds in the buffer, are sent in the unit the
 /// server gives with its catalog (rounded down to a second for seconds); a time that does not
 /// fit in the unit is dropped, counted as rejected. After a batch smaller than `size` it waits `wait` for more,
 /// or until its thread is unparked. Every minute it logs `counts`, naming the unreadable ones
@@ -68,6 +70,7 @@ pub fn send(
         read_at: None,
         reported: HashSet::new(),
         may_define: true,
+        health_refused: false,
         counts,
         stop,
     };
@@ -115,6 +118,8 @@ struct Sender<'a> {
     reported: HashSet<String>,
     /// Whether to define health tags missing from the catalog: until the server refuses one.
     may_define: bool,
+    /// Whether the server answered the last health readings with 403.
+    health_refused: bool,
     counts: &'a Counts,
     stop: &'a AtomicBool,
 }
@@ -157,12 +162,32 @@ impl Sender<'_> {
                 false
             }
         });
+        // Health readings go in requests of their own, so a token that may not write them
+        // (403) holds up nothing else.
+        let (health, readings) = batch.into_iter().partition(|r| r.tag.starts_with(ROOT));
+        if !self.post(readings, false) {
+            return false;
+        }
+        // ponytail: stopped while health retries, the batch is acked: its health readings are
+        // lost rather than its readings sent twice.
+        self.post(health, true);
+        true
+    }
+
+    /// Sends `batch`, retrying until the server takes it or rejects it; health readings
+    /// (`health`) are also dropped on 403, logged once until the server takes them again.
+    /// Returns `false` if stopped first: the server may or may not have it.
+    fn post(&mut self, batch: Vec<Reading>, health: bool) -> bool {
         let mut backoff = Duration::from_secs(1);
         while !batch.is_empty() {
             match self.client.send(&batch) {
                 Ok(()) => {
                     self.counts.sent.fetch_add(batch.len() as u64, Relaxed);
                     (self.counts.last_sent).store(crate::health::now_ms(), Relaxed);
+                    if health && self.health_refused {
+                        eprintln!("the server takes health readings again");
+                        self.health_refused = false;
+                    }
                     break;
                 }
                 Err(Error::Rejected(e)) => {
@@ -171,7 +196,18 @@ impl Sender<'_> {
                     self.read_at = None; // A tag may have gone: read the catalog again.
                     break;
                 }
-                Err(e @ Error::Failed(_)) => {
+                Err(e @ Error::Forbidden(_)) if health => {
+                    if !self.health_refused {
+                        eprintln!(
+                            "sending health readings {e}: dropping them until the server takes \
+                             them (the token must cover {ROOT}, or the health tags be removed)"
+                        );
+                        self.health_refused = true;
+                    }
+                    self.counts.rejected.fetch_add(batch.len() as u64, Relaxed);
+                    break;
+                }
+                Err(e) => {
                     eprintln!("sending to the server {e}; retrying in {backoff:?}");
                     if !self.pause(&mut backoff) {
                         return false;

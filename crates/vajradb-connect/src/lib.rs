@@ -81,10 +81,13 @@ pub enum Error {
     /// The server rejected the request (a 4xx answer, with its message): sending it again
     /// will not help. A rejected batch stored nothing.
     Rejected(String),
-    /// The server could not be reached or failed (a 5xx answer), or refused the client's
-    /// token (401 or 403: a setting to fix, not a bad batch): the request may succeed if sent
-    /// again.
+    /// The server could not be reached or failed (a 5xx answer), or did not take the client's
+    /// token (401: a setting to fix, not a bad batch): the request may succeed if sent again.
     Failed(String),
+    /// The server took the client's token but does not let it do this (403), such as a token
+    /// limited to a prefix writing a tag outside it: a setting to fix, not a bad batch; the
+    /// request may succeed if sent again once the token is changed.
+    Forbidden(String),
 }
 
 impl fmt::Display for Error {
@@ -92,6 +95,7 @@ impl fmt::Display for Error {
         match self {
             Error::Rejected(m) => write!(f, "rejected: {m}"),
             Error::Failed(m) => write!(f, "failed: {m}"),
+            Error::Forbidden(m) => write!(f, "forbidden: {m}"),
         }
     }
 }
@@ -216,7 +220,8 @@ impl Client {
             .map_err(|e| Error::Failed(e.to_string()))?;
         match status.as_u16() {
             200..300 => Ok(body),
-            401 | 403 => Err(Error::Failed(format!("{status}: {body}"))),
+            401 => Err(Error::Failed(format!("{status}: {body}"))),
+            403 => Err(Error::Forbidden(format!("{status}: {body}"))),
             400..500 => Err(Error::Rejected(format!("{status}: {body}"))),
             _ => Err(Error::Failed(format!("{status}: {body}"))),
         }
@@ -296,7 +301,7 @@ mod tests {
         });
         let client = Client::secured(&base, Some("t".into()), None).unwrap();
         assert!(matches!(client.tags(), Err(Error::Failed(_))));
-        assert!(matches!(client.tags(), Err(Error::Failed(_))));
+        assert!(matches!(client.tags(), Err(Error::Forbidden(_))));
         assert!(matches!(client.tags(), Err(Error::Rejected(_))));
     }
 

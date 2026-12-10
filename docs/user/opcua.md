@@ -114,7 +114,7 @@ Every minute (`--health-ms`), the connector writes its own state as readings of 
 
 The counters start again from 0 when the connector restarts. A full buffer drops health readings too, without counting them.
 
-The connector defines its health tags in the server's catalog itself, lossless (every value kept exactly; one point a minute each), when the server lets it: with no tokens, or an `admin` token. With a `write` token it cannot: it logs that once and skips them, like any tag not in the catalog, and the readings go on as before. To keep them anyway, define the tags with an admin token (`PUT /tags` with `"codec": "lossless"`, see [Tags](server.md#tags)); a token limited to a prefix must then cover them too, or the server refuses the connector's batches. `--health-ms 0` turns health tags off.
+The connector defines its health tags in the server's catalog itself, lossless (every value kept exactly; one point a minute each), when the server lets it: with no tokens, or an `admin` token. With a `write` token it cannot: it logs that once and skips them, like any tag not in the catalog, and the readings go on as before. To keep them anyway, define the tags with an admin token (`PUT /tags` with `"codec": "lossless"`, see [Tags](server.md#tags)); a token limited to a prefix must then cover them too. If it does not, the server refuses the health readings (403): the connector sends them apart from the other readings, so those go on flowing, drops them and logs that once until the server takes them again. `--health-ms 0` turns health tags off.
 
 ## Delivery
 

@@ -50,7 +50,7 @@ VAJRADB_MQTT_PASSWORD=... vajradb-mqtt --broker broker.plant:8883 \
 
 - **TLS to the broker.** `--ca` switches TLS on (usually port 8883) and is the CA that signed the broker's certificate; the certificate must name the host given in `--broker`. For a broker with a certificate from a public CA, give the system's bundle (`/etc/ssl/certs/ca-certificates.crt` on Debian and Ubuntu, `/etc/pki/tls/certs/ca-bundle.crt` on Red Hat). Add `--cert` and `--key` if the broker asks for a client certificate.
 - **A login.** `--username`, with the password from `--password-file` (surrounding whitespace dropped) or the `VAJRADB_MQTT_PASSWORD` variable. A broker that refuses the login makes the connector log the refusal and try again every second.
-- **The server.** Make a `write` token for the connector (see [Authentication and TLS](server.md#authentication-and-tls)) and give it with `--token-file` or the `VAJRADB_TOKEN` variable; `--server-ca` is the CA of the server's certificate, unless it is from a public CA. If the server refuses the token (401 or 403), the connector logs it and keeps the readings in its buffer, retrying, until the token is fixed: a wrong setting loses nothing.
+- **The server.** Make a `write` token for the connector (see [Authentication and TLS](server.md#authentication-and-tls)) and give it with `--token-file` or the `VAJRADB_TOKEN` variable; `--server-ca` is the CA of the server's certificate, unless it is from a public CA. If the server refuses the token (401 or 403), the connector logs it and keeps the readings in its buffer, retrying, until the token is fixed: a wrong setting loses nothing (health readings refused with 403 are the exception, see [Health tags](#health-tags)).
 
 ## Tags
 
@@ -114,7 +114,7 @@ Every minute (`--health-ms`), the connector writes its own state as readings of 
 
 The counters start again from 0 when the connector restarts. A full buffer drops health readings too, without counting them.
 
-The connector defines its health tags in the server's catalog itself, lossless (every value kept exactly; one point a minute each), when the server lets it: with no tokens, or an `admin` token. With a `write` token it cannot: it logs that once and skips them, like any tag not in the catalog, and the readings go on as before. To keep them anyway, define the tags with an admin token (`PUT /tags` with `"codec": "lossless"`, see [Tags](server.md#tags)); a token limited to a prefix must then cover them too, or the server refuses the connector's batches. `--health-ms 0` turns health tags off.
+The connector defines its health tags in the server's catalog itself, lossless (every value kept exactly; one point a minute each), when the server lets it: with no tokens, or an `admin` token. With a `write` token it cannot: it logs that once and skips them, like any tag not in the catalog, and the readings go on as before. To keep them anyway, define the tags with an admin token (`PUT /tags` with `"codec": "lossless"`, see [Tags](server.md#tags)); a token limited to a prefix must then cover them too. If it does not, the server refuses the health readings (403): the connector sends them apart from the other readings, so those go on flowing, drops them and logs that once until the server takes them again. `--health-ms 0` turns health tags off.
 
 ## Delivery
 
