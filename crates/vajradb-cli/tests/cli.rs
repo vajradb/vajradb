@@ -1749,3 +1749,53 @@ fn purge_leaves_a_directory_from_0_1_as_it_is() {
     assert_eq!(contents(&data), before);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// A file with a time more than `--max-ahead` ahead of the clock is refused, writing nothing,
+/// offline and through a server, which refuses it too; `--max-ahead 0` imports it.
+#[test]
+fn import_refuses_times_ahead_of_the_clock() {
+    let dir = temp_dir("ahead");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let day = 86_400_000;
+    let file = csv(&dir, "FC-1.csv", &[(now, 1.0), (now + day, 2.0)]);
+    let data = dir.join("data");
+    let d = data.to_str().unwrap();
+    let import = |to: &[&str], more: &[&str]| {
+        let mut args = vec!["import"];
+        args.extend(to);
+        args.extend(["--codec", "lossless"]);
+        args.extend(more);
+        args.push(&file);
+        cli(&args)
+    };
+    let (success, text) = import(&["--dir", d], &[]);
+    assert!(
+        !success && text.contains("line 3") && text.contains("--max-ahead"),
+        "{text}"
+    );
+    assert!(import(&["--dir", d], &["--max-ahead", "0"]).0);
+    let csv_out = dir.join("out.csv");
+    ok(&["export", "--dir", d, csv_out.to_str().unwrap()]);
+    assert_eq!(read_csv(&csv_out).len(), 2);
+
+    let server = Server::start(&dir.join("checked"));
+    let url = server.url();
+    let (success, text) = import(&["--server", &url], &[]);
+    assert!(!success && text.contains("line 3"), "{text}");
+    let (success, text) = import(&["--server", &url], &["--max-ahead", "0"]);
+    assert!(
+        !success && text.contains("400") && text.contains("ahead"),
+        "{text}"
+    );
+    ok(&["export", "--server", &url, csv_out.to_str().unwrap()]);
+    assert_eq!(read_csv(&csv_out).len(), 0, "nothing written");
+    server.stop();
+    let server = Server::start_with(&dir.join("unchecked"), &["--max-ahead", "0"]);
+    let (success, text) = import(&["--server", &server.url()], &["--max-ahead", "0"]);
+    assert!(success, "{text}");
+    server.stop();
+    std::fs::remove_dir_all(&dir).unwrap();
+}

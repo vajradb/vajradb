@@ -42,6 +42,7 @@ Parquet written by other tools (pyarrow, pandas, Polars, DuckDB, Spark) imports 
 | `--step` | the largest power of ten no bigger than `dev / 4` | The grid step (see [Tags and compression](tags.md)) |
 | `--max-gap` | 0 (none) | The maximum time between stored points, in the file's time unit (see [Tags and compression](tags.md)) |
 | `--batch` | 10000 | Readings per request, and per batch read from a file |
+| `--max-ahead` | 600 | Seconds a time may be ahead of this computer's clock: a file with a time further ahead is refused with its line, and nothing is written, as the server refuses such readings (see [Writing readings](server.md#writing-readings)). `0` turns the check off, for a deliberate import of future times; into a server, start it with `--max-ahead 0` too |
 | `--unit` | the unit an exported file names, else the server's or directory's | The unit of the file's times: `s`, `ms`, `us` or `ns`. Times (and `--max-gap`) are converted to the server's or existing directory's unit exactly; a time that would lose precision (`1500` us into milliseconds) or not fit in 64 bits (seconds past the year 2262 into nanoseconds) is refused with its file and line, never rounded, and nothing of that import is written. A new directory (`--dir`) is created in it, or without it in the unit the first exported file names, else in milliseconds (see [Time unit](server.md#time-unit)) |
 
 Each batch is acknowledged once it is in the server's write-ahead log, as for any write. Readings older than the tag's current value are stored as late readings.

@@ -55,7 +55,7 @@ pub type BoxError = Box<dyn Error + Send + Sync>;
 /// The command-line usage, as `--help` prints it.
 pub const USAGE: &str = "usage: vajradb-server [--dir DIR] [--listen ADDR] [--seal-every SECONDS] \
 [--format vortex|parquet] [--unit s|ms|us|ns] [--tokens FILE] [--tls-cert FILE --tls-key FILE] [--flight ADDR] \
-[--threads N]
+[--threads N] [--max-ahead SECONDS]
   --dir         data directory (default: data)
   --listen      address to serve HTTP on (default: 127.0.0.1:8650)
   --seal-every  seconds between seals (default: 600)
@@ -68,7 +68,9 @@ pub const USAGE: &str = "usage: vajradb-server [--dir DIR] [--listen ADDR] [--se
   --tls-key     the certificate's private key (PEM)
   --flight      address to serve SQL over Arrow Flight SQL on (default: none, off)
   --threads     worker threads answering requests (default: one per CPU core); disk work
-                and queries run on extra threads started as needed, which end when idle";
+                and queries run on extra threads started as needed, which end when idle
+  --max-ahead   seconds a reading may be ahead of the server's clock; a batch with one
+                further ahead is refused (default: 600; 0 turns the check off)";
 
 /// Late files that make the server compact after a seal (see docs/design.md, Storage).
 const COMPACT_AT: usize = 16;
@@ -91,6 +93,8 @@ pub struct Config {
     /// Worker threads; `None` for tokio's default, one per CPU core. Read by the binary,
     /// which builds the runtime; a caller of [`Server::serve`] builds its own.
     pub threads: Option<usize>,
+    /// How far ahead of the server's clock a reading may be; zero takes any time.
+    pub max_ahead: Duration,
 }
 
 impl Default for Config {
@@ -105,6 +109,7 @@ impl Default for Config {
             tls: None,
             flight: None,
             threads: None,
+            max_ahead: Duration::from_secs(600),
         }
     }
 }
@@ -148,6 +153,10 @@ impl Config {
                     }
                     c.threads = Some(n);
                 }
+                "--max-ahead" => {
+                    let secs: u64 = value()?.parse().map_err(|e| format!("--max-ahead: {e}"))?;
+                    c.max_ahead = Duration::from_secs(secs);
+                }
                 "-h" | "--help" => {
                     println!("{USAGE}");
                     std::process::exit(0);
@@ -190,6 +199,8 @@ struct Running {
     dir: PathBuf,
     seal_every: Duration,
     format: Format,
+    /// [`Config::max_ahead`].
+    max_ahead: Duration,
     tls: bool,
     tokens: bool,
     /// The address Flight SQL listens on, once it does.
@@ -239,6 +250,7 @@ impl Db {
                 dir: c.dir.clone(),
                 seal_every: c.seal_every,
                 format: c.format,
+                max_ahead: c.max_ahead,
                 tls: c.tls.is_some(),
                 tokens: c.tokens.is_some(),
                 flight: OnceLock::new(),
@@ -711,6 +723,48 @@ mod tests {
         assert_eq!(answers(&db), answers_of(&archive(), &db));
         drop(db);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A reading more than `--max-ahead` ahead of the clock is refused with its batch, named;
+    /// one within it is taken; with the check off, any is.
+    #[test]
+    fn readings_too_far_ahead_are_refused() {
+        let dir = std::env::temp_dir().join(format!("vajradb-server-ahead-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lossless = Settings {
+            codec: Codec::Lossless,
+            dev: 0.0,
+            step: 0.0,
+            max_gap: 0,
+        };
+        let now = api::since_epoch(SystemTime::now(), Unit::Milliseconds);
+        let (minute, day) = (60_000, 86_400_000);
+        for (max_ahead, refused) in [(600, true), (0, false)] {
+            let config = Config {
+                dir: dir.clone(),
+                max_ahead: Duration::from_secs(max_ahead),
+                ..Config::default()
+            };
+            let db = Db::open(&config).unwrap();
+            db.catalog.write().unwrap().set("a", lossless).unwrap();
+            let tags = Tags::default();
+            let batch = [("a", (now, 1.0), GOOD), ("a", (now + day, 2.0), GOOD)];
+            match api::write_points(&db, &tags, &batch) {
+                Err(e) => {
+                    assert!(refused, "{}", e.1);
+                    assert!(e.1.contains(&format!("a at {}", now + day)), "{}", e.1);
+                    let status = axum::response::IntoResponse::into_response(e).status();
+                    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+                    let store = db.store.lock().unwrap();
+                    assert!(store.snapshot.current("a").is_none(), "none of the batch");
+                }
+                Ok(()) => assert!(!refused),
+            }
+            let near = [("a", (now + minute, 3.0), GOOD)];
+            assert!(api::write_points(&db, &tags, &near).is_ok());
+            drop(db);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
     }
 
     /// [`answers`] from `archive` in place of the server's, with its snapshot.

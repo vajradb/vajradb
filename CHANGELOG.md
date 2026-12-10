@@ -8,6 +8,10 @@ Every notable change to VajraDB is listed here. The format follows [Keep a Chang
 
 - **A Python client**, `pip install vajradb`: the historian queries (several tags per call, `recorded` without the 1,000,000-value bound) and SQL over Flight SQL as Arrow tables (to pandas or Polars), times as timestamps in the directory's unit; writing readings from lists of dicts or tables, defining tags; tokens and TLS. Released with the server, the same version (docs/user/python.md).
 
+### Changed
+
+- **Breaking: readings too far ahead of the clock are refused.** A batch holding a reading more than `--max-ahead` seconds (default 600, 10 minutes) ahead of the server's clock is answered `400` naming the readings, over HTTP, MCP and from every connector (which logs and drops it), instead of becoming the tag's current value and making every real reading after it late. A writer that stores future times, forecasts say, needs the server started with `--max-ahead 0`. `vajradb-cli import` refuses such a file before writing anything, into a server or offline (`--dir`), unless given `--max-ahead 0` (docs/user/server.md, Writing readings; docs/user/cli.md, import).
+
 ## [0.2.0] - 2026-12-10
 
 A web page for browsing tags and their trends, Prometheus metrics, connector health as tags, tags that stopped updating, purging through a running server, several tags and RFC 3339 times in HTTP queries, and compaction and purging that no longer hold up writes and queries.

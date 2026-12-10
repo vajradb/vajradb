@@ -518,6 +518,34 @@ pub(crate) fn purge_all(db: &Db, tags: &Tags) -> Answer<PurgeAnswer> {
     })
 }
 
+/// An error naming the readings more than `--max-ahead` ahead of the server's clock (the
+/// first few, and how many), if any; none with the check off.
+fn ahead(db: &Db, points: &[(&str, Point, Quality)]) -> Result<(), String> {
+    let max = db.running.max_ahead;
+    if max.is_zero() {
+        return Ok(());
+    }
+    let unit = db.catalog.read().unwrap().unit();
+    let now = SystemTime::now();
+    let limit = since_epoch(now + max, unit);
+    let ahead: Vec<_> = points.iter().filter(|p| p.1.0 > limit).collect();
+    if ahead.is_empty() {
+        return Ok(());
+    }
+    let named: Vec<_> = (ahead.iter().take(5))
+        .map(|(tag, (t, _), _)| format!("{tag} at {t}"))
+        .collect();
+    Err(format!(
+        "{} reading(s) more than {} s ahead of the server's clock (now {} {}): {}{}",
+        ahead.len(),
+        max.as_secs(),
+        since_epoch(now, unit),
+        unit.name(),
+        named.join(", "),
+        if ahead.len() > 5 { ", ..." } else { "" }
+    ))
+}
+
 #[derive(Deserialize)]
 struct In {
     tag: String,
@@ -546,13 +574,14 @@ async fn write(
 }
 
 /// Writes readings and returns once they are on disk; writes none if any is invalid (see
-/// `Snapshot::write`) or for a tag outside `tags` (403). Blocks on disk I/O and the store's
-/// lock.
+/// `Snapshot::write`), more than `--max-ahead` ahead of the server's clock (400, naming
+/// them), or for a tag outside `tags` (403). Blocks on disk I/O and the store's lock.
 pub(crate) fn write_points(db: &Db, tags: &Tags, points: &[(&str, Point, Quality)]) -> Answer<()> {
     let refused = |e| {
         db.metrics.write(points.len(), false, None);
         e
     };
+    ahead(db, points).map_err(bad_request).map_err(refused)?;
     (tags.check(points.iter().map(|p| p.0)))
         .map_err(forbidden)
         .map_err(refused)?;

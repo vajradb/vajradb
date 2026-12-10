@@ -31,7 +31,8 @@ mod mcp;
 
 const USAGE: &str = "usage:
   vajradb-cli import [--server URL | --dir DIR] [--tag TAG] [--codec C] [--dev D] [--step S]
-                     [--max-gap G] [--batch N] [--format vortex|parquet] [--unit U] FILE...
+                     [--max-gap G] [--batch N] [--format vortex|parquet] [--unit U]
+                     [--max-ahead SECONDS] FILE...
                      (FILE: a CSV series, or a file export wrote, CSV or .parquet;
                      Parquet with the same columns from other tools too)
   vajradb-cli export [--server URL | --dir DIR] [--tag TAG] [--page N] OUT
@@ -68,6 +69,9 @@ const USAGE: &str = "usage:
             exported file names, else the server's or the directory's); they are converted to
             the server's or directory's unit, and a time that would lose precision or overflow
             is refused; a new directory is created in it
+  --max-ahead  import: seconds a time may be ahead of this computer's clock; a file with one
+            further ahead is refused, as the server refuses it (default 600; 0 turns the check
+            off, for a deliberate import of future times: give the server --max-ahead 0 too)
   OUT       export: ends in .csv or .parquet; token: the new file the token goes in
   --role    what the token may do: read, write (readings) or admin (tags too)
   --name    who or what the token is for, kept in the tokens file";
@@ -102,6 +106,7 @@ fn main() -> ExitCode {
                 "--batch",
                 "--format",
                 "--unit",
+                "--max-ahead",
                 "--ca",
                 "--token-file",
             ],
@@ -406,6 +411,19 @@ impl Input {
     }
 }
 
+/// The latest time an import takes, in `unit`: `--max-ahead` seconds (default 600) after
+/// this computer's clock; `None` with `--max-ahead 0`, which takes any time.
+fn latest(a: &Args, unit: Unit) -> Result<Option<i64>> {
+    let secs: u64 = a.num("--max-ahead", 600)?;
+    if secs == 0 {
+        return Ok(None);
+    }
+    let at = std::time::SystemTime::now() + std::time::Duration::from_secs(secs);
+    let nanos = at.duration_since(std::time::UNIX_EPOCH)?.as_nanos();
+    let per = unit.convert(1, Unit::Nanoseconds).unwrap() as u128;
+    Ok(Some((nanos / per) as i64))
+}
+
 /// Why a time in `from` cannot be in `to`: from a finer unit, a remainder; from a coarser, an
 /// overflow.
 fn why(from: Unit, to: Unit) -> String {
@@ -463,13 +481,14 @@ struct Tag {
 
 /// Reads every file through once, writing nothing, and gives the tags in the order they first
 /// appear, with `settings` (`max_gap` in `to`). An error for the first bad line, tag, or time
-/// that cannot be converted to `to` (with `None`, times are not converted), so that an import
-/// that fails here has written nothing.
+/// that cannot be converted to `to` (with `None`, times are not converted) or is after
+/// `latest` (in the target's unit), so that an import that fails here has written nothing.
 fn check(
     inputs: &[Input],
     to: Option<Unit>,
     settings: Option<Settings>,
     batch: usize,
+    latest: Option<i64>,
 ) -> Result<Vec<Tag>> {
     let mut tags: Vec<Tag> = Vec::new();
     let mut index: HashMap<String, usize> = HashMap::new();
@@ -491,7 +510,15 @@ fn check(
                     }
                 };
                 tags[k].points += 1;
-                input.time(*t, *at, to)?;
+                let t = input.time(*t, *at, to)?;
+                if latest.is_some_and(|latest| t > latest) {
+                    let what = if input.parquet { "row" } else { "line" };
+                    return Err(format!(
+                        "{what} {at}: time {t} is more than --max-ahead ahead of the clock \
+                         (--max-ahead 0 imports it)"
+                    )
+                    .into());
+                }
             }
             Ok(())
         })?;
@@ -780,22 +807,29 @@ fn import(a: Args) -> Result<()> {
         };
         // A new directory is in --unit, else in the unit the first file to name one names.
         let unit = unit.or_else(|| inputs.iter().find_map(|i| i.dir_unit));
-        return import_offline(dir, settings, format, unit, &inputs, batch);
+        return import_offline(dir, settings, format, unit, &inputs, batch, &a);
     }
     if a.get("--format").is_some() {
         return Err("--format is only for --dir".into());
     }
     let server = a.server()?;
-    let to = match inputs.iter().any(|i| i.unit.is_some()) {
+    let checked = a.num("--max-ahead", 600u64)? > 0;
+    let server_unit = match checked || inputs.iter().any(|i| i.unit.is_some()) {
         true => {
             let have = server.unit()?;
             Some(Unit::from_name(&have).ok_or(format!("the server's time unit {have:?}"))?)
         }
         false => None,
     };
+    let to = server_unit.filter(|_| inputs.iter().any(|i| i.unit.is_some()));
+    // Times not converted are sent as they are, so they are in the server's unit either way.
+    let latest = match server_unit {
+        Some(u) => latest(&a, u)?,
+        None => None,
+    };
     // First every file is checked, then read again and sent, so that a bad line or time
     // anywhere means nothing is sent, with memory for a batch, not a file.
-    let tags = check(&inputs, to, settings, batch)?;
+    let tags = check(&inputs, to, settings, batch, latest)?;
     for tag in &tags {
         if let Some(s) = tag.settings {
             let body = TagSettings {
@@ -847,12 +881,13 @@ fn import_offline(
     unit: Option<Unit>,
     inputs: &[Input],
     batch: usize,
+    a: &Args,
 ) -> Result<()> {
     let mut tags = Vec::new();
     let mut to = None;
     let mut d = Dir::open(dir, format, unit, |catalog| {
         to = Some(catalog.unit());
-        tags = check(inputs, to, settings, batch)?;
+        tags = check(inputs, to, settings, batch, latest(a, catalog.unit())?)?;
         for tag in &tags {
             if tag.settings.is_none() && catalog.get(&tag.name).is_none() {
                 let tag = &tag.name;

@@ -19,6 +19,7 @@ cargo run --release -p vajradb-server -- --dir data
 | `--tls-cert`, `--tls-key` | none | Certificate chain and private key (PEM files) to serve HTTPS with instead of HTTP, and Flight SQL over TLS |
 | `--flight` | none (off) | Address and port to serve [SQL over Arrow Flight SQL](sql.md) on, `127.0.0.1:8651` say |
 | `--threads` | one per CPU core | Worker threads answering requests (see [Threads](#threads)) |
+| `--max-ahead` | `600` | Seconds a reading may be ahead of the server's clock; a batch with one further ahead is refused (see [Writing readings](#writing-readings)). `0` takes any time |
 
 It prints `listening on ADDRESS` once it is ready. Ctrl-C or SIGTERM stops it: it finishes the requests in flight, seals, and exits. If it is killed or the machine loses power instead, it replays its write-ahead log on the next start, so no acknowledged reading is lost.
 
@@ -225,6 +226,7 @@ curl -X POST localhost:8650/points -H 'Content-Type: application/json' -d '[
 - The answer, `204 No Content`, comes once the batch is on disk.
 - Readings may come in any order. One not later than its tag's last reading is **late**: it is stored exactly (not compressed) and merged in when the tag is read, older than sealed readings or not. A late reading at a time that already has one replaces it; of two at one time, the last written wins.
 - If any reading in a batch is rejected (unknown tag, a value that is not a number), the whole batch is rejected with `400` and a message, and nothing is stored.
+- A reading more than `--max-ahead` (10 minutes by default) ahead of the server's clock is rejected the same way, the message naming it: from a device or connector whose clock is wrong, it would become the tag's current value, make every real reading after it late, and keep the tag from counting as stale. A connector logs the rejected batch and drops it rather than retrying. To store future times on purpose (forecasts, say), start the server with `--max-ahead 0`.
 - JSON cannot express NaN or infinity, so such values cannot be sent over this API.
 
 ## Queries
