@@ -141,6 +141,33 @@ def test_write_and_query(client):
     assert list(df.columns) == ["tag", "t", "v", "q"]
 
 
+def test_wide(client, monkeypatch):
+    t0 = datetime.datetime(2026, 1, 1, tzinfo=UTC)
+    ms = int(t0.timestamp() * 1000)
+    tags = ["plant/a/TI-101", "plant/b/FT-201"]
+    want = client._get(
+        "/wide",
+        [("tag", t) for t in tags] + [("start", ms), ("end", ms + 9000), ("interval", 500)],
+    )
+    w = client.wide(tags, t0, "2026-01-01T00:00:09Z", datetime.timedelta(milliseconds=500))
+    assert w.column_names == ["t", *[c for t in tags for c in (t, t + ".q")]]
+    assert w.schema.field("t").type == pa.timestamp("ms", tz="UTC")
+    assert w.schema.field("plant/a/TI-101.q").type == pa.int64()
+    assert w.num_rows == 19
+    assert w["t"].to_pylist()[0] == t0
+    rows = w.to_pylist()
+    for r in rows:
+        r["t"] = int(r["t"].timestamp() * 1000)
+    assert rows == want
+    assert rows[4]["plant/b/FT-201"] is None and rows[4]["plant/b/FT-201.q"] == 0x80000000
+    assert rows[-1]["plant/b/FT-201.q"] is None  # after its last point
+    # In pages of 3 rows (6 values over 2 tags): the same table.
+    monkeypatch.setattr(vajradb, "MAX_VALUES", 6)
+    assert client.wide(tags, ms, ms + 9000, 500) == w
+    with pytest.raises(ValueError):
+        client.wide(tags, datetime.datetime(2026, 1, 1, 0, 0, 0, 1), ms + 9000, 500)
+
+
 def test_recorded_in_pages(client, monkeypatch):
     monkeypatch.setattr(vajradb, "MAX_VALUES", 6)
     t = client.recorded(["plant/a/TI-101", "plant/b/FT-201"], 0, 2**62)
@@ -223,6 +250,21 @@ def test_tokens_and_tls(tmp_path):
         with pytest.raises(vajradb.Error) as e:
             vajradb.Client(url, ca=ca).tags()
         assert e.value.status == 401
+        # Deleting and purging take an admin token.
+        with pytest.raises(vajradb.Error) as e:
+            reader.delete_tag("x")
+        assert e.value.status == 403
+        with pytest.raises(vajradb.Error) as e:
+            reader.purge()
+        assert e.value.status == 403
+        admin.delete_tag("x")
+        assert admin.tags().num_rows == 0
+        with pytest.raises(vajradb.Error) as e:
+            admin.delete_tag("x")
+        assert e.value.status == 404
+        purged = admin.purge()
+        assert purged["tags"] == ["x"] and purged["files"] >= 1, purged
+        assert admin.purge() == {"tags": [], "files": 0, "bytes": 0}
         reader.close()
         admin.close()
     finally:

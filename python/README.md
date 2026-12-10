@@ -1,6 +1,6 @@
 # vajradb
 
-The Python client for [VajraDB](https://github.com/vajradb/vajradb), an open-source time-series historian for industrial data. Pure Python over `pyarrow`: the historian queries and SQL answer as Arrow tables (`.to_pandas()`, `polars.from_arrow`), and it writes readings and defines tags.
+The Python client for [VajraDB](https://github.com/vajradb/vajradb), an open-source time-series historian for industrial data. Pure Python over `pyarrow`: the historian queries and SQL answer as Arrow tables (`.to_pandas()`, `polars.from_arrow`), and it writes readings and defines, deletes and purges tags.
 
 ```sh
 pip install vajradb

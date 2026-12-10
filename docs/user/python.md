@@ -36,6 +36,7 @@ Each query takes one tag or a list of up to 100, and a range `start` to `end`, b
 | `plot(tags, start, end, intervals=N)` or `interval=W` | Per part of the range, the first, last, smallest and largest point |
 | `time_weighted(tags, start, end)` | One row per tag: `average`, `integral` (value × time unit), `duration` |
 | `snapshot(tags)` | Each tag's current value |
+| `wide(tags, start, end, interval)` | One table with a row per time on the grid and a column per tag, as [`GET /wide`](server.md#wide-tables) answers: `t`, then each tag's value under its name and quality under the name with `.q`. Read in pages, so no bound on the rows; `start` and `end` finer than the unit raise `ValueError` |
 
 The points come as a table of `tag`, `t` (a UTC timestamp in the directory's unit), `v` (a double) and `q` (the [quality code](quality.md)); `v` is null where the quality is Bad, as in SQL. See [How values are read](server.md#queries) for what each query answers.
 
@@ -45,7 +46,8 @@ from datetime import datetime, timedelta, timezone
 start = datetime(2026, 1, 1, tzinfo=timezone.utc)
 table = db.interpolated(["plant/area1/TI-101", "plant/area1/TI-102"],
                         start, start + timedelta(hours=1), timedelta(minutes=1))
-wide = table.to_pandas().pivot(index="t", columns="tag", values="v")
+wide = db.wide(["plant/area1/TI-101", "plant/area1/TI-102"],
+               start, start + timedelta(hours=1), timedelta(minutes=1)).to_pandas()
 ```
 
 The catalog:
@@ -87,4 +89,11 @@ The readings go in requests of 10,000, each stored whole or refused whole, as [`
 ```python
 db.define("plant/area1/TI-101", codec="swinging_door", dev=0.5, step=0.1,
           description="Boiler 1 outlet temperature", unit="degC", labels={"area": "1"})
+```
+
+`delete_tag(tag)` deletes a tag and `purge()` removes deleted tags' history from disk (role `admin`; `purge` refuses a token limited to tags), as [deleting](server.md#deleting-a-tag) and [purging](server.md#purging-deleted-tags) over HTTP do. `purge()` answers a dict of the `tags` purged, the archive `files` removed and the `bytes` freed.
+
+```python
+db.delete_tag("plant/area1/TI-999")
+db.purge()  # {"tags": ["plant/area1/TI-999"], "files": 12, "bytes": 48213990}
 ```

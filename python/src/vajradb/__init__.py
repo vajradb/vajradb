@@ -210,6 +210,18 @@ class Client:
         )
         self._request("PUT", "/tags", body={k: v for k, v in fields.items() if v is not None})
 
+    def delete_tag(self, tag):
+        """Deletes ``tag`` (``DELETE /tags``, role ``admin``): it leaves the catalog and every
+        answer at once, its history unreachable until :meth:`purge` removes it. Raises
+        :class:`Error` (404) if there is no such tag."""
+        self._request("DELETE", "/tags", [("tag", tag)])
+
+    def purge(self):
+        """Removes deleted tags' history from disk for good (``POST /purge``, role ``admin``,
+        not limited to tags), answering once done: a dict of ``tags``, the deleted tags
+        purged, ``files``, the archive files removed, and ``bytes``, the bytes freed."""
+        return self._request("POST", "/purge")[0]
+
     # ---- Queries ----
 
     def snapshot(self, tags):
@@ -272,6 +284,34 @@ class Client:
                 ),
             }
         )
+
+    def wide(self, tags, start, end, interval):
+        """``tags`` (one name or a list of up to 100) on one time grid, one row per time
+        ``start``, ``start + interval``, ... up to ``end``, each read as :meth:`interpolated`
+        reads it: ``t``, then per tag its value under its name (null where Bad) and its
+        quality under the name with ``.q`` (both null outside its stored points).
+        ``start`` and ``end`` are whole numbers in the time unit, ``datetime`` (naive is UTC)
+        or RFC 3339 strings, ``interval`` a ``timedelta`` or a whole number; a time finer
+        than the unit raises ``ValueError``. Read in pages, so no bound on the rows."""
+        tags = _list(tags)
+        start, end = _whole(start, self.unit), _whole(end, self.unit)
+        interval = self._duration(interval)
+        rows_per_page = max(1, MAX_VALUES // max(1, len(tags)))
+        rows = []
+        page = start
+        while True:
+            last = min(end, page + (rows_per_page - 1) * interval) if interval > 0 else end
+            params = [("tag", t) for t in tags]
+            params += [("start", page), ("end", last), ("interval", interval)]
+            rows += self._get("/wide", params)
+            if interval <= 0 or last + interval > end:
+                break
+            page = last + interval
+        columns = {"t": self._timestamps([r["t"] for r in rows])}
+        for tag in tags:
+            columns[tag] = pa.array([r.get(tag) for r in rows], pa.float64())
+            columns[tag + ".q"] = pa.array([r.get(tag + ".q") for r in rows], pa.int64())
+        return pa.table(columns)
 
     # ---- Writing ----
 
