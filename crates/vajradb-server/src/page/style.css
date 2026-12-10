@@ -65,6 +65,8 @@ h3 { font-size: 1em; margin: 1.5em 0 0.5em; }
 .key { display: inline-flex; align-items: center; gap: 0.35em; overflow-wrap: anywhere; }
 .key i { display: inline-block; width: 0.9em; height: 0.25em; border-radius: 1px; flex: none; }
 .key button { border: 0; padding: 0 0.3em; color: var(--muted); }
+.key button.name { color: inherit; padding: 0; background: none; border-radius: 0; }
+.key button.name[aria-pressed="true"] { font-weight: 600; text-decoration: underline; }
 .s0 { background: var(--s0); } .s1 { background: var(--s1); } .s2 { background: var(--s2); }
 .s3 { background: var(--s3); } .s4 { background: var(--s4); } .s5 { background: var(--s5); }
 

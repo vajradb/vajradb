@@ -29,6 +29,8 @@ const subMs = (t) => {
   return (((BigInt(t) % mul) + mul) % mul).toString().padStart(mul.toString().length - 1, "0");
 };
 const nowUnit = () => toUnit(Date.now());
+// Steps of the unit in a second (1, 1000, 10^6, 10^9), and so the digits after the second.
+const perSecond = () => (1000n * UNITS[unit][0]) / UNITS[unit][1];
 
 // What is on screen: the selected tag (its details, current value and recorded values), the
 // tags on the trend (the selected one first) and their points, the range (in the directory's
@@ -36,7 +38,7 @@ const nowUnit = () => toUnit(Date.now());
 // next page of recorded values starts, the drag and the time under the cursor.
 const state = {
   tag: null, trend: [], series: [], range: null, back: [], next: null, drag: null, hover: null,
-  shown: 0, loads: 0, loading: false,
+  shown: 0, loads: 0, loading: false, axis: null,
 };
 const MAX_TREND = 6;
 
@@ -138,11 +140,31 @@ function timeText(ms, extra = "", o = {
 // A time in the directory's unit, to its last digit.
 const fullTime = (t) => timeText(msOf(t), subMs(t));
 
-// A local time as a datetime-local input takes it.
-function inputTime(ms) {
-  const d = new Date(ms);
+// A time in the directory's unit as the From and To boxes show it: local, with the fraction
+// of the second to the unit's last digit when there is one.
+function inputTime(t) {
+  const ps = perSecond();
+  const frac = ((BigInt(t) % ps) + ps) % ps;
+  const d = new Date(Number((BigInt(t) - frac) / ps) * 1000);
   const p = (n) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+  const digits = ps.toString().length - 1;
+  const f = frac ? "." + frac.toString().padStart(digits, "0") : "";
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}${f}`;
+}
+
+// The time a From or To box holds, exact in the directory's unit; throws if it is not one.
+function parseTime(text) {
+  const m = text.trim().match(/^(\d{4})-(\d\d)-(\d\d)[T ](\d\d):(\d\d)(?::(\d\d)(?:\.(\d+))?)?$/);
+  if (!m) throw new Error("A time is YYYY-MM-DD HH:MM:SS, with a fraction of the second if wanted: " + text);
+  const [, y, mo, d, h, mi, s = "0", f = ""] = m;
+  const ms = new Date(+y, mo - 1, +d, +h, +mi, +s).getTime();
+  const ps = perSecond();
+  const digits = ps.toString().length - 1;
+  if (f.replace(/0+$/, "").length > digits) {
+    throw new Error("At most " + digits + " digits after the second in a directory in " + unit + ": " + text);
+  }
+  const frac = f ? BigInt(f.padEnd(digits, "0").slice(0, digits) || "0") : 0n;
+  return (BigInt(ms / 1000) * ps) + frac;
 }
 
 // --- The tag tree and search ----------------------------------------------------------------
@@ -219,10 +241,10 @@ async function search() {
 
 // --- A tag ----------------------------------------------------------------------------------
 
-function selectTag(t) {
+function selectTag(t, trend = [t]) {
   state.tag = t;
-  state.trend = [t];
-  history.replaceState(null, "", "#" + enc(t.tag));
+  state.trend = trend;
+  state.axis = null;
   state.back = [];
   $("back").disabled = true;
   for (const b of document.querySelectorAll(".tags button[data-tag]")) {
@@ -254,17 +276,48 @@ function addToTrend(t) {
     return;
   }
   state.trend.push(t);
+  trendChanged();
+}
+
+function trendChanged() {
   legend();
+  link();
   loadTrend().catch(fail);
 }
 
-// The trend's tags, each in its colour; any but the selected one can be taken off.
+// The page's link: the trend's tags and its range, `#tag=a&tag=b&from=t&to=t` (times exact in
+// the directory's unit) or `&last=length` for a range that ends now. openLinked reads it back.
+function link() {
+  const p = new URLSearchParams();
+  for (const t of state.trend) p.append("tag", t.tag);
+  const r = state.range;
+  if (r.live) p.set("last", r.live);
+  else {
+    p.set("from", r.from);
+    p.set("to", r.to);
+  }
+  const hash = "#" + p.toString();
+  if (location.hash !== hash) history.replaceState(null, "", hash);
+}
+
+// The trend's tags, each in its colour; choosing one shows its value axis, and any but the
+// selected one can be taken off.
 function legend() {
   const box = $("legend");
   box.hidden = state.trend.length < 2;
+  if (!state.trend.some((t) => t.tag === state.axis)) state.axis = state.trend[0].tag;
   box.replaceChildren(...state.trend.map((t, i) => {
     const s = el("span", undefined, "key");
-    s.append(el("i", undefined, "s" + i), t.tag);
+    const name = el("button", t.tag, "name");
+    name.type = "button";
+    name.title = "Show the value axis of " + t.tag;
+    name.setAttribute("aria-pressed", String(t.tag === state.axis));
+    name.onclick = () => {
+      state.axis = t.tag;
+      legend();
+      if (state.series.length) draw();
+    };
+    s.append(el("i", undefined, "s" + i), name);
     if (i > 0) {
       const x = el("button", "×");
       x.type = "button";
@@ -272,8 +325,7 @@ function legend() {
       x.setAttribute("aria-label", x.title);
       x.onclick = () => {
         state.trend = state.trend.filter((u) => u !== t);
-        legend();
-        loadTrend().catch(fail);
+        trendChanged();
       };
       s.append(x);
     }
@@ -288,18 +340,22 @@ async function loadCurrent() {
     // A Bad value is null: there is no value to show.
     const { value: p, times } = await exact("snapshot?bad=null&tag=" + enc(tag));
     if (state.tag.tag !== tag) return;
-    const s = severity(p.q);
-    const unitText = state.tag.unit ? " " + state.tag.unit : "";
-    const value = p.v === null ? "No value" : String(p.v) + unitText;
-    out.replaceChildren(
-      el("span", value, "value " + s),
-      " ", el("span", qualityText(p.q), s),
-      " at " + fullTime(times[0]),
-    );
+    showCurrent(p.v, p.q, times[0]);
   } catch (e) {
     if (!(e instanceof HttpError && e.status === 404)) throw e;
     out.textContent = "No value yet.";
   }
+}
+
+function showCurrent(v, q, t) {
+  const s = severity(q);
+  const unitText = state.tag.unit ? " " + state.tag.unit : "";
+  const value = v === null ? "No value" : String(v) + unitText;
+  $("current").replaceChildren(
+    el("span", value, "value " + s),
+    " ", el("span", qualityText(q), s),
+    " at " + fullTime(t),
+  );
 }
 
 // Shows the range: its inputs, the current value, the trend and the first page of values.
@@ -308,14 +364,15 @@ function show() {
   $("t-head").textContent = "t (" + unit + ")";
   say("");
   legend();
+  link();
   state.shown++;
   Promise.all([loadCurrent(), loadTrend(), loadRecorded(true)]).catch(fail);
 }
 
 function showInputs() {
   if ([$("from"), $("to")].includes(document.activeElement)) return; // being typed in
-  $("from").value = inputTime(msOf(state.range.from));
-  $("to").value = inputTime(msOf(state.range.to));
+  $("from").value = inputTime(state.range.from);
+  $("to").value = inputTime(state.range.to);
 }
 
 // The last `ms` milliseconds, moving on while the page is open.
@@ -341,8 +398,11 @@ for (const b of document.querySelectorAll("#presets button")) {
 }
 $("range-form").onsubmit = (e) => {
   e.preventDefault();
-  const ms = (id) => new Date($(id).value).getTime();
-  setRange({ from: toUnit(ms("from")), to: toUnit(ms("to")), live: null });
+  try {
+    setRange({ from: parseTime($("from").value), to: parseTime($("to").value), live: null });
+  } catch (err) {
+    say(err.message, true);
+  }
 };
 $("back").onclick = () => {
   state.range = state.back.pop();
@@ -503,7 +563,7 @@ function draw() {
   const several = state.series.length > 1;
   const H0 = H - MARGIN.top - MARGIN.bottom;
 
-  // Each series scaled to its own values; the axis is the first one's.
+  // Each series scaled to its own values; the axis is the one chosen in the legend.
   const scales = state.series.map(({ pts }) => {
     const values = pts.filter((p) => p.v !== null).map((p) => p.v);
     let lo = values.length ? Math.min(...values) : 0;
@@ -521,7 +581,8 @@ function draw() {
 
   // The value axis' labels, and a left margin wide enough for them.
   g.font = "12px system-ui, sans-serif";
-  const labels = scales.length ? ticks(scales[0].lo, scales[0].hi, Math.max(2, H0 / 50)) : [];
+  const a = Math.max(0, state.series.findIndex((s) => s.tag.tag === state.axis));
+  const labels = scales.length ? ticks(scales[a].lo, scales[a].hi, Math.max(2, H0 / 50)) : [];
   MARGIN.left = Math.max(64, ...labels.map((v) => g.measureText(String(v)).width + 12));
   const { left, right, top, bottom } = MARGIN;
   const pw = W - left - right, ph = H - top - bottom;
@@ -531,8 +592,8 @@ function draw() {
   g.strokeStyle = color("--grid");
   g.lineWidth = 1;
   if (scales.length) {
-    const { y } = scales[0];
-    g.fillStyle = color(several ? "--s0" : "--muted");
+    const { y } = scales[a];
+    g.fillStyle = color(several ? "--s" + a : "--muted");
     g.textAlign = "right";
     g.textBaseline = "middle";
     for (const v of labels) {
@@ -781,13 +842,32 @@ $("csv").onclick = async () => {
   }
 };
 
-// The tag a link names (`#plant%2Farea1%2FTI-101`), if the catalog has it.
-async function openLinked(name) {
-  const found = await (await api("tags?limit=10000&search=" + enc(name))).json();
-  const t = found.tags.find((t) => t.tag === name);
-  if (t) selectTag(t);
-  else say("No tag " + name, true);
+// What a link names: its tags, if the catalog has them, the first selected, and its range
+// (see `link`). A link from before, `#plant%2Farea1%2FTI-101`, names one tag.
+async function openLinked() {
+  const hash = location.hash.slice(1);
+  const p = new URLSearchParams(hash.includes("=") ? hash : "tag=" + hash);
+  const trend = [];
+  for (const name of p.getAll("tag").slice(0, MAX_TREND)) {
+    const found = await (await api("tags?limit=10000&search=" + enc(name))).json();
+    const t = found.tags.find((t) => t.tag === name);
+    if (t) trend.push(t);
+    else say("No tag " + name, true);
+  }
+  if (!trend.length) return;
+  const whole = (k) => (/^-?\d+$/.test(p.get(k) || "") ? BigInt(p.get(k)) : null);
+  const [from, to, last] = [whole("from"), whole("to"), whole("last")];
+  if (last > 0n) {
+    const now = nowUnit();
+    state.range = { from: now - last, to: now, live: last };
+  } else if (from !== null && to !== null && to > from) {
+    state.range = { from, to, live: null };
+  }
+  selectTag(trend[0], trend);
 }
+
+// A link pasted into the address bar of an open page.
+window.onhashchange = () => openLinked().catch(fail);
 
 // --- Start ----------------------------------------------------------------------------------
 
@@ -800,7 +880,7 @@ async function start() {
     await loadTree($("tree"), "");
     if ($("search").value.trim()) await search();
     if (state.tag) show();
-    else if (location.hash.length > 1) await openLinked(decodeURIComponent(location.hash.slice(1)));
+    else if (location.hash.length > 1) await openLinked();
   } catch (e) {
     fail(e);
   }

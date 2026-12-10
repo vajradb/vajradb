@@ -14,17 +14,17 @@ The page and its files are served without a token: a browser cannot send a heade
 
 The left side holds the tag tree: tag names are paths separated by `/` (see [Names, paths and metadata](tags.md#names-paths-and-metadata)), and each folder shows how many tags are under it and opens on a click. A folder with more than 1,000 entries shows the first 1,000; search to find the rest. Typing in **Search tags** lists the first 100 tags whose name, description, unit or labels contain the text, ignoring case.
 
-Choosing a tag shows its name, description, current value with its unit, [quality](quality.md) and time, its unit, codec, deviation, step, maximum gap and labels. The page's address then names the tag (`/#plant%2Farea1%2FTI-101`), so it can be bookmarked or shared.
+Choosing a tag shows its name, description, current value with its unit, [quality](quality.md) and time, its unit, codec, deviation, step, maximum gap and labels. The page's address then names the trend's tags and its range, so it can be bookmarked or shared and opens the same trend: `/#tag=plant%2Farea1%2FTI-101&tag=plant%2Farea1%2FPI-102&last=3600000` for the last hour (its length in the server's [time unit](server.md#time-unit)), or `&from=…&to=…` for a fixed range, its times whole numbers in the unit, exact. A link naming only a tag (`/#plant%2Farea1%2FTI-101`) opens it with the last 24 hours.
 
 ## Trend
 
-The trend shows the last 24 hours at first. The buttons choose the last hour, 8 hours, 24 hours, 7 days or 30 days, and **From** and **To** any range, shown with **Show**. Dragging across the trend zooms in to the stretch dragged across; **Back** returns to the range before. In a directory in `us` or `ns` it zooms on below a millisecond, down to a single step of the unit, its time labels then in seconds and their fraction to the unit's last digit.
+The trend shows the last 24 hours at first. The buttons choose the last hour, 8 hours, 24 hours, 7 days or 30 days, and **From** and **To** any range, shown with **Show**. **From** and **To** take a local time, `2026-12-10 14:00:00`, with a fraction of the second down to the server's unit (`2026-12-10 14:00:00.123456789` in a directory in `ns`); more digits than the unit holds are refused. Dragging across the trend zooms in to the stretch dragged across; **Back** returns to the range before. In a directory in `us` or `ns` it zooms on below a millisecond, down to a single step of the unit, its time labels then in seconds and their fraction to the unit's last digit.
 
 While the page is open, the current value is read again every 5 seconds, and a range chosen with a button (one that ends now) moves on to now with it. A range from **From** and **To** or a zoom stays where it is.
 
 Pointing at the trend (or tapping it) shows the time there, to the unit's last digit, and each tag's value and [quality](quality.md) there as the trend draws it.
 
-**+** beside a tag in the tree or the search results adds it to the trend, up to six tags, each in its own colour and scaled to its own values; the value axis is the first tag's, and the readout gives each tag's values. **×** beside a tag in the legend takes it off. Choosing a tag starts the trend again with it alone; the current value, the recorded values and the CSV are always the chosen tag's.
+**+** beside a tag in the tree or the search results adds it to the trend, up to six tags, each in its own colour and scaled to its own values; the value axis is the first tag's, and choosing a tag's name in the legend shows its axis instead, in its colour. The readout gives each tag's values. **×** beside a tag in the legend takes it off. Choosing a tag starts the trend again with it alone; the current value, the recorded values and the CSV are always the chosen tag's.
 
 The trend comes from [`/plot`](server.md#queries), one interval per pixel of its width, so it shows every peak and dip at any range without reading every value. It is drawn as the tag is read: straight lines between points, or each value held until the next for a `deadband` tag. It starts at the left edge with the value in force at the range's start ([`/interpolated`](server.md#queries) there, or the current value when the tag's last reading is before the range), so a value held from before the range or a long gap still shows, and ends at the right edge (or now) with the value there (interpolated, or for a `deadband` tag its last value held). Uncertain stretches are drawn dashed, and Bad ones as a red band with no line, from the Bad point to the next one.
 
@@ -39,4 +39,3 @@ Below the trend, the recorded values in the range are listed 200 at a time (**Mo
 ## Limits
 
 - The page reads, it does not write: defining tags, writing readings and deleting are done with the API, the [command-line tool](cli.md) or [MCP](mcp.md).
-- The **From** and **To** boxes hold whole seconds, as a browser's date input does: a narrower range comes from zooming.

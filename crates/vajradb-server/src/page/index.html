@@ -45,8 +45,8 @@
           <button type="button" data-ms="2592000000">30 d</button>
         </div>
         <form id="range-form">
-          <label>From <input id="from" type="datetime-local" step="1" required></label>
-          <label>To <input id="to" type="datetime-local" step="1" required></label>
+          <label>From <input id="from" type="text" size="29" spellcheck="false" autocomplete="off" required></label>
+          <label>To <input id="to" type="text" size="29" spellcheck="false" autocomplete="off" required></label>
           <button type="submit">Show</button>
           <button id="back" type="button" disabled>Back</button>
           <button id="csv" type="button">Download CSV</button>
@@ -56,7 +56,7 @@
       <div id="legend" hidden></div>
       <canvas id="chart" aria-label="Trend of the tags over the range"></canvas>
       <p id="readout" aria-live="polite"></p>
-      <p class="note">Point at (or tap) the trend for the values there; drag across it to zoom in. <b>+</b> beside a tag adds it to the trend, each tag scaled to its own values, the axis the first one's. Red bands are Bad quality, dashed lines Uncertain. Times are in this browser's time zone.</p>
+      <p class="note">Point at (or tap) the trend for the values there; drag across it to zoom in. <b>+</b> beside a tag adds it to the trend, each tag scaled to its own values; choose a tag in the legend for its axis. From and To are local times, <code>YYYY-MM-DD HH:MM:SS</code>, with a fraction of the second to the server's unit. Red bands are Bad quality, dashed lines Uncertain. Times are in this browser's time zone.</p>
 
       <h3>Recorded values</h3>
       <table id="recorded">

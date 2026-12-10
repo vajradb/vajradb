@@ -19,6 +19,7 @@ A release candidate for 0.3.0, and the first run of the release workflow that pu
 ### Added
 
 - **A Python client**, `pip install vajradb`: the historian queries (several tags per call, `recorded` without the 1,000,000-value bound) and SQL over Flight SQL as Arrow tables (to pandas or Polars), times as timestamps in the directory's unit; writing readings from lists of dicts or tables, defining tags; tokens and TLS. Released with the server, the same version (docs/user/python.md).
+- **The web page's trend in its link, an axis per tag, sub-second From and To**: the page's address holds the trend's tags and its range and opens them; choosing a tag in the legend shows its value axis; **From** and **To** are text, a local time with a fraction of the second down to the directory's unit, kept exact (docs/user/web.md).
 - **A suggested error bound from the data**: `vajradb-cli suggest` estimates each tag's noise floor from its readings (CSV files, or a server's lossless tags through `/recorded`) and proposes `dev` (three times the noise's standard deviation, rounded up to 1, 2 or 5) and `step`, with `bench`'s compression at them; `--out` writes them as `PUT /tags` lines to review and load (docs/user/cli.md, suggest; docs/user/tags.md, The error bound).
 
 ### Changed
