@@ -238,7 +238,7 @@ Every query takes the tag as `tag`, URL-encoded (`/` is `%2F`), and a time range
 | `GET /snapshot` | `tag` | The tag's current value |
 | `GET /recorded` | `tag`, `start`, `end`, optional `limit` | The stored points in the range; with `limit`, a page (below) |
 | `GET /interpolated` | `tag`, `start`, `end`, `interval` | The value at `start`, `start + interval`, ... up to `end` |
-| `GET /plot` | `tag`, `start`, `end`, `intervals` | The range cut into `intervals` parts (one per pixel, say); per part, the first and last point and the points with the smallest and largest value |
+| `GET /plot` | `tag`, `start`, `end`, `intervals` or `interval` | The range cut into `intervals` parts (one per pixel, say), or into parts at most `interval` wide; per part, the first and last point and the points with the smallest and largest value |
 | `GET /time-weighted` | `tag`, `start`, `end` | `average`, `integral` (value × time unit) and `duration`: the time covered |
 
 ```sh
@@ -257,6 +257,7 @@ How values are read:
 - **Late readings** read back exactly. For a tag that is not lossless, each also brings two points one time unit either side, holding the values read there before it arrived, so that no other reading moves.
 - **Snapshot** is the last reading received. After a restart, for a tag whose readings have all been sealed, it is the last point as stored: within `dev` of the reading.
 - A query returns at most 1,000,000 values.
+- **Plot by count or by width.** `/plot` takes either `intervals`, a count, or `interval`, a width in the time unit (Grafana's `${__interval_ms}` in a millisecond directory): the range is then cut into the fewest equal parts no wider than `interval`. Either way it makes 1 to 250,000 parts (so at most 1,000,000 points); both, neither, or a width that would make more parts is refused with `400`.
 - **Recorded in pages.** With `limit` (1 to 1,000,000), `/recorded` answers `{"points": [...], "next": t}`: the first `limit` points of the range, and `next`, the time of the first point left out, from which to ask for the next page (same `end`), or `null` when the range is done. Without `limit` the answer is the plain list of points. A query reads only the stored files its range needs, and a page only as far as it needs.
 
 ```sh

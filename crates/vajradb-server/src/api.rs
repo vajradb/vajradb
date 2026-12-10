@@ -28,6 +28,40 @@ use crate::sql::{self, Round};
 /// Most values one query may return.
 pub(crate) const MAX_VALUES: i64 = 1_000_000;
 
+/// Most intervals a plot may be cut into, however they are asked for: each gives at most
+/// four points.
+pub(crate) const MAX_INTERVALS: i64 = MAX_VALUES / 4;
+
+/// How many intervals a plot of `start..=end` is cut into: `intervals`, or else the fewest
+/// no wider than `interval` (a width in the data directory's unit) that cover the range (one
+/// for an empty range). An error unless exactly one of them is given, positive, and it makes
+/// 1 to [`MAX_INTERVALS`] intervals.
+pub(crate) fn plot_intervals(
+    start: i64,
+    end: i64,
+    intervals: Option<i64>,
+    interval: Option<i64>,
+) -> Result<usize, String> {
+    let n = match (intervals, interval) {
+        (Some(n), None) => n as i128,
+        (None, Some(w)) if w > 0 => {
+            let width = (end as i128 - start as i128 + 1).max(1);
+            (width + w as i128 - 1) / w as i128
+        }
+        (None, Some(_)) => return Err("interval must be a positive number".into()),
+        _ => return Err("give either intervals (a count) or interval (a width)".into()),
+    };
+    if (1..=MAX_INTERVALS as i128).contains(&n) {
+        Ok(n as usize)
+    } else if intervals.is_some() {
+        Err(format!("intervals must be from 1 to {MAX_INTERVALS}"))
+    } else {
+        Err(format!(
+            "interval is too narrow: it would cut the range into more than {MAX_INTERVALS} intervals"
+        ))
+    }
+}
+
 /// The API's routes, serving `db`, and MCP at `/mcp` (see [`crate::mcp::service`] for
 /// `local`). Without [`crate::auth::check`] in front: [`crate::Server::serve`] adds it, around the
 /// caller's routes too.
@@ -743,13 +777,10 @@ async fn interpolated(
 }
 
 async fn plot(State(db): State<Arc<Db>>, Query(q): Query<RangeQuery>) -> Answer<Json<Vec<Out>>> {
-    let intervals = q
-        .intervals
-        .filter(|i| (1..=MAX_VALUES / 4).contains(i))
-        .ok_or_else(|| bad_request(format!("intervals must be from 1 to {}", MAX_VALUES / 4)))?;
     blocking(db, move |db| {
         let (start, end) = q.times(db)?;
-        let plot = plot_of(db, &q.tag, start, end, intervals as usize)?;
+        let intervals = plot_intervals(start, end, q.intervals, q.interval).map_err(bad_request)?;
+        let plot = plot_of(db, &q.tag, start, end, intervals)?;
         Ok(Json(plot.into_iter().map(Out::stored).collect()))
     })
     .await

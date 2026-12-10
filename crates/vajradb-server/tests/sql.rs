@@ -251,6 +251,33 @@ fn sql_answers_as_the_http_api() {
                 assert_eq!(g.1, if bad { None } else { w.1 }, "{tag} at {}", g.0);
             }
 
+            // Plot by a count of intervals or by their width, as over HTTP.
+            let plot = json_rows(&http(
+                "GET",
+                &format!("{base}/plot?tag={tag}&start=0&end=1099&intervals=11"),
+                "",
+            ));
+            let by_width = http(
+                "GET",
+                &format!("{base}/plot?tag={tag}&start=0&end=1099&interval=100"),
+                "",
+            );
+            assert_eq!(json_rows(&by_width), plot);
+            for q in [
+                format!("SELECT * FROM plot('{tag}', 0, 1099, 11) ORDER BY t"),
+                format!(
+                    "SELECT * FROM plot('{tag}', 0, 1099, interval '100 milliseconds') ORDER BY t"
+                ),
+            ] {
+                let got = rows(&sql(&mut c, &q, false).await.unwrap());
+                assert_eq!(got.len(), plot.len(), "{q}");
+                for (g, w) in got.iter().zip(&plot) {
+                    let bad = w.2.is_some_and(|q| q as u32 >= 0x8000_0000);
+                    assert_eq!((g.0, g.2), (w.0, w.2));
+                    assert_eq!(g.1, if bad { None } else { w.1 }, "{q} at {}", g.0);
+                }
+            }
+
             let tw: Value = serde_json::from_str(&http(
                 "GET",
                 &format!("{base}/time-weighted?tag={tag}&start=0&end=1100"),
@@ -363,6 +390,18 @@ fn sql_answers_as_the_http_api() {
             (
                 "SELECT * FROM interpolated('exact', 0, 10)",
                 "expected interpolated(tag, start, end, interval)",
+            ),
+            (
+                "SELECT * FROM plot('exact', 0, 10, 0)",
+                "intervals must be from 1 to 250000",
+            ),
+            (
+                "SELECT * FROM plot('exact', 0, 1000000000, interval '1 millisecond')",
+                "interval is too narrow",
+            ),
+            (
+                "SELECT * FROM plot('exact', 0, 10, interval '1 microsecond')",
+                "not a whole number of ms",
             ),
         ] {
             let e = sql(&mut c, refused, false).await.unwrap_err();

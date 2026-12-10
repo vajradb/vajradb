@@ -733,7 +733,7 @@ impl Kind {
         match self {
             Kind::Recorded | Kind::TimeWeighted => "start, end",
             Kind::Interpolated => "start, end, interval",
-            Kind::Plot => "start, end, intervals",
+            Kind::Plot => "start, end, intervals or interval",
         }
     }
 }
@@ -777,7 +777,23 @@ impl TableFunctionImpl for Function {
                 None => return plan_err!("expected {}: whole numbers or timestamps", usage()),
             };
         }
-        let [start, end, x] = n;
+        let [start, end, mut x] = n;
+        if let Kind::Plot = kind {
+            // A count of intervals, or an interval (a width).
+            let width = matches!(
+                args[3],
+                Expr::Literal(
+                    ScalarValue::IntervalMonthDayNano(_) | ScalarValue::IntervalDayTime(_),
+                    _
+                )
+            );
+            let (count, w) = if width {
+                (None, Some(x))
+            } else {
+                (Some(x), None)
+            };
+            x = api::plot_intervals(start, end, count, w).map_err(DataFusionError::Plan)? as i64;
+        }
         let db = self.db.clone();
         let table =
             tokio::task::block_in_place(move || query(&db, kind, unit, &tag, start, end, x))?;
@@ -786,7 +802,8 @@ impl TableFunctionImpl for Function {
 }
 
 /// Runs a historian query, with the HTTP API's checks and answers (except that a Bad stored
-/// point's value is null here, where the HTTP API gives it as stored).
+/// point's value is null here, where the HTTP API gives it as stored). `x` is `plot`'s count
+/// of intervals (checked) or `interpolated`'s interval.
 fn query(
     db: &Db,
     kind: Kind,
@@ -803,22 +820,14 @@ fn query(
             points_schema(unit),
             stored(unit, &series(db)?.recorded(start, end)).into(),
         ),
-        Kind::Plot => {
-            if !(1..=MAX_VALUES / 4).contains(&x) {
-                return Err(fail(format!(
-                    "intervals must be from 1 to {}",
-                    MAX_VALUES / 4
-                )));
-            }
-            table(
-                points_schema(unit),
-                stored(
-                    unit,
-                    &api::plot_of(db, tag, start, end, x as usize).map_err(|e| fail(e.1))?,
-                )
-                .into(),
+        Kind::Plot => table(
+            points_schema(unit),
+            stored(
+                unit,
+                &api::plot_of(db, tag, start, end, x as usize).map_err(|e| fail(e.1))?,
             )
-        }
+            .into(),
+        ),
         Kind::Interpolated => {
             if x <= 0 {
                 return Err(fail("interval must be a positive number".into()));

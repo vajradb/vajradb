@@ -117,3 +117,47 @@ fn times_as_rfc_3339() {
     let (status, _) = refused(&base, "/recorded?tag=a&start=0&end=99999-01-01T00:00:00Z");
     assert_eq!(status, 400);
 }
+
+#[test]
+fn plot_by_interval_width() {
+    let base = start("plot", Unit::Milliseconds);
+    fill(&base, &["a"], (0..1000).map(|t| t * 7));
+    let range = "tag=a&start=0&end=6999";
+    for (width, count) in [(700, 10), (1000, 7), (3000, 3), (7000, 1), (1_000_000, 1)] {
+        assert_eq!(
+            get(&base, &format!("/plot?{range}&interval={width}")),
+            get(&base, &format!("/plot?{range}&intervals={count}")),
+            "{width}"
+        );
+    }
+    // As RFC 3339, with Grafana's interval in milliseconds.
+    assert_eq!(
+        get(
+            &base,
+            "/plot?tag=a&start=1970-01-01T00:00:00Z&end=1970-01-01T00:00:06.999Z&interval=700"
+        ),
+        get(&base, &format!("/plot?{range}&intervals=10"))
+    );
+    for (q, why) in [
+        ("interval=10&intervals=10", "either intervals"),
+        ("", "either intervals"),
+        ("interval=0", "positive"),
+        ("interval=-5", "positive"),
+        ("intervals=0", "from 1 to 250000"),
+        ("intervals=250001", "from 1 to 250000"),
+        // 250,001 intervals of one unit, one more than the bound.
+        ("end=250000&interval=1", "too narrow"),
+    ] {
+        let q = if q.starts_with("end") {
+            q.to_string()
+        } else {
+            format!("end=6999&{q}")
+        };
+        let (status, message) = refused(&base, &format!("/plot?tag=a&start=0&{q}"));
+        assert_eq!(status, 400, "{q}");
+        assert!(message.contains(why), "{q}: {message}");
+    }
+    // At the bound exactly.
+    let at = get(&base, "/plot?tag=a&start=0&end=249999&interval=1");
+    assert_eq!(at.as_array().unwrap().len(), 1000);
+}

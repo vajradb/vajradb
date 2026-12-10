@@ -16,13 +16,13 @@ It prints `flight sql listening on ADDRESS` at start. With `--tokens`, every cal
 
 ## Tables and functions
 
-Times are in the data directory's [time unit](server.md) (`--unit`, milliseconds unless the directory was created otherwise). `start` and `end` are both included, and each may be a timestamp or, as over HTTP, a whole number in that unit; `interpolated`'s `interval` may be an interval or a whole number. In the answers, `t` is a timestamp (UTC, in the directory's unit), so it compares with `now()` and timestamp literals and works with `date_trunc`, `date_bin` and the like.
+Times are in the data directory's [time unit](server.md) (`--unit`, milliseconds unless the directory was created otherwise). `start` and `end` are both included, and each may be a timestamp or, as over HTTP, a whole number in that unit; `interpolated`'s `interval` may be an interval or a whole number. `plot`'s last argument is a whole number of intervals, or an interval (`interval '1 minute'`), their width: the range is then cut into the fewest intervals no wider than it, at most 250,000, as over HTTP. In the answers, `t` is a timestamp (UTC, in the directory's unit), so it compares with `now()` and timestamp literals and works with `date_trunc`, `date_bin` and the like.
 
 | Name | Arguments | Rows |
 |---|---|---|
 | `recorded(tag, start, end)` | | The stored points in the range: `t`, `value`, `quality` |
 | `interpolated(tag, start, end, interval)` | `interval` > 0 | The value at `start`, `start + interval`, ... up to `end`: `t`, `value`, `quality` |
-| `plot(tag, start, end, intervals)` | 1 to 250,000 `intervals` | Per interval, the first, last, smallest and largest point: `t`, `value`, `quality` |
+| `plot(tag, start, end, intervals)` | 1 to 250,000 `intervals`, or an interval: their width | Per interval, the first, last, smallest and largest point: `t`, `value`, `quality` |
 | `time_weighted(tag, start, end)` | | One row: `average`, `integral` (value × time unit), `duration` (the time covered) |
 | `tags` | | The catalog: `tag`, `codec`, `dev`, `step`, `max_gap`, the [metadata](tags.md#names-paths-and-metadata) `description`, `unit`, `labels` (a JSON object, keys sorted, such as `{"area":"1"}`) and `stale_after`, null where unset; `last`, the time of the tag's current value (null if none), and `stale`, whether it is [stale](tags.md#tags-that-stop-updating) by the server's clock as the query starts (null without `stale_after`) |
 | `snapshot` | | Each tag's current value: `tag`, `t`, `value`, `quality` |

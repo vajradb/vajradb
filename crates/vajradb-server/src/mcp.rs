@@ -430,7 +430,7 @@ impl Historian {
                      codec, dev, step, max_gap, description, unit, labels: a JSON object, \
                      null where unset) and `snapshot` (tag, t, value, quality); \
                      table functions `recorded(tag, start, end)`, `interpolated(tag, start, \
-                     end, interval)`, `plot(tag, start, end, intervals)` and \
+                     end, interval)`, `plot(tag, start, end, intervals)` (or an interval, a width, last) and \
                      `time_weighted(tag, start, end)`, whose `t` columns are UTC timestamps \
                      and which take whole numbers in the unit or timestamps (TIMESTAMP \
                      '2026-01-31T08:00:00Z'). Answers `rows` (objects) and `truncated`, true \
