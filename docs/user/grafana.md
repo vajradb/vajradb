@@ -7,7 +7,7 @@
 
 Both work with a `read` token and TLS. SQL is the more flexible of the two (joins with the `tags` table, aggregates); the HTTP API needs no `--flight`. This page sets up both, from provisioning files you can copy, and a dashboard with a trend and a table from each.
 
-Tried with Grafana OSS 13.4.0 (the `grafana/grafana` image), its InfluxDB data source 13.2.0, Infinity 4.1.9 and VajraDB 0.1.2; the queries by interval width, with RFC 3339 times, several tags and `bad=null` with the release after it.
+Tried with Grafana OSS 13.4.0 (the `grafana/grafana` image), its InfluxDB data source 13.2.0, Infinity 4.1.9 and VajraDB 0.1.2; the queries by interval width, with RFC 3339 times, several tags and `bad=null` with 0.2.0.
 
 ## 1. The server
 

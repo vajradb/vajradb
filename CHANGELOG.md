@@ -4,6 +4,12 @@ Every notable change to VajraDB is listed here. The format follows [Keep a Chang
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-10
+
+A web page for browsing tags and their trends, Prometheus metrics, connector health as tags, tags that stopped updating, purging through a running server, several tags and RFC 3339 times in HTTP queries, and compaction and purging that no longer hold up writes and queries.
+
+**Breaking:** a server listening on a loopback address now answers only requests addressed to a loopback host name (`localhost`, `127.x.x.x`, `[::1]`); a client reaching it through another name gets `403` and must use `localhost` or the address (see Changed). A catalog with `stale_after` set cannot be read by an earlier version.
+
 ### Added
 
 - **More on the web page's trend**: pointing at (or tapping) it reads out the time, each tag's value and its quality there; up to six tags on one trend, each in its colour and scaled to its own values (**+** beside a tag); the current value, and a range ending now, refresh every 5 seconds while the page is open; and in a `us` or `ns` directory it zooms below a millisecond, its times shown to the unit's last digit. Uncertain stretches are now dashed rather than orange (docs/user/web.md, Trend).
@@ -28,7 +34,7 @@ Every notable change to VajraDB is listed here. The format follows [Keep a Chang
 - **A purge folds late files in a bounded group at a time** (`POST /purge`, `vajradb-cli purge`): the oldest late files, up to about 256 MiB of files read and rewritten, rather than every late file at once, so its extra disk stays about one group's throughout; late files without deleted tags' readings may stay, read as before (docs/design.md, Storage).
 - **Compaction, merging and purging no longer hold up writes and queries**: the server writes their new files without its store lock and takes it only to swap the files in, so writes and queries wait for that swap rather than a whole compaction or a purge step's 256 MiB group. Merging small files now runs right after a seal instead of before it. Crash safety is unchanged (docs/design.md, Storage).
 - **The Grafana guide's HTTP panels** use these: RFC 3339 times (any time unit), `/plot` by `${__interval_ms}`, `bad=null` in place of a JSONata step, and several tags in one query; its SQL trend gives `plot` an interval in place of arithmetic (docs/user/grafana.md).
-- **A server listening on a loopback address answers only requests addressed to a loopback host** (`localhost`, `127.x.x.x`, `[::1]`), on every path as `/mcp` already did; others get `403`. A client reaching it through another host name that resolves to 127.0.0.1 must use `localhost` or the address (docs/user/server.md, Authentication and TLS).
+- **Breaking: a server listening on a loopback address answers only requests addressed to a loopback host** (`localhost`, `127.x.x.x`, `[::1]`), on every path as `/mcp` already did; others get `403`. A client reaching it through another host name that resolves to 127.0.0.1 must use `localhost` or the address (docs/user/server.md, Authentication and TLS).
 - **Small archive files are merged as they pile up**, so the summaries the server keeps in memory grow with the readings stored, not with the number of seals: before storing a seal, once there are 64 small data files, the oldest are merged into larger ones (each tag's blocks joined), behind the compaction journal; answers are unchanged. Measured with 1,000 tags sealed every 600 s, a month of seals took 1.26 GB of memory and 117 s to open; it now takes about 30 MB and 25 ms (docs/design.md, Storage; docs/user/data-on-disk.md, Merged files). Directories from 0.1.x open as they are and are merged as new seals arrive.
 - **`vajradb-cli purge` needs at most about 256 MiB of extra disk** (one group of files) instead of up to the archive's size again: it rewrites the files holding deleted tags' history a group at a time, each group its own crash-safe step, and removes `archive/deleted` after the last; it now also prints the tags purged, the files removed and the bytes freed (docs/design.md, Storage; docs/user/cli.md, purge).
 - **Opening a data directory with many archive files is much faster**: each tag's summaries are sorted once, not as each file is read.
@@ -105,7 +111,8 @@ The first release. Linux x86_64 and aarch64.
 - **Releases**: binaries for Linux x86_64 and aarch64 with SHA-256 checksums, and a container image of the server, `ghcr.io/vajradb/vajradb`.
 - **Docs**: a user guide and the design and compression notes, at <https://vajradb.github.io/vajradb/>.
 
-[Unreleased]: https://github.com/vajradb/vajradb/compare/v0.1.2...main
+[Unreleased]: https://github.com/vajradb/vajradb/compare/v0.2.0...main
+[0.2.0]: https://github.com/vajradb/vajradb/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/vajradb/vajradb/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/vajradb/vajradb/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/vajradb/vajradb/releases/tag/v0.1.0
