@@ -35,7 +35,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use axum::Router;
 use axum_server::tls_rustls::RustlsConfig;
-use vajradb::archive::{Archive, Purged};
+use vajradb::archive::{Archive, Change, Purged};
 use vajradb::catalog::{Catalog, Codec, Unit};
 use vajradb::file::Format;
 use vajradb::snapshot::Snapshot;
@@ -165,12 +165,20 @@ impl Config {
 }
 
 /// The historian's subsystems. The catalog has its own lock because the snapshot looks
-/// settings up in it while writing.
+/// settings up in it while writing. Locks are taken in the order `maintenance`, `store`,
+/// `catalog`, and the store's is never held while waiting for the maintenance lock.
 struct Db {
     catalog: Arc<RwLock<Catalog>>,
     // ponytail: one lock over snapshot and archive, so a long query holds up writes; split
     // it (queries read the archive's immutable files without it) when that shows.
     store: Mutex<Store>,
+    /// Held through a change to the archive's files (merge, compaction, a purge step) and a
+    /// deletion, so one runs at a time: a change writes its files without the store's lock
+    /// (see `Db::change`), and only seals may come in between.
+    maintenance: Mutex<()>,
+    /// Called while a change's files are written, before it is applied; for tests.
+    #[cfg(test)]
+    building: Option<Box<dyn Fn() + Send + Sync>>,
     running: Running,
     metrics: metrics::Metrics,
     /// The data directory's lock, held while the server is.
@@ -223,6 +231,9 @@ impl Db {
         Ok(Db {
             catalog,
             store: Mutex::new(store),
+            maintenance: Mutex::new(()),
+            #[cfg(test)]
+            building: None,
             metrics,
             running: Running {
                 dir: c.dir.clone(),
@@ -244,7 +255,8 @@ impl Db {
     fn seal_store(&self, store: &mut Store) -> vajradb::file::Result<()> {
         let started = Instant::now();
         let Store { snapshot, archive } = store;
-        let result = snapshot.seal(|blocks| archive.write(blocks));
+        // Merged after the seal, without the store's lock (`Db::merge`).
+        let result = snapshot.seal(|blocks| archive.write_unmerged(blocks));
         let dir = self.running.dir.join("archive");
         (self.metrics).ran(&dir, false, result.is_ok(), started.elapsed());
         self.metrics.store(store, true);
@@ -258,7 +270,9 @@ impl Db {
     /// the catalog. `Ok(false)`, changing nothing, if the catalog does not have it. A crash
     /// or error before the end leaves it either as it was or deleted and defined again, empty.
     fn delete(&self, tag: &str) -> vajradb::file::Result<bool> {
-        // The store's lock first, then the catalog's, as the snapshot takes them.
+        // No change to the archive's files in between: one would rewrite files the record
+        // names. The store's lock next, then the catalog's, as the snapshot takes them.
+        let _maintenance = self.maintenance.lock().unwrap();
         let mut store = self.store.lock().unwrap();
         if self.catalog.read().unwrap().get(tag).is_none() {
             return Ok(false);
@@ -271,46 +285,101 @@ impl Db {
     }
 
     /// Purges deleted tags' history from disk (see docs/design.md, Storage) a step at a time
-    /// ([`Archive::purge_step`]), and says what it removed. The store's lock is taken for one
-    /// step at once, with a seal before it (so late files are folded in bit for bit): writes
-    /// and queries wait at most one step, the late files folded in, one group of files
-    /// rewritten, or the record removed. Nothing deleted: nothing changes, not even a seal. A
-    /// crash or error part way leaves the step it was in finished or undone, every other tag
-    /// answering as before; purging again carries on.
+    /// ([`Archive::purging`]), and says what it removed. Each step seals first (so late
+    /// files are folded in bit for bit), then writes its files without the store's lock and
+    /// takes it again only to apply the step (`Db::change`): writes and queries wait for a
+    /// seal and the removal of the old files, not for a step's files. Nothing deleted: nothing
+    /// changes, not even a seal. A crash or error part way leaves the step it was in finished
+    /// or undone, every other tag answering as before; purging again carries on.
     fn purge(&self) -> vajradb::file::Result<Purged> {
+        let _maintenance = self.maintenance.lock().unwrap();
         let mut purged = Purged::default();
         loop {
-            // Codecs first: the store's lock is never held while waiting for the catalog's.
-            let codecs: HashMap<String, Codec> = (self.catalog.read().unwrap().tags())
-                .map(|(tag, s)| (tag.to_string(), s.codec))
-                .collect();
-            let mut store = self.store.lock().unwrap();
-            if store.archive.deletions()? == 0 {
-                return Ok(purged);
+            {
+                let mut store = self.store.lock().unwrap();
+                if store.archive.deletions()? == 0 {
+                    return Ok(purged);
+                }
+                self.seal_store(&mut store)?;
             }
-            self.seal_store(&mut store)?;
-            if (store.archive).purge_step(|tag| codecs.get(tag).copied(), &mut purged)? {
+            let Some(done) = self.change(|archive, codec| archive.purging(codec))? else {
+                return Ok(purged);
+            };
+            purged.files += done.files;
+            purged.bytes += done.bytes;
+            if !done.tags.is_empty() {
+                for tag in done.tags {
+                    if !purged.tags.contains(&tag) {
+                        purged.tags.push(tag);
+                    }
+                }
                 return Ok(purged);
             }
         }
     }
 
-    /// Folds the late files into the data files once there are [`COMPACT_AT`] of them. Run
-    /// right after a seal, when the snapshot holds no late points, so answers stay bit for bit.
+    /// Merges small data files (see docs/design.md, Storage) once there are enough, as
+    /// [`Archive::write`] does before a seal, but after one, without the store's lock
+    /// (`Db::change`). Only after a seal that succeeded: its blocks are not delivered again.
+    fn merge(&self) -> vajradb::file::Result<()> {
+        let _maintenance = self.maintenance.lock().unwrap();
+        self.change(|archive, _| archive.merging()).map(drop)
+    }
+
+    /// Folds the late files into the data files once there are [`COMPACT_AT`] of them,
+    /// without the store's lock (`Db::change`). Run right after a seal, when the snapshot
+    /// holds no late points, so answers stay bit for bit.
     fn compact(&self) -> vajradb::file::Result<()> {
-        // Codecs first: the store's lock is never held while waiting for the catalog's.
-        let codecs: HashMap<String, Codec> = (self.catalog.read().unwrap().tags())
-            .map(|(tag, s)| (tag.to_string(), s.codec))
-            .collect();
-        let mut store = self.store.lock().unwrap();
-        if store.archive.late_files() < COMPACT_AT {
+        let _maintenance = self.maintenance.lock().unwrap();
+        if self.store.lock().unwrap().archive.late_files() < COMPACT_AT {
             return Ok(());
         }
         let started = Instant::now();
-        let result = store.archive.compact(|tag| codecs.get(tag).copied());
+        let result = self.change(|archive, codec| archive.compaction(codec));
         let dir = self.running.dir.join("archive");
         (self.metrics).ran(&dir, true, result.is_ok(), started.elapsed());
-        self.metrics.store(&store, true);
+        result.map(drop)
+    }
+
+    /// Makes a change to the archive's files with `prepare` (see [`Change`]): on a copy of
+    /// the archive's index taken under the store's lock, writing the change's files without
+    /// it, then applies the change under it, and returns what it removed (`None` if `prepare`
+    /// had nothing to do). Writes and queries go on meanwhile; seals add files the change
+    /// leaves alone. `prepare` gets each tag's codec, read after the copy, so every tag the
+    /// copy holds is there (a tag leaves the catalog only by a deletion, which waits for the
+    /// maintenance lock). Call with the maintenance lock held. On an error the archive is
+    /// reopened, which finishes or undoes the change as a restart would.
+    // ponytail: copies every summary in memory, under the store's lock; keep the index
+    // behind an Arc if that shows next to the change's file writes.
+    fn change(
+        &self,
+        prepare: impl FnOnce(
+            &Archive,
+            &dyn Fn(&str) -> Option<Codec>,
+        ) -> vajradb::file::Result<Option<Change>>,
+    ) -> vajradb::file::Result<Option<Purged>> {
+        let copy = self.store.lock().unwrap().archive.clone();
+        let codecs: HashMap<String, Codec> = (self.catalog.read().unwrap().tags())
+            .map(|(tag, s)| (tag.to_string(), s.codec))
+            .collect();
+        let result = prepare(&copy, &|tag| codecs.get(tag).copied()).and_then(|change| {
+            let Some(change) = change else {
+                return Ok(None);
+            };
+            #[cfg(test)]
+            if let Some(building) = &self.building {
+                building();
+            }
+            let mut store = self.store.lock().unwrap();
+            let done = store.archive.apply(change)?;
+            self.metrics.store(&store, true);
+            Ok(Some(done))
+        });
+        if result.is_err() {
+            let mut store = self.store.lock().unwrap();
+            let _ = store.archive.reopen();
+            self.metrics.store(&store, true);
+        }
         result
     }
 }
@@ -406,10 +475,12 @@ impl Server {
             loop {
                 tick.tick().await;
                 let db = sealer.clone();
-                match tokio::task::spawn_blocking(move || db.seal().map(|()| db.compact())).await {
+                let run = move || db.seal().map(|()| db.merge().and_then(|()| db.compact()));
+                match tokio::task::spawn_blocking(run).await {
                     Ok(Ok(Ok(()))) => {}
-                    // The late files stay, and are merged as they are read.
-                    Ok(Ok(Err(e))) => eprintln!("vajradb-server: compaction failed: {e}"),
+                    // The files stay as they were: small ones merged at the next seal, late
+                    // ones merged as they are read.
+                    Ok(Ok(Err(e))) => eprintln!("vajradb-server: merge or compaction failed: {e}"),
                     // The points stay in the log, and the next seal tries again.
                     Ok(Err(e)) => eprintln!("vajradb-server: seal failed: {e}"),
                     Err(e) => eprintln!("vajradb-server: seal failed: {e}"),
@@ -518,4 +589,135 @@ fn shutdown() -> impl Future<Output = ()> {
 /// default.
 fn install_provider() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use vajradb::catalog::Settings;
+    use vajradb::query::Series;
+    use vajradb::snapshot::GOOD;
+
+    /// Every tag's history as a query reads it.
+    fn answers(db: &Db) -> Vec<Series> {
+        let store = db.store.lock().unwrap();
+        ["a", "b"]
+            .map(|t| {
+                let s = &store.snapshot;
+                Series::of(&store.archive, s, t, Codec::Lossless, -1, 1000).unwrap()
+            })
+            .into()
+    }
+
+    /// A compaction and each purge step write their files without the store's lock: while
+    /// one is half done (its journal on disk, its new files written, the old ones still
+    /// read), a write, a seal and a query are answered, and the change then applies keeping
+    /// the files that seal wrote, every query answering as it did before the change.
+    #[test]
+    fn writes_are_answered_while_files_are_rewritten() {
+        let dir = std::env::temp_dir().join(format!("vajradb-server-db-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = Config {
+            dir: dir.clone(),
+            ..Config::default()
+        };
+        let mut db = Db::open(&config).unwrap();
+        let (paused, wait) = mpsc::channel();
+        let (go, resume) = mpsc::channel::<()>();
+        let resume = Mutex::new(resume);
+        db.building = Some(Box::new(move || {
+            paused.send(()).unwrap();
+            resume.lock().unwrap().recv().unwrap();
+        }));
+        let db = Arc::new(db);
+        let lossless = Settings {
+            codec: Codec::Lossless,
+            dev: 0.0,
+            step: 0.0,
+            max_gap: 0,
+        };
+        for tag in ["a", "b"] {
+            db.catalog.write().unwrap().set(tag, lossless).unwrap();
+        }
+        let write = |points: &[(&str, (i64, f64))]| {
+            let points: Vec<_> = points.iter().map(|&(t, p)| (t, p, GOOD)).collect();
+            db.store.lock().unwrap().snapshot.write(&points).unwrap();
+        };
+        // A late file per seal, enough to compact.
+        for k in 0..COMPACT_AT as i64 {
+            for t in k * 10..k * 10 + 10 {
+                write(&[("a", (t, t as f64)), ("b", (t, -t as f64))]);
+            }
+            write(&[("a", (k * 10 + 1, 0.5)), ("b", (k * 10 + 2, 0.25))]);
+            db.seal().unwrap();
+        }
+        let journal = dir.join("archive/compaction");
+        // While a change is paused: a write and a late write sealed, and a query, all without
+        // waiting; then the change goes on.
+        let meanwhile = |t: i64| {
+            assert!(journal.exists(), "a change half done");
+            assert!(db.store.try_lock().is_ok(), "the store's lock free");
+            let late = db.store.lock().unwrap().archive.late_files();
+            write(&[("a", (t, 1.0)), ("a", (3, t as f64))]);
+            db.seal().unwrap();
+            assert_eq!(db.store.lock().unwrap().archive.late_files(), late + 1);
+            let before = answers(&db);
+            go.send(()).unwrap();
+            before
+        };
+
+        let compacting = {
+            let db = db.clone();
+            std::thread::spawn(move || db.compact())
+        };
+        wait.recv().unwrap();
+        let before = meanwhile(500);
+        compacting.join().unwrap().unwrap();
+        let archive = || Archive::open(&dir.join("archive"), Format::Vortex).unwrap();
+        assert_eq!(
+            db.store.lock().unwrap().archive.late_files(),
+            1,
+            "the new one kept"
+        );
+        assert_eq!(answers(&db), before);
+        assert!(!journal.exists());
+
+        // A purge: the late files folded in (b has one), then the files holding b's blocks
+        // rewritten, then the record removed.
+        write(&[("b", (7, 9.0))]);
+        db.delete("b").unwrap();
+        db.catalog.write().unwrap().set("b", lossless).unwrap();
+        let purging = {
+            let db = db.clone();
+            std::thread::spawn(move || db.purge())
+        };
+        // At each pause the step before is applied: answers as before it.
+        let (mut steps, mut before) = (0, None);
+        while !purging.is_finished() {
+            if wait.recv_timeout(Duration::from_millis(10)).is_err() {
+                continue;
+            }
+            steps += 1;
+            if let Some(before) = before.take() {
+                assert_eq!(answers(&db), before, "step {steps}");
+            }
+            before = Some(meanwhile(600 + steps));
+        }
+        let purged = purging.join().unwrap().unwrap();
+        assert_eq!(answers(&db), before.unwrap());
+        assert_eq!(purged.tags, ["b"]);
+        assert!(steps >= 3, "{steps}: fold, rewrite, record");
+        assert_eq!(answers(&db), answers_of(&archive(), &db));
+        drop(db);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// [`answers`] from `archive` in place of the server's, with its snapshot.
+    fn answers_of(archive: &Archive, db: &Db) -> Vec<Series> {
+        let store = db.store.lock().unwrap();
+        ["a", "b"]
+            .map(|t| Series::of(archive, &store.snapshot, t, Codec::Lossless, -1, 1000).unwrap())
+            .into()
+    }
 }

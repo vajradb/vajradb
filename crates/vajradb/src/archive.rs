@@ -118,6 +118,28 @@ pub struct Purged {
     pub bytes: i64,
 }
 
+/// A change to the archive's files, half done: its new files written behind the compaction
+/// journal, its old ones still there and still read. Made by [`Archive::compaction`],
+/// [`Archive::merging`] or [`Archive::purging`] from the archive or a clone of it, so a caller
+/// can write the files without the archive's lock, and finished by [`Archive::apply`].
+///
+/// Between the two, the archive may be read and written ([`Archive::write_unmerged`]: new
+/// data and late files, which the change leaves alone), but nothing else may change it: no
+/// other change, deletion or [`Archive::write`] (which merges). A crash in between leaves the
+/// journal, so opening the archive finishes the change (every new file on disk) or undoes it;
+/// after an error in either half, [`Archive::reopen`] does the same.
+#[derive(Debug)]
+pub struct Change {
+    /// The files to remove: data files, late files, the deletion record.
+    old: Vec<String>,
+    /// The data files written, and their summaries.
+    new: Vec<(String, Vec<Summary>)>,
+    /// Bytes written.
+    written: i64,
+    /// The deletions the record held, when the change removes it.
+    tags: Vec<String>,
+}
+
 /// One tag's block in one data file: how to decode it, and figures for aggregates.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Summary {
@@ -149,7 +171,9 @@ pub struct Summary {
     pub duration: i64,
 }
 
-/// Sealed files in a directory and the summaries of their blocks.
+/// Sealed files in a directory and the summaries of their blocks. A clone is a copy of the
+/// index (the summaries), to prepare a [`Change`] from while the archive goes on being written.
+#[derive(Clone)]
 pub struct Archive {
     dir: PathBuf,
     /// The format new files are written in.
@@ -162,7 +186,7 @@ pub struct Archive {
     next_late: u64,
     /// Calls to [`Archive::read_late`], for tests.
     #[cfg(test)]
-    pub(crate) late_reads: std::sync::atomic::AtomicUsize,
+    pub(crate) late_reads: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Archive {
@@ -313,6 +337,17 @@ impl Archive {
     /// summaries grow with the points stored rather than with the seals; on an error there,
     /// nothing of the seal's data file is stored and the archive is reopened as it is on disk.
     pub fn write(&mut self, blocks: Vec<Block>) -> Result<()> {
+        self.write_with(blocks, true)
+    }
+
+    /// [`Archive::write`] without merging, for a caller that merges ([`Archive::merging`])
+    /// once the seal is done (the snapshot will not deliver its blocks again), without the
+    /// archive's lock.
+    pub fn write_unmerged(&mut self, blocks: Vec<Block>) -> Result<()> {
+        self.write_with(blocks, false)
+    }
+
+    fn write_with(&mut self, blocks: Vec<Block>, merge: bool) -> Result<()> {
         let (late, blocks): (Vec<Block>, Vec<Block>) = blocks.into_iter().partition(|b| b.late);
         if !late.is_empty() {
             let name = format!("{:016x}.late", self.next_late);
@@ -332,13 +367,9 @@ impl Archive {
         }
         // Before storing: the files merged are then from seals already done, never delivered
         // again (docs/design.md, Storage).
-        let result = self.merge_with(MERGE_AT, MERGED_POINTS, &mut || Ok(()));
-        if result.is_err()
-            && let Ok(archive) = Archive::open(&self.dir, self.format)
-        {
-            *self = archive;
+        if merge {
+            self.recover(|a| a.merge_with(MERGE_AT, MERGED_POINTS, &mut || Ok(())))?;
         }
-        result?;
         let blocks = blocks
             .into_iter()
             .map(|b| self.smaller(b))
@@ -534,15 +565,56 @@ impl Archive {
     /// undo the compaction, so the archive answers as before either way; on an error the
     /// archive is reopened that way at once. Errors if `codec` does not know a tag with late
     /// points. A deleted tag's hidden blocks ([`Archive::delete`]) are compacted among
-    /// themselves, without brackets, and stay hidden.
+    /// themselves, without brackets, and stay hidden. [`Archive::compaction`] does the same
+    /// in two parts, for a caller that writes the files without the archive's lock.
     pub fn compact(&mut self, codec: impl Fn(&str) -> Option<Codec>) -> Result<()> {
-        let result = self.compact_with(&codec, false, &mut || Ok(()));
-        if result.is_err()
-            && let Ok(archive) = Archive::open(&self.dir, self.format)
-        {
-            *self = archive;
+        self.recover(|a| a.compact_with(&codec, false, &mut || Ok(())).map(drop))
+    }
+
+    /// The first part of [`Archive::compact`]: writes the compacted files behind the journal
+    /// and returns the change, without changing what the archive reads, or `None` if there
+    /// is no late file. [`Archive::apply`] finishes it. See [`Change`] for what may happen
+    /// in between, and for errors.
+    pub fn compaction(&self, codec: impl Fn(&str) -> Option<Codec>) -> Result<Option<Change>> {
+        self.fold(&codec, false, &mut || Ok(()))
+    }
+
+    /// The merge [`Archive::write`] does before storing a seal, as a [`Change`] (see
+    /// [`Archive::compaction`]): `None` if there are too few small files to merge.
+    pub fn merging(&self) -> Result<Option<Change>> {
+        self.merge_small(MERGE_AT, MERGED_POINTS, &mut || Ok(()))
+    }
+
+    /// The next step of [`Archive::purge_step`], as a [`Change`] (see [`Archive::compaction`]):
+    /// `None` once there is no deletion record. The step that removes the record is the last;
+    /// [`Archive::apply`] then names the deletions it held.
+    pub fn purging(&self, codec: impl Fn(&str) -> Option<Codec>) -> Result<Option<Change>> {
+        self.purge_next(&codec, PURGE_BYTES, &mut || Ok(()))
+    }
+
+    /// Finishes a [`Change`] made from this archive or a clone of it: removes the old files,
+    /// then the journal, and reads the new files in place of the old ones. Returns what it
+    /// removed: the data and late files, the bytes freed (those removed less those the
+    /// change wrote) and, if it removed the deletion record, the deletions it held. On an
+    /// error, [`Archive::reopen`] before anything else.
+    pub fn apply(&mut self, change: Change) -> Result<Purged> {
+        self.apply_with(change, &mut || Ok(()))
+    }
+
+    /// Opens the archive again from disk, finishing or undoing a change an error stopped
+    /// (see [`Archive::compact`]).
+    pub fn reopen(&mut self) -> Result<()> {
+        *self = Archive::open(&self.dir, self.format)?;
+        Ok(())
+    }
+
+    /// Runs `f`, reopening the archive if it errs.
+    fn recover<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let result = f(self);
+        if result.is_err() {
+            let _ = self.reopen();
         }
-        result.map(drop)
+        result
     }
 
     /// How many deletions ([`Archive::delete`]) the deletion record holds: 0 if there is
@@ -583,13 +655,7 @@ impl Archive {
         codec: impl Fn(&str) -> Option<Codec>,
         purged: &mut Purged,
     ) -> Result<bool> {
-        let result = self.purge_with(&codec, PURGE_BYTES, purged, &mut || Ok(()));
-        if result.is_err()
-            && let Ok(archive) = Archive::open(&self.dir, self.format)
-        {
-            *self = archive;
-        }
-        result
+        self.recover(|a| a.purge_with(&codec, PURGE_BYTES, purged, &mut || Ok(())))
     }
 
     /// [`Archive::purge_step`] with groups of up to `bytes`, calling `step` after each file
@@ -601,60 +667,87 @@ impl Archive {
         purged: &mut Purged,
         step: &mut dyn FnMut() -> Result<()>,
     ) -> Result<bool> {
+        let Some(change) = self.purge_next(codec, bytes, step)? else {
+            return Ok(true);
+        };
+        let done = self.apply_with(change, step)?;
+        for tag in &done.tags {
+            if !purged.tags.contains(tag) {
+                purged.tags.push(tag.clone());
+            }
+        }
+        purged.files += done.files;
+        purged.bytes += done.bytes;
+        Ok(!done.tags.is_empty())
+    }
+
+    /// The change of [`Archive::purge_with`]'s step, `None` with no deletion record.
+    fn purge_next(
+        &self,
+        codec: &dyn Fn(&str) -> Option<Codec>,
+        bytes: u64,
+        step: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Option<Change>> {
         let record = self.record()?;
         if record.is_empty() {
-            return Ok(true);
+            return Ok(None);
         }
         let hidden = |tag: &String| tag.starts_with('\0');
-        let (files, freed) = if self.late.keys().any(hidden) {
-            self.compact_with(codec, true, step)?
-        } else {
-            let mut held: Vec<&String> = (self.index.iter())
-                .filter(|(tag, _)| hidden(tag))
-                .flat_map(|(_, files)| files.iter().map(|(f, _)| f))
-                .collect();
-            held.sort();
-            held.dedup();
-            if held.is_empty() {
-                let (files, freed) = self.replace(&[DELETED.to_string()], &[], step)?;
-                for line in record.lines() {
-                    let tag = line.split('\t').next().unwrap_or_default();
-                    if !purged.tags.iter().any(|t| t == tag) {
-                        purged.tags.push(tag.to_string());
-                    }
-                }
-                purged.files += files;
-                purged.bytes += freed;
-                return Ok(true);
+        if self.late.keys().any(hidden) {
+            return self.fold(codec, true, step);
+        }
+        let mut held: Vec<&String> = (self.index.iter())
+            .filter(|(tag, _)| hidden(tag))
+            .flat_map(|(_, files)| files.iter().map(|(f, _)| f))
+            .collect();
+        held.sort();
+        held.dedup();
+        if held.is_empty() {
+            let mut change = self.prepare(vec![DELETED.to_string()], &[], step)?;
+            for line in record.lines() {
+                change
+                    .tags
+                    .push(line.split('\t').next().unwrap_or_default().into());
             }
-            let mut size = 0;
-            let mut group = HashMap::new();
-            for f in held {
-                let len = fs::metadata(self.dir.join(f))?.len();
-                if !group.is_empty() && size + len > bytes {
-                    break;
-                }
-                size += len;
-                group.insert(Some(f.clone()), HashMap::new());
+            return Ok(Some(change));
+        }
+        let mut size = 0;
+        let mut group = HashMap::new();
+        for f in held {
+            let len = fs::metadata(self.dir.join(f))?.len();
+            if !group.is_empty() && size + len > bytes {
+                break;
             }
-            self.rewrite(group, codec, true, Vec::new(), step)?
-        };
-        purged.files += files;
-        purged.bytes += freed;
-        Ok(false)
+            size += len;
+            group.insert(Some(f.clone()), HashMap::new());
+        }
+        self.rewrite(group, codec, true, Vec::new(), step).map(Some)
     }
 
     /// [`Archive::compact`], calling `step` after each file written or removed; an error from
     /// it stops there, as a crash would. With `purge`, a deleted tag's hidden late blocks are
-    /// dropped rather than compacted among themselves. Returns what [`Archive::replace`] does.
+    /// dropped rather than compacted among themselves.
     pub(crate) fn compact_with(
         &mut self,
         codec: &dyn Fn(&str) -> Option<Codec>,
         purge: bool,
         step: &mut dyn FnMut() -> Result<()>,
-    ) -> Result<(usize, i64)> {
+    ) -> Result<Purged> {
+        match self.fold(codec, purge, step)? {
+            Some(change) => self.apply_with(change, step),
+            None => Ok(Purged::default()),
+        }
+    }
+
+    /// The change of [`Archive::compact_with`], `None` with no late file.
+    fn fold(
+        &self,
+        codec: &dyn Fn(&str) -> Option<Codec>,
+        purge: bool,
+        step: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Option<Change>> {
         if self.late.is_empty() {
-            return Ok((0, 0));
+            return Ok(None);
         }
         // Per data file, per tag: its points there once the late points are merged in.
         let mut changed: HashMap<Option<String>, HashMap<String, Points>> = HashMap::new();
@@ -721,23 +814,21 @@ impl Archive {
             .collect();
         late.sort();
         late.dedup();
-        let replaced = self.rewrite(changed, codec, false, late, step)?;
-        self.late.clear();
-        Ok(replaced)
+        self.rewrite(changed, codec, false, late, step).map(Some)
     }
 
-    /// Replaces the data files `changed` names (`None`: no file, its tags new) with new ones
-    /// holding, per tag, the points `changed` gives or else its blocks there as they are, and
-    /// removes the files `also` (late files) with them, through [`Archive::replace`]. With
-    /// `purge`, hidden blocks are left out, and a file left with no block is not written.
+    /// The change that replaces the data files `changed` names (`None`: no file, its tags
+    /// new) with new ones holding, per tag, the points `changed` gives or else its blocks there
+    /// as they are, and removes the files `also` (late files) with them ([`Archive::prepare`]).
+    /// With `purge`, hidden blocks are left out, and a file left with no block is not written.
     fn rewrite(
-        &mut self,
+        &self,
         changed: HashMap<Option<String>, HashMap<String, Points>>,
         codec: &dyn Fn(&str) -> Option<Codec>,
         purge: bool,
         also: Vec<String>,
         step: &mut dyn FnMut() -> Result<()>,
-    ) -> Result<(usize, i64)> {
+    ) -> Result<Change> {
         let taken = self.taken()?;
         // The new data files: every tag of a changed file, its new points or its old ones.
         let mut by_file: HashMap<&str, Vec<&Summary>> = HashMap::new();
@@ -801,24 +892,21 @@ impl Archive {
         new.retain(|(n, _)| !same.contains(n));
         old.retain(|f| !same.contains(f));
         old.extend(also);
-        self.replace(&old, &new, step)
+        self.prepare(old, &new, step)
     }
 
-    /// Replaces the files `old` (data files, late files, the deletion record) with the data
-    /// files `new`, behind the journal, calling `step` after each file written or removed,
-    /// and indexes the new data files in place of the old ones. See `finish_compaction`.
-    /// Returns how many data and late files it removed, and the bytes freed: those of the
-    /// files removed (summaries and the record too) less those of the files written.
-    fn replace(
-        &mut self,
-        old: &[String],
+    /// The first half of replacing the files `old` (data files, late files, the deletion
+    /// record) with the data files `new`: writes the journal, then each new file and its
+    /// summary, calling `step` after each file written. The archive reads none of them yet,
+    /// and removes nothing: [`Archive::apply_with`] does the rest. See `finish_compaction`.
+    fn prepare(
+        &self,
+        old: Vec<String>,
         new: &[(String, Vec<Block>)],
         step: &mut dyn FnMut() -> Result<()>,
-    ) -> Result<(usize, i64)> {
-        let mut freed = 0;
-        // The journal, then the new files, then the old ones removed.
+    ) -> Result<Change> {
         let mut journal = String::new();
-        for f in old {
+        for f in &old {
             journal.push_str(&format!("old\t{f}\n"));
         }
         for (f, _) in new {
@@ -827,7 +915,12 @@ impl Archive {
         self.put(JOURNAL, journal.as_bytes())?;
         self.sync_dir()?;
         step()?;
-        let mut added = Vec::new();
+        let mut change = Change {
+            old,
+            new: Vec::new(),
+            written: 0,
+            tags: Vec::new(),
+        };
         for (name, blocks) in new {
             let (data, summaries) = encode(blocks);
             let data = self.format.write(&data)?;
@@ -836,12 +929,29 @@ impl Archive {
             let summary = self.format.write(&summary_batch(&summaries))?;
             self.put(&summary_name(name)?, &summary)?;
             step()?;
-            freed -= (data.len() + summary.len()) as i64;
-            added.push((name.clone(), summaries));
+            change.written += (data.len() + summary.len()) as i64;
+            change.new.push((name.clone(), summaries));
         }
         self.sync_dir()?;
+        Ok(change)
+    }
+
+    /// [`Archive::apply`], calling `step` after each file removed; an error from it stops
+    /// there, as a crash would.
+    fn apply_with(
+        &mut self,
+        change: Change,
+        step: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Purged> {
+        let Change {
+            old,
+            new,
+            written,
+            tags,
+        } = change;
+        let mut freed = -written;
         let len = |p: &Path| fs::metadata(p).map_or(0, |m| m.len() as i64);
-        for f in old {
+        for f in &old {
             if f != DELETED {
                 let summary = self.dir.join(summary_name(f)?);
                 freed += len(&summary);
@@ -856,15 +966,22 @@ impl Archive {
         self.sync_dir()?;
         step()?;
 
-        for files in self.index.values_mut() {
-            files.retain(|(f, _)| !old.contains(f));
+        // Seals since the change was made added files; only the old ones go.
+        for map in [&mut self.index, &mut self.late] {
+            for files in map.values_mut() {
+                files.retain(|(f, _)| !old.contains(f));
+            }
+            map.retain(|_, files| !files.is_empty());
         }
-        self.index.retain(|_, files| !files.is_empty());
-        for (name, summaries) in added {
+        for (name, summaries) in new {
             self.add(&name, summaries);
         }
         self.sort();
-        Ok((old.iter().filter(|f| *f != DELETED).count(), freed))
+        Ok(Purged {
+            tags,
+            files: old.iter().filter(|f| *f != DELETED).count(),
+            bytes: freed,
+        })
     }
 
     /// Once there are `at` small data files (fewer rows than [`SMALL`]), merges the oldest
@@ -875,14 +992,27 @@ impl Archive {
     /// before, a time-weighted aggregate up to rounding. Behind the compaction journal, so a
     /// crash finishes or undoes it, calling `step` as [`Archive::compact_with`] does. Fewer
     /// than two files to merge: nothing.
-    // ponytail: counts the small files over every summary at each seal; keep a count if the
-    // index grows large enough for that to show next to the seal.
     pub(crate) fn merge_with(
         &mut self,
         at: usize,
         points: usize,
         step: &mut dyn FnMut() -> Result<()>,
     ) -> Result<()> {
+        if let Some(change) = self.merge_small(at, points, step)? {
+            self.apply_with(change, step)?;
+        }
+        Ok(())
+    }
+
+    /// The change of [`Archive::merge_with`], `None` if it has nothing to merge.
+    // ponytail: counts the small files over every summary at each seal; keep a count if the
+    // index grows large enough for that to show next to the seal.
+    fn merge_small(
+        &self,
+        at: usize,
+        points: usize,
+        step: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Option<Change>> {
         // Per data file: its rows and its earliest point.
         let mut files: HashMap<&str, (usize, i64)> = HashMap::new();
         for (f, s) in self.index.values().flatten() {
@@ -895,7 +1025,7 @@ impl Archive {
             .map(|(f, (n, t))| (t, f, n))
             .collect();
         if small.len() < at.max(2) {
-            return Ok(());
+            return Ok(None);
         }
         small.sort();
         let mut rows = 0;
@@ -907,7 +1037,7 @@ impl Archive {
             .map(|(_, f, _)| f.to_string())
             .collect();
         if merged.len() < 2 {
-            return Ok(());
+            return Ok(None);
         }
         // Each file read whole, once: a row range per block would be a read per tag per file.
         let mut batches = HashMap::new();
@@ -973,9 +1103,9 @@ impl Archive {
         new.retain(|(n, _)| !same.contains(n));
         old.retain(|f| !same.contains(f));
         if new.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
-        self.replace(&old, &new, step).map(drop)
+        self.prepare(old, &new, step).map(Some)
     }
 
     /// Finishes or undoes a compaction a crash stopped, as its journal says. The journal is
