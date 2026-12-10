@@ -8,6 +8,10 @@ Every notable change to VajraDB is listed here. The format follows [Keep a Chang
 
 - **Discovery rules for OPC UA browse**: `vajradb-opcua browse --rules FILE` chooses the variables that become tags and names them, a rule per line (`include` or `exclude`; by browse path or name glob, by the type definition of the variable or an object above it, by data type; a tag template from the browse path), and `--known nodes.tsv` lists only the variables the node list does not have yet, so a scheduled run writes newly found nodes to a file for review, never to the node list (docs/user/opcua.md, Discovery rules).
 
+### Changed
+
+- **A long query no longer holds up writes.** A query holds the store's lock only to take its view of the archive's index and the snapshot's unsealed points, then reads files without it, so writes and seals are answered while a long `/recorded`, `/stats`, `/wide`, SQL or MCP query runs; files a compaction, merge or purge replaces stay on disk until the queries reading them end.
+
 ## [0.3.0-rc.1] - 2026-12-10
 
 A release candidate for 0.3.0, and the first run of the release workflow that publishes the Python client to PyPI.

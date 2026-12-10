@@ -247,7 +247,7 @@ async fn feed(
 /// Sends `recorded` events for each of `tags`' stored points from `start` on, and returns the
 /// last batch each tag's points hold; `None` once the connection closed or, after a `dropped`
 /// event, for a tag with more than [`CATCH_UP`] points or a read that failed. Blocks on the
-/// store's lock and disk I/O.
+/// store's lock (only to take a view of the tag, [`crate::View`]) and disk I/O.
 fn catch_up_from(
     db: &Db,
     start: i64,
@@ -259,19 +259,26 @@ fn catch_up_from(
         let Some(settings) = db.catalog.read().unwrap().get(tag) else {
             continue; // deleted since
         };
-        let (series, end, seq) = {
+        // The view and the last batch it holds taken together, under the store's lock, which
+        // writes hold while they number their batch; read without it.
+        let (view, seq) = {
             let store = db.store.lock().unwrap();
-            let end = (store.archive.end_for(tag, start, CATCH_UP + 1)).unwrap_or(i64::MAX);
-            let series = Series::of(
-                &store.archive,
-                &store.snapshot,
-                tag,
-                settings.codec,
-                start,
-                end,
-            );
-            (series, end, db.subscribers.seq.load(Ordering::Relaxed))
+            let view = crate::View {
+                archive: store.archive.clone(),
+                snapshot: store.snapshot.view([tag.as_str()]),
+            };
+            (view, db.subscribers.seq.load(Ordering::Relaxed))
         };
+        let end = (view.archive.end_for(tag, start, CATCH_UP + 1)).unwrap_or(i64::MAX);
+        let series = Series::of(
+            &view.archive,
+            &view.snapshot,
+            tag,
+            settings.codec,
+            start,
+            end,
+        );
+        drop(view);
         let points = match series {
             Ok(s) => s.recorded(start, end),
             Err(e) => {

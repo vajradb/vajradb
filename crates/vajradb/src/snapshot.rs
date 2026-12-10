@@ -153,6 +153,48 @@ pub struct Snapshot {
     readings: usize,
 }
 
+/// What a query reads from the snapshot ([`crate::query::Series::of`]): a [`Snapshot`], or a
+/// [`View`] copied out of it.
+pub trait Unsealed {
+    /// As [`Snapshot::unsealed`].
+    fn unsealed(&self, tag: &str) -> (Vec<Point>, Vec<Quality>);
+    /// As [`Snapshot::late`].
+    fn late(&self, tag: &str) -> Vec<(Point, Quality)>;
+}
+
+impl Unsealed for Snapshot {
+    fn unsealed(&self, tag: &str) -> (Vec<Point>, Vec<Quality>) {
+        Snapshot::unsealed(self, tag)
+    }
+    fn late(&self, tag: &str) -> Vec<(Point, Quality)> {
+        Snapshot::late(self, tag)
+    }
+}
+
+/// Some tags' unsealed and late points, copied out of a snapshot ([`Snapshot::view`]); a tag
+/// not copied has none.
+#[derive(Clone, Debug, Default)]
+pub struct View(HashMap<String, Tail>);
+
+/// A tag's points in a [`View`].
+#[derive(Clone, Debug, Default)]
+struct Tail {
+    unsealed: (Vec<Point>, Vec<Quality>),
+    late: Vec<(Point, Quality)>,
+}
+
+impl Unsealed for View {
+    fn unsealed(&self, tag: &str) -> (Vec<Point>, Vec<Quality>) {
+        self.0
+            .get(tag)
+            .map(|v| v.unsealed.clone())
+            .unwrap_or_default()
+    }
+    fn late(&self, tag: &str) -> Vec<(Point, Quality)> {
+        self.0.get(tag).map(|v| v.late.clone()).unwrap_or_default()
+    }
+}
+
 impl Snapshot {
     /// Opens the snapshot in `dir`, creating it if needed, and replays its log. A tag's
     /// settings come from `settings` (the catalog) when the tag is first seen and again at
@@ -283,6 +325,25 @@ impl Snapshot {
     /// `tag`'s late points since the last seal, in the order written.
     pub fn late(&self, tag: &str) -> Vec<(Point, Quality)> {
         self.tags.get(tag).map_or_else(Vec::new, |g| g.late.clone())
+    }
+
+    /// A copy of what a query reads from the snapshot for each of `tags` (their unsealed and
+    /// late points), to read on without the snapshot.
+    pub fn view<'a>(&self, tags: impl IntoIterator<Item = &'a str>) -> View {
+        View(
+            (tags.into_iter())
+                .map(|t| {
+                    let unsealed = self.unsealed(t);
+                    (
+                        t.to_string(),
+                        Tail {
+                            unsealed,
+                            late: self.late(t),
+                        },
+                    )
+                })
+                .collect(),
+        )
     }
 
     /// Ends every tag's block and passes the blocks to `archive`. Only if it returns `Ok` is

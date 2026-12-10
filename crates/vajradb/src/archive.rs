@@ -127,7 +127,8 @@ pub struct Purged {
 /// data and late files, which the change leaves alone), but nothing else may change it: no
 /// other change, deletion or [`Archive::write`] (which merges). A crash in between leaves the
 /// journal, so opening the archive finishes the change (every new file on disk) or undoes it;
-/// after an error in either half, [`Archive::reopen`] does the same.
+/// after an error in either half, [`Archive::reopen`] does the same. [`Archive::apply`] waits
+/// for the clones of the archive to drop, the one the change was prepared from too.
 #[derive(Debug)]
 pub struct Change {
     /// The files to remove: data files, late files, the deletion record.
@@ -171,17 +172,28 @@ pub struct Summary {
     pub duration: i64,
 }
 
-/// Sealed files in a directory and the summaries of their blocks. A clone is a copy of the
-/// index (the summaries), to prepare a [`Change`] from while the archive goes on being written.
+/// Sealed files in a directory and the summaries of their blocks.
+///
+/// A clone is a view: the index (the summaries) as it is now, shared until either side
+/// changes it (then that side copies it), so cloning is cheap. A clone reads the files it
+/// names while the archive goes on being written, and a [`Change`] can be prepared from
+/// one. The files a change replaces stay on disk while any clone made before it was
+/// applied is alive ([`Archive::switch`], [`Removal::finish`]).
 #[derive(Clone)]
 pub struct Archive {
     dir: PathBuf,
     /// The format new files are written in.
     format: Format,
     /// Per tag: (data file name, summary), in time order.
-    index: HashMap<String, Vec<(String, Summary)>>,
+    // ponytail: copied whole when written while a clone holds it (a seal during a query or a
+    // change); share per tag if that copy shows next to the seal.
+    index: Arc<HashMap<String, Vec<(String, Summary)>>>,
     /// Per tag: (late file name, summary), in the order written.
-    late: HashMap<String, Vec<(String, Summary)>>,
+    late: Arc<HashMap<String, Vec<(String, Summary)>>>,
+    /// Held by this archive and every clone of it until a change is switched in
+    /// ([`Archive::switch`]): then the archive takes a new one, and the change's old files
+    /// are removed once no one else holds this one.
+    readers: Arc<()>,
     /// The sequence number of the next late file.
     next_late: u64,
     /// Calls to [`Archive::read_late`], for tests.
@@ -200,8 +212,9 @@ impl Archive {
         let mut archive = Archive {
             dir: dir.to_path_buf(),
             format,
-            index: HashMap::new(),
-            late: HashMap::new(),
+            index: Arc::default(),
+            late: Arc::default(),
+            readers: Arc::default(),
             next_late: 0,
             #[cfg(test)]
             late_reads: Default::default(),
@@ -303,7 +316,11 @@ impl Archive {
     /// Moves `tag`'s blocks in `files` under [`hidden`]`(n, tag)`, deletion `n`'s name.
     fn hide(&mut self, n: usize, tag: &str, files: &[String]) {
         let key = hidden(n, tag);
-        for (map, by_time) in [(&mut self.index, true), (&mut self.late, false)] {
+        let maps = [
+            (Arc::make_mut(&mut self.index), true),
+            (Arc::make_mut(&mut self.late), false),
+        ];
+        for (map, by_time) in maps {
             let Some(blocks) = map.get_mut(tag) else {
                 continue;
             };
@@ -420,9 +437,7 @@ impl Archive {
     /// Makes the renames and removals in the directory durable. Windows can't open a
     /// directory as a file; NTFS journals renames itself.
     fn sync_dir(&self) -> Result<()> {
-        #[cfg(unix)]
-        File::open(&self.dir)?.sync_all()?;
-        Ok(())
+        sync_dir(&self.dir)
     }
 
     /// The summaries of `tag`'s blocks, in time order.
@@ -592,13 +607,49 @@ impl Archive {
         self.purge_next(&codec, PURGE_BYTES, &mut || Ok(()))
     }
 
-    /// Finishes a [`Change`] made from this archive or a clone of it: removes the old files,
-    /// then the journal, and reads the new files in place of the old ones. Returns what it
-    /// removed: the data and late files, the bytes freed (those removed less those the
-    /// change wrote) and, if it removed the deletion record, the deletions it held. On an
-    /// error, [`Archive::reopen`] before anything else.
+    /// Finishes a [`Change`] made from this archive or a clone of it: [`Archive::switch`],
+    /// then [`Removal::finish`]. Returns what it removed: the data and late files, the bytes
+    /// freed (those removed less those the change wrote) and, if it removed the deletion
+    /// record, the deletions it held. Waits while a clone of the archive is alive, so drop
+    /// them first (the one the change was prepared from too). On an error,
+    /// [`Archive::reopen`] before anything else.
     pub fn apply(&mut self, change: Change) -> Result<Purged> {
         self.apply_with(change, &mut || Ok(()))
+    }
+
+    /// The first part of [`Archive::apply`]: reads the change's new files in place of its old
+    /// ones, which stay on disk, behind the journal, for clones made before (a crash now
+    /// finishes the change on open). The archive may be read and written meanwhile, as
+    /// between [`Archive::compaction`] and this, until [`Removal::finish`] removes the old
+    /// files once those clones are dropped.
+    pub fn switch(&mut self, change: Change) -> Removal {
+        let Change {
+            old,
+            new,
+            written,
+            tags,
+        } = change;
+        // Seals since the change was made added files; only the old ones go.
+        for map in [
+            Arc::make_mut(&mut self.index),
+            Arc::make_mut(&mut self.late),
+        ] {
+            for files in map.values_mut() {
+                files.retain(|(f, _)| !old.contains(f));
+            }
+            map.retain(|_, files| !files.is_empty());
+        }
+        for (name, summaries) in new {
+            self.add(&name, summaries);
+        }
+        self.sort();
+        Removal {
+            dir: self.dir.clone(),
+            readers: std::mem::take(&mut self.readers),
+            old,
+            written,
+            tags,
+        }
     }
 
     /// Opens the archive again from disk, finishing or undoing a change an error stopped
@@ -1004,45 +1055,7 @@ impl Archive {
         change: Change,
         step: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Purged> {
-        let Change {
-            old,
-            new,
-            written,
-            tags,
-        } = change;
-        let mut freed = -written;
-        let len = |p: &Path| fs::metadata(p).map_or(0, |m| m.len() as i64);
-        for f in &old {
-            if f != DELETED {
-                let summary = self.dir.join(summary_name(f)?);
-                freed += len(&summary);
-                remove(&summary)?;
-                step()?;
-            }
-            freed += len(&self.dir.join(f));
-            remove(&self.dir.join(f))?;
-            step()?;
-        }
-        fs::remove_file(self.dir.join(JOURNAL))?;
-        self.sync_dir()?;
-        step()?;
-
-        // Seals since the change was made added files; only the old ones go.
-        for map in [&mut self.index, &mut self.late] {
-            for files in map.values_mut() {
-                files.retain(|(f, _)| !old.contains(f));
-            }
-            map.retain(|_, files| !files.is_empty());
-        }
-        for (name, summaries) in new {
-            self.add(&name, summaries);
-        }
-        self.sort();
-        Ok(Purged {
-            tags,
-            files: old.iter().filter(|f| *f != DELETED).count(),
-            bytes: freed,
-        })
+        self.switch(change).finish_with(step)
     }
 
     /// Once there are `at` small data files (fewer rows than [`SMALL`]), merges the oldest
@@ -1229,13 +1242,13 @@ impl Archive {
     /// Adds `file`'s summaries; call [`Archive::sort`] after.
     fn add(&mut self, file: &str, summaries: Vec<Summary>) {
         let late = file.contains(".late.");
+        // Late files opened in name order, written in sequence: both in the order written.
+        let map = Arc::make_mut(if late {
+            &mut self.late
+        } else {
+            &mut self.index
+        });
         for s in summaries {
-            // Late files opened in name order, written in sequence: both in the order written.
-            let map = if late {
-                &mut self.late
-            } else {
-                &mut self.index
-            };
             map.entry(s.tag.clone())
                 .or_default()
                 .push((file.to_string(), s));
@@ -1245,7 +1258,7 @@ impl Archive {
     /// Puts each tag's blocks in time order, after [`Archive::add`]. A stable sort, so a
     /// compacted file's runs stay in their order.
     fn sort(&mut self) {
-        for files in self.index.values_mut() {
+        for files in Arc::make_mut(&mut self.index).values_mut() {
             files.sort_by_key(|(_, s)| s.first.0.0);
         }
     }
@@ -1353,6 +1366,64 @@ pub fn kind(name: &str) -> Option<Kind> {
         (false, true) => Kind::Late,
         (false, false) => Kind::Data,
     })
+}
+
+/// A change's old files, which the archive no longer reads but clones of it made before
+/// the change was switched in may ([`Archive::switch`]), still on disk behind the journal.
+#[must_use = "the old files and the journal stay until finished"]
+pub struct Removal {
+    dir: PathBuf,
+    /// The switched archive's `readers`: held by the clones made before.
+    readers: Arc<()>,
+    old: Vec<String>,
+    written: i64,
+    tags: Vec<String>,
+}
+
+impl Removal {
+    /// Waits until no clone of the archive made before the switch is alive, then removes
+    /// the change's old files, then the journal, and returns what [`Archive::apply`]
+    /// returns. On an error the journal stays: [`Archive::reopen`] finishes the removal.
+    /// Never returns while such a clone is alive on this thread.
+    pub fn finish(self) -> Result<Purged> {
+        self.finish_with(&mut || Ok(()))
+    }
+
+    /// [`Removal::finish`], calling `step` after each file removed.
+    fn finish_with(self, step: &mut dyn FnMut() -> Result<()>) -> Result<Purged> {
+        // ponytail: polls; a condition variable signalled by the last clone if this shows.
+        while Arc::strong_count(&self.readers) > 1 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let mut freed = -self.written;
+        let len = |p: &Path| fs::metadata(p).map_or(0, |m| m.len() as i64);
+        for f in &self.old {
+            if f != DELETED {
+                let summary = self.dir.join(summary_name(f)?);
+                freed += len(&summary);
+                remove(&summary)?;
+                step()?;
+            }
+            freed += len(&self.dir.join(f));
+            remove(&self.dir.join(f))?;
+            step()?;
+        }
+        fs::remove_file(self.dir.join(JOURNAL))?;
+        sync_dir(&self.dir)?;
+        step()?;
+        Ok(Purged {
+            files: self.old.iter().filter(|f| *f != DELETED).count(),
+            tags: self.tags,
+            bytes: freed,
+        })
+    }
+}
+
+/// Makes the renames and removals in `dir` durable (see [`Archive::sync_dir`]).
+fn sync_dir(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    File::open(dir)?.sync_all()?;
+    Ok(())
 }
 
 /// The name of data file `name`'s summary file.
@@ -2084,6 +2155,72 @@ mod tests {
         }
     }
 
+    /// A clone taken before a compaction is switched in reads the files it names as before:
+    /// they stay on disk, behind the journal, until it is dropped, and are removed then.
+    #[test]
+    fn old_files_stay_while_a_clone_reads_them() {
+        let dir = temp_dir("clone");
+        let mut archive = Archive::open(&dir, Format::Vortex).unwrap();
+        let block = |times: std::ops::Range<i64>, late: bool| {
+            let points: Vec<Point> = times.map(|t| (t, t as f64 + late as i64 as f64)).collect();
+            Block {
+                tag: "exact".into(),
+                step: 0.0,
+                hold: false,
+                late,
+                quality: vec![GOOD; points.len()],
+                points,
+                raw: None,
+            }
+        };
+        archive.write(vec![block(0..100, false)]).unwrap();
+        (archive.write(vec![block(100..200, false), block(50..51, true)])).unwrap();
+        let read = |a: &Archive| {
+            let mut s = Series {
+                points: a.read("exact").unwrap().0,
+                quality: Vec::new(),
+                hold: false,
+            };
+            let late = a.read_late("exact", 0, 300).unwrap();
+            s.quality = vec![GOOD; s.points.len()];
+            s.merge(late.0.into_iter().zip(late.1).collect(), false);
+            s.points
+        };
+        let files = || {
+            let mut names: Vec<String> = (fs::read_dir(&dir).unwrap())
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        let want = read(&archive);
+        let clone = archive.clone();
+        let change = archive.compaction(|_| Some(Codec::Lossless)).unwrap();
+        let removal = archive.switch(change.unwrap());
+        let finishing = std::thread::spawn(move || removal.finish());
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(!finishing.is_finished(), "waits for the clone");
+        assert!(dir.join(JOURNAL).exists());
+        assert_eq!(archive.late_files(), 0);
+        assert_eq!(read(&archive), want);
+        // Written meanwhile, kept.
+        archive.write(vec![block(200..300, false)]).unwrap();
+        let before = files();
+        assert_eq!(clone.late_files(), 1);
+        assert_eq!(read(&clone), want, "the old files read");
+        drop(clone);
+        let purged = finishing.join().unwrap().unwrap();
+        assert!(purged.files > 0);
+        let after = files();
+        assert!(after.iter().all(|f| before.contains(f)));
+        assert!(!after.iter().any(|f| f.contains(".late.") || f == JOURNAL));
+        let want: Vec<Point> = (0..300)
+            .map(|t| (t, t as f64 + (t == 50) as i64 as f64))
+            .collect();
+        assert_eq!(read(&Archive::open(&dir, Format::Vortex).unwrap()), want);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// Reading one tag's block from seals of many tags, whole files then the tag's rows only
     /// (`cargo test --release reading_a_tag_reads_its_rows -- --ignored --nocapture`).
     #[test]
@@ -2320,7 +2457,7 @@ mod tests {
         let before = answers(&Archive::open(&fixture, format).unwrap());
         assert_eq!(before[1].points.len(), 10, "only b's new points");
         let hidden_blocks = |a: &Archive| {
-            (a.index.iter().chain(&a.late))
+            (a.index.iter().chain(a.late.iter()))
                 .filter(|(t, _)| t.starts_with('\0'))
                 .map(|(_, f)| f.len())
                 .sum::<usize>()

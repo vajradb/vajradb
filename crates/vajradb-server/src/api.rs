@@ -19,7 +19,7 @@ use vajradb::archive::{self, Archive};
 use vajradb::catalog::{Catalog, Codec, Metadata, Settings, Unit};
 use vajradb::codec::Point;
 use vajradb::query::{self, Series};
-use vajradb::snapshot::{Quality, Snapshot, is_bad};
+use vajradb::snapshot::{Quality, Snapshot, Unsealed, is_bad};
 
 use crate::Db;
 use crate::auth::Tags;
@@ -765,17 +765,22 @@ pub(crate) fn time_weighted_of(db: &Db, tag: &str, start: i64, end: i64) -> Answ
     })
 }
 
-/// `read` on the archive, the snapshot and `tag`'s codec; 404 if the catalog doesn't have it.
+/// `read` on a view of the archive and the snapshot ([`Db::view`]) and `tag`'s codec, without
+/// the store's lock; 404 if the catalog doesn't have it.
 fn read<T>(
     db: &Db,
     tag: &str,
-    read: impl FnOnce(&Archive, &Snapshot, Codec) -> vajradb::file::Result<T>,
+    read: impl FnOnce(&Archive, &dyn Unsealed, Codec) -> vajradb::file::Result<T>,
 ) -> Answer<T> {
     let settings = db.catalog.read().unwrap().get(tag);
     let settings =
         settings.ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("no tag {tag:?}")))?;
-    let store = db.store.lock().unwrap();
-    read(&store.archive, &store.snapshot, settings.codec)
+    let view = db.view([tag]);
+    #[cfg(test)]
+    if let Some(reading) = &db.reading {
+        reading();
+    }
+    read(&view.archive, &view.snapshot, settings.codec)
         .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
@@ -1082,17 +1087,9 @@ pub(crate) fn wide_of(
         }
         codecs
     };
-    let store = db.store.lock().unwrap();
-    let columns = query::wide(
-        &store.archive,
-        &store.snapshot,
-        &codecs,
-        start,
-        end,
-        interval,
-    )
-    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    drop(store);
+    let view = db.view(codecs.iter().map(|c| c.0));
+    let columns = query::wide(&view.archive, &view.snapshot, &codecs, start, end, interval)
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Wide {
         times: (start..=end).step_by(interval as usize).collect(),
         tags: tags.to_vec(),

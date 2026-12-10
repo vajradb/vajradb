@@ -17,7 +17,7 @@ use crate::archive::{Archive, Summary};
 use crate::catalog::Codec;
 use crate::codec::{self, Point};
 use crate::file::Result;
-use crate::snapshot::{Quality, Snapshot, is_bad};
+use crate::snapshot::{Quality, Unsealed, is_bad};
 
 /// A value read at some time, `None` where the quality is Bad, and its quality.
 pub type Reading = (Option<f64>, Quality);
@@ -47,7 +47,7 @@ impl Series {
     /// point between those nearest points.
     pub fn of(
         archive: &Archive,
-        snapshot: &Snapshot,
+        snapshot: &dyn Unsealed,
         tag: &str,
         codec: Codec,
         start: i64,
@@ -63,7 +63,7 @@ impl Series {
     /// The late files are read once either way.
     fn of_with(
         archive: &Archive,
-        snapshot: &Snapshot,
+        snapshot: &dyn Unsealed,
         tag: &str,
         codec: Codec,
         start: i64,
@@ -461,7 +461,7 @@ pub struct Stats {
 /// If `intervals` is 0.
 pub fn plot(
     archive: &Archive,
-    snapshot: &Snapshot,
+    snapshot: &dyn Unsealed,
     tag: &str,
     codec: Codec,
     start: i64,
@@ -489,7 +489,7 @@ pub fn plot(
 /// If `interval` is not positive.
 pub fn wide(
     archive: &Archive,
-    snapshot: &Snapshot,
+    snapshot: &dyn Unsealed,
     tags: &[(&str, Codec)],
     start: i64,
     end: i64,
@@ -514,7 +514,7 @@ pub fn wide(
 /// [`Series::time_weighted`]'s in the last bits (see docs/design.md, Queries).
 pub fn time_weighted(
     archive: &Archive,
-    snapshot: &Snapshot,
+    snapshot: &dyn Unsealed,
     tag: &str,
     codec: Codec,
     start: i64,
@@ -529,7 +529,7 @@ pub fn time_weighted(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::snapshot::GOOD;
+    use crate::snapshot::{GOOD, Snapshot};
 
     const BAD: Quality = 0x8000_0000;
     const UNCERTAIN: Quality = 0x4000_0000;
