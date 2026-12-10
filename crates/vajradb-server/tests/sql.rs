@@ -169,6 +169,33 @@ fn rows(batches: &[RecordBatch]) -> Vec<Row> {
     out
 }
 
+/// Each column of `batches` by name, as JSON values: null where null, times as whole numbers.
+fn columns(batches: &[RecordBatch]) -> Vec<(String, Vec<Value>)> {
+    let b = datafusion::arrow::compute::concat_batches(&batches[0].schema(), batches).unwrap();
+    let schema = b.schema();
+    let fields = schema.fields().iter();
+    (fields.zip(b.columns()))
+        .map(|(field, column)| {
+            let values = match column.data_type() {
+                DataType::Float64 => {
+                    let a = column.as_primitive::<Float64Type>();
+                    (0..a.len())
+                        .map(|i| a.is_valid(i).then(|| a.value(i)).into())
+                        .collect()
+                }
+                _ => {
+                    let a = cast(column, &DataType::Int64).unwrap();
+                    let a = a.as_primitive::<Int64Type>();
+                    (0..a.len())
+                        .map(|i| a.is_valid(i).then(|| a.value(i)).into())
+                        .collect()
+                }
+            };
+            (field.name().clone(), values)
+        })
+        .collect()
+}
+
 fn json_rows(text: &str) -> Vec<Row> {
     let v: Vec<Value> = serde_json::from_str(text).unwrap();
     v.iter()
@@ -309,28 +336,25 @@ fn sql_answers_as_the_http_api() {
             ] {
                 let want: Vec<Value> = serde_json::from_str(&http("GET", &path, "")).unwrap();
                 let got = sql(&mut c, &q, false).await.unwrap();
-                let b = datafusion::arrow::compute::concat_batches(&got[0].schema(), &got).unwrap();
-                assert_eq!(b.num_rows(), want.len(), "{q}");
-                for (field, column) in b.schema().fields().iter().zip(b.columns()) {
-                    let name = field.name();
-                    let got: Vec<Value> = match column.data_type() {
-                        DataType::Float64 => {
-                            let a = column.as_primitive::<Float64Type>();
-                            (0..a.len()).map(|i| a.is_valid(i).then(|| a.value(i)).into()).collect()
-                        }
-                        DataType::Int64 => {
-                            let a = column.as_primitive::<Int64Type>();
-                            (0..a.len()).map(|i| a.value(i).into()).collect()
-                        }
-                        _ => {
-                            let a = cast(column, &DataType::Int64).unwrap();
-                            let a = a.as_primitive::<Int64Type>();
-                            (0..a.len()).map(|i| a.is_valid(i).then(|| a.value(i)).into()).collect()
-                        }
-                    };
-                    let want: Vec<Value> = want.iter().map(|w| w[name].clone()).collect();
+                let got = columns(&got);
+                assert_eq!(got[0].1.len(), want.len(), "{q}");
+                for (name, got) in got {
+                    let want: Vec<Value> = want.iter().map(|w| w[&name].clone()).collect();
                     assert_eq!(got, want, "{q}: {name}");
                 }
+            }
+
+            // Both tags on one grid: the same columns as HTTP's /wide.
+            let q = "SELECT * FROM wide(0, 1100, 50, 'exact', 'door') ORDER BY t";
+            let path = format!("{base}/wide?tag=exact&tag=door&start=0&end=1100&interval=50");
+            let want: Vec<Value> = serde_json::from_str(&http("GET", &path, "")).unwrap();
+            let got = columns(&sql(&mut c, q, false).await.unwrap());
+            let names: Vec<&str> = got.iter().map(|c| c.0.as_str()).collect();
+            assert_eq!(names, ["t", "exact", "exact.q", "door", "door.q"]);
+            assert_eq!(got[0].1.len(), want.len());
+            for (name, got) in got {
+                let want: Vec<Value> = want.iter().map(|w| w[&name].clone()).collect();
+                assert_eq!(got, want, "{q}: {name}");
             }
         }
 

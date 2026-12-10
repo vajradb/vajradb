@@ -17,6 +17,7 @@ Every notable change to VajraDB is listed here. The format follows [Keep a Chang
 ### Added
 
 - **Statistics per interval**: `GET /stats`, SQL's `stats(tag, start, end[, interval])` and MCP's `stats` tool give, for a range or for each interval of it, the event-weighted average (over the stored points) and the time-weighted average (over the line read between them), the minimum and maximum with their times, the count, range and standard deviation, and the percentage of the interval with Good quality. Without an interval, one row describes the whole range.
+- **Wide tables**: `GET /wide` (JSON rows, or CSV with `format=csv`), SQL's `wide(start, end, interval, tag, ...)` and MCP's `wide` tool give several tags on one time grid, a value and a quality column per tag, each tag read as `/interpolated` reads it; `vajradb-cli export --wide INTERVAL --start T --end T` writes the same to CSV or Parquet, Bad values empty. `export` takes `--tag` repeated.
 
 ## [0.2.0] - 2026-12-10
 

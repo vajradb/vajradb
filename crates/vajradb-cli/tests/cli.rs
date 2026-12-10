@@ -1840,3 +1840,130 @@ fn suggest_proposes_a_bound_from_the_noise() {
     server.stop();
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn wide_export_matches_the_servers_wide_table() {
+    let dir = temp_dir("wide");
+    // Good, Uncertain and Bad by turns, every 10 ms, for the lossless tag; every 25 ms for the
+    // compressed one, from 100 ms on.
+    let codes = [0, 0x4000_0000u32, 0x8000_0000];
+    let mut text = String::from("time,value,quality\n");
+    for i in 0..100i64 {
+        text += &format!(
+            "{},{:?},{}\n",
+            i * 10,
+            reading(i * 10),
+            codes[i as usize % 3]
+        );
+    }
+    let exact = dir.join("exact.csv");
+    std::fs::write(&exact, text).unwrap();
+    let door: Vec<_> = (4..40).map(|i| (i * 25, reading(i * 25))).collect();
+    let door = csv(&dir, "door.csv", &door);
+    let data = dir.join("data");
+    let server = Server::start(&data);
+    let url = server.url();
+    let dev = DEV.to_string();
+    let e = exact.to_str().unwrap();
+    ok(&[
+        "import", "--server", &url, "--tag", EXACT, "--codec", "lossless", e,
+    ]);
+    ok(&[
+        "import",
+        "--server",
+        &url,
+        "--tag",
+        DOOR,
+        "--codec",
+        "swinging_door",
+        "--dev",
+        &dev,
+        &door,
+    ]);
+
+    // Sealed, so that the newest stretch is final and the stopped directory reads the same.
+    server.stop();
+    let server = Server::start(&data);
+    let url = server.url();
+    // The server's table, from before the tags' first points to after their last.
+    let tags = format!("tag={}&tag={}", enc(DOOR), enc(EXACT));
+    let range = "start=-20&end=1010&interval=7";
+    let want = server.send("GET", &format!("/wide?{tags}&{range}&format=csv"), "");
+    let want = want.replacen("t,", "t_ms,", 1);
+    let wide = [
+        "--wide", "7", "--start", "-20", "--end", "1010", "--tag", DOOR, "--tag", EXACT,
+    ];
+    for page in ["2", "5", "1000"] {
+        let out = dir.join(format!("wide-{page}.csv"));
+        let text = ok(&[
+            &["export", "--server", &url, "--page", page][..],
+            &wide,
+            &[out.to_str().unwrap()],
+        ]
+        .concat());
+        assert!(text.contains("2 tags, 148 rows"), "{text}");
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), want, "page {page}");
+    }
+    let parquet = dir.join("wide.parquet");
+    ok(&[
+        &["export", "--server", &url][..],
+        &wide,
+        &[parquet.to_str().unwrap()],
+    ]
+    .concat());
+    server.stop();
+
+    // Offline, the same file.
+    let out = dir.join("offline.csv");
+    let d = data.to_str().unwrap();
+    ok(&[
+        &["export", "--dir", d, "--page", "3"][..],
+        &wide,
+        &[out.to_str().unwrap()],
+    ]
+    .concat());
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), want);
+
+    // Parquet: the same values, null where the CSV is empty.
+    let batch = vajradb::file::read_parquet(std::fs::read(&parquet).unwrap()).unwrap();
+    let (unit, t) = times(batch.column_by_name("t").unwrap().as_ref());
+    assert_eq!(unit, "ms");
+    let mut lines = want.lines().skip(1);
+    for (i, t) in t.iter().enumerate() {
+        let mut line = t.to_string();
+        for tag in [DOOR, EXACT] {
+            let col = |name: &str| batch.column_by_name(name).unwrap().clone();
+            let v = col(tag);
+            let v = v.as_any().downcast_ref::<Float64Array>().unwrap();
+            let q = col(&format!("{tag}.q"));
+            let q = q.as_any().downcast_ref::<UInt32Array>().unwrap();
+            let v = v.is_valid(i).then(|| format!("{:?}", v.value(i)));
+            let q = q.is_valid(i).then(|| q.value(i).to_string());
+            line += &format!(",{},{}", v.unwrap_or_default(), q.unwrap_or_default());
+        }
+        assert_eq!(lines.next(), Some(line.as_str()));
+    }
+
+    // Refused: no --start, a tag twice over, --start without --wide.
+    let out = dir.join("refused.csv");
+    let o = out.to_str().unwrap();
+    assert!(!cli(&["export", "--dir", d, "--wide", "7", "--end", "10", o]).0);
+    let (_, text) = cli(&[
+        "export", "--dir", d, "--wide", "7", "--start", "0", "--end", "10", "--tag", EXACT,
+        "--tag", EXACT, o,
+    ]);
+    assert!(text.contains("two columns"), "{text}");
+    assert!(!cli(&["export", "--dir", d, "--start", "0", o]).0);
+    assert!(!out.exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// `s` URL-encoded, as a query value.
+fn enc(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}

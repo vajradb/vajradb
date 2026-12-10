@@ -406,3 +406,86 @@ fn stats_per_interval_and_over_the_range() {
     }
     assert_eq!(refused(&base, "/stats?tag=nope&start=0&end=1").0, 404);
 }
+
+#[test]
+fn wide_tables_answer_as_each_tag_interpolated() {
+    let base = start("wide", Unit::Milliseconds);
+    fill(&base, &["a"], 0..100);
+    // `b` sparser, from 20, with an Uncertain and a Bad stretch; `c/held` a step tag.
+    fill(&base, &["b"], (20..100).step_by(7));
+    let def = json!({"tag": "c/held", "codec": "deadband", "dev": 0.5}).to_string();
+    assert_eq!(http(&base, "PUT", "/tags", &def).0, 204);
+    let points = json!([
+        {"tag": "b", "t": 41, "v": 3.0, "q": 0x4000_0000u32},
+        {"tag": "b", "t": 60, "v": 0.0, "q": 0x8000_0000u32},
+        {"tag": "c/held", "t": 10, "v": 1.0},
+        {"tag": "c/held", "t": 50, "v": 4.0},
+        {"tag": "c/held", "t": 90, "v": 4.0},
+    ]);
+    assert_eq!(http(&base, "POST", "/points", &points.to_string()).0, 204);
+
+    let tags = ["a", "b", "c/held"];
+    let q = "tag=a&tag=b&tag=c%2Fheld&start=0&end=95&interval=5";
+    let wide = get(&base, &format!("/wide?{q}"));
+    let rows = wide.as_array().unwrap();
+    assert_eq!(rows.len(), 20);
+    for tag in tags {
+        let one = get(
+            &base,
+            &format!(
+                "/interpolated?tag={}&start=0&end=95&interval=5",
+                tag.replace('/', "%2F")
+            ),
+        );
+        for (row, p) in rows.iter().zip(one.as_array().unwrap()) {
+            assert_eq!(row["t"], p["t"]);
+            assert_eq!(row[tag], p["v"], "{tag} at {}", p["t"]);
+            assert_eq!(row[format!("{tag}.q")], p["q"], "{tag} at {}", p["t"]);
+        }
+    }
+    // Before `b`'s first point both are null; at its Bad point (60) the value is null.
+    assert_eq!(
+        (&rows[1]["b"], &rows[1]["b.q"]),
+        (&Value::Null, &Value::Null)
+    );
+    assert_eq!(rows[12]["b.q"], 0x8000_0000u32);
+    assert_eq!(rows[12]["b"], Value::Null);
+
+    // CSV: the same rows, a missing value empty.
+    let (status, csv) = http(&base, "GET", &format!("/wide?{q}&format=csv"), "");
+    assert_eq!(status, 200, "{csv}");
+    let lines: Vec<&str> = csv.lines().collect();
+    assert_eq!(lines[0], "t,a,a.q,b,b.q,c/held,c/held.q");
+    assert_eq!(lines.len(), 21);
+    for (line, row) in lines[1..].iter().zip(rows) {
+        let mut want = row["t"].to_string();
+        for tag in tags {
+            let text = |v: &Value| v.as_f64().map_or(String::new(), |x| format!("{x:?}"));
+            let q = &row[format!("{tag}.q")];
+            want += &format!(
+                ",{},{}",
+                text(&row[tag]),
+                q.as_u64().map_or(String::new(), |q| q.to_string())
+            );
+        }
+        assert_eq!(*line, want);
+    }
+
+    for (q, status, message) in [
+        ("tag=a&start=0&end=10", 400, "interval"),
+        ("tag=a&start=10&end=0&interval=1", 400, "start <= end"),
+        (
+            "tag=a&tag=b&start=0&end=600000&interval=1",
+            400,
+            "all tags together",
+        ),
+        ("tag=a&tag=a.q&start=0&end=10&interval=1", 400, "a.q"),
+        ("tag=t&start=0&end=10&interval=1", 400, "\"t\""),
+        ("tag=nope&start=0&end=10&interval=1", 404, "no tag"),
+        ("tag=a&start=0&end=10&interval=1&format=xml", 400, "format"),
+    ] {
+        let (got, body) = refused(&base, &format!("/wide?{q}"));
+        assert_eq!(got, status, "{q}: {body}");
+        assert!(body.contains(message), "{q}: {body}");
+    }
+}

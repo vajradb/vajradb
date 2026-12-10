@@ -22,7 +22,7 @@ use vajradb::archive::Archive;
 use vajradb::catalog::{Catalog, Codec, Settings, Unit, check_tag};
 use vajradb::codec::{Point, default_step, noise, suggest_dev};
 use vajradb::file::{CSV_EXPECTED, Format, ParquetWriter, Result, points_from_csv};
-use vajradb::query::Series;
+use vajradb::query::{self, Reading, Series};
 use vajradb::snapshot::{Quality, Snapshot, is_bad};
 
 mod bench;
@@ -35,7 +35,9 @@ const USAGE: &str = "usage:
                      [--max-ahead SECONDS] FILE...
                      (FILE: a CSV series, or a file export wrote, CSV or .parquet;
                      Parquet with the same columns from other tools too)
-  vajradb-cli export [--server URL | --dir DIR] [--tag TAG] [--page N] OUT
+  vajradb-cli export [--server URL | --dir DIR] [--tag TAG]... [--page N] OUT
+  vajradb-cli export [--server URL | --dir DIR] [--tag TAG]... [--page N]
+                     --wide INTERVAL --start T --end T OUT
   vajradb-cli metadata [--server URL | --dir DIR] FILE
                      (FILE: tag metadata, a line per tag: tag<TAB>description<TAB>unit, then
                      optionally a label per column, key=value; vajradb-opcua browse
@@ -58,7 +60,7 @@ const USAGE: &str = "usage:
   --dir     work on this data directory, offline, instead of a server: it must not be in use
             (import creates it if needed)
   --tag     the tag (default for import: each file's name without extension; for export:
-            every tag)
+            every tag; export takes it repeated, for several)
   --codec   swinging_door, pla, deadband or lossless: (re)define the tag before importing;
             without it the tag must exist
   --dev     the error bound (default 0)
@@ -66,7 +68,11 @@ const USAGE: &str = "usage:
   --max-gap the maximum time between stored points, in the file's time unit (default 0:
             none)
   --batch   points per write (default 10000)
-  --page    export: about how many points to read and write at a time (default 100000)
+  --page    export: about how many points (or values, with --wide) to read and write at a
+            time (default 100000)
+  --wide    export: one row per time, from --start to --end (whole numbers in the server's or
+            directory's unit) every INTERVAL (the same unit), and a value and a quality column
+            per tag, interpolated or held as GET /interpolated reads it; at most 100 tags
   --format  file format of the archive files import --dir, compact, delete or purge writes
             (default: vortex)
   --unit    import: the unit of the file's times, s, ms, us or ns (default: the unit an
@@ -126,6 +132,9 @@ fn main() -> ExitCode {
                 "--dir",
                 "--tag",
                 "--page",
+                "--wide",
+                "--start",
+                "--end",
                 "--ca",
                 "--token-file",
             ],
@@ -182,9 +191,10 @@ fn main() -> ExitCode {
     }
 }
 
-/// A command's options (`--name value`) and its other arguments.
+/// A command's options (`--name value`, an option given again adding a value) and its other
+/// arguments.
 struct Args {
-    opts: HashMap<String, String>,
+    opts: HashMap<String, Vec<String>>,
     files: Vec<String>,
 }
 
@@ -201,7 +211,7 @@ impl Args {
                 a.files.push(arg);
             } else if known.contains(&arg.as_str()) {
                 let value = args.next().ok_or(format!("{arg} needs a value"))?;
-                a.opts.insert(arg, value);
+                a.opts.entry(arg).or_default().push(value);
             } else {
                 return Err(format!("unknown option {arg:?}").into());
             }
@@ -209,8 +219,14 @@ impl Args {
         Ok(a)
     }
 
+    /// The option's last value.
     fn get(&self, name: &str) -> Option<&str> {
-        self.opts.get(name).map(String::as_str)
+        self.opts.get(name)?.last().map(String::as_str)
+    }
+
+    /// Every value the option was given, in order.
+    fn all(&self, name: &str) -> &[String] {
+        self.opts.get(name).map_or(&[], Vec::as_slice)
     }
 
     /// The option's value parsed, or `default` if it is not given.
@@ -1201,9 +1217,9 @@ fn export(a: Args) -> Result<()> {
         }
         None => Source::Server(a.server()?),
     };
-    let tags: Vec<String> = match a.get("--tag") {
-        Some(tag) => vec![tag.to_string()],
-        None => source.tags()?,
+    let tags: Vec<String> = match a.all("--tag") {
+        [] => source.tags()?,
+        given => given.to_vec(),
     };
     let unit = match &source {
         Source::Server(server) => {
@@ -1212,6 +1228,12 @@ fn export(a: Args) -> Result<()> {
         }
         Source::Dir(d) => d.catalog.unit(),
     };
+    if let Some(interval) = a.get("--wide") {
+        return export_wide(&a, &source, &tags, unit, interval, page, out);
+    }
+    if a.get("--start").is_some() || a.get("--end").is_some() {
+        return Err("--start and --end are only for --wide".into());
+    }
     let mut writer = Writer::create(out, unit)?;
     let written = (|| {
         let (mut points, mut pages) = (0, 0);
@@ -1233,6 +1255,148 @@ fn export(a: Args) -> Result<()> {
         tags.len()
     );
     Ok(())
+}
+
+/// Most tags a wide export takes: the server's bound on tags per query.
+const WIDE_TAGS: usize = 100;
+
+/// `export --wide`: `tags` interpolated onto one grid, written to `out` a page of about `page`
+/// values at a time.
+fn export_wide(
+    a: &Args,
+    source: &Source,
+    tags: &[String],
+    unit: Unit,
+    interval: &str,
+    page: usize,
+    out: &str,
+) -> Result<()> {
+    let number = |name: &str, v: Option<&str>| -> Result<i64> {
+        let v = v.ok_or(format!("--wide needs {name}"))?;
+        v.trim()
+            .parse()
+            .map_err(|_| format!("{name}: a whole number in the {} unit", unit.name()).into())
+    };
+    let interval = number("--wide", Some(interval))?;
+    let (start, end) = (
+        number("--start", a.get("--start"))?,
+        number("--end", a.get("--end"))?,
+    );
+    if interval <= 0 || end < start {
+        return Err("--wide needs a positive interval and --start no later than --end".into());
+    }
+    if tags.is_empty() || tags.len() > WIDE_TAGS {
+        return Err(format!(
+            "--wide takes 1 to {WIDE_TAGS} tags, not {}: name them with --tag",
+            tags.len()
+        )
+        .into());
+    }
+    let mut names = std::collections::HashSet::from(["t".to_string()]);
+    for name in tags.iter().flat_map(|t| [t.clone(), format!("{t}.q")]) {
+        if !names.insert(name.clone()) {
+            return Err(format!("two columns would be named {name:?}").into());
+        }
+    }
+    let mut writer = WideWriter::create(out, unit, tags)?;
+    // Rows per page: about `page` values, within what the server answers at once.
+    let rows = (page.min(1_000_000) / tags.len()).max(1) as i128;
+    let written = (|| {
+        let (mut s, mut n) = (start, 0);
+        loop {
+            let last = (s as i128 + (rows - 1) * interval as i128).min(end as i128) as i64;
+            let columns = source.wide(tags, s, last, interval)?;
+            let times: Vec<i64> = (s..=last).step_by(interval as usize).collect();
+            n += times.len();
+            writer.write(&times, &columns)?;
+            match last.checked_add(interval).filter(|&t| t <= end) {
+                Some(t) => s = t,
+                None => break,
+            }
+        }
+        writer.finish()?;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(n)
+    })();
+    let n = written.inspect_err(|_| {
+        let _ = fs::remove_file(out); // never leave a partial export looking whole
+    })?;
+    println!("{out}: {} tags, {n} rows", tags.len());
+    Ok(())
+}
+
+/// A wide export file: `t`, then per tag its value (empty where Bad or outside its stored
+/// points) and quality (empty outside them), as `<tag>` and `<tag>.q`.
+enum WideWriter {
+    Csv(std::io::BufWriter<File>),
+    Parquet(Box<ParquetWriter<File>>, Unit, Arc<Schema>),
+}
+
+impl WideWriter {
+    fn create(path: &str, unit: Unit, tags: &[String]) -> Result<WideWriter> {
+        let file = || File::create(path).map_err(|e| format!("{path}: {e}"));
+        if path.ends_with(".csv") {
+            let mut w = std::io::BufWriter::new(file()?);
+            write!(w, "t_{}", unit.name())?;
+            for tag in tags {
+                let q = format!("{tag}.q");
+                write!(w, ",{},{}", csv_field(tag), csv_field(&q))?;
+            }
+            writeln!(w)?;
+            Ok(WideWriter::Csv(w))
+        } else if path.ends_with(".parquet") {
+            let t = time_column(&[], unit)?;
+            let meta = HashMap::from([(UNIT_KEY.to_string(), unit.name().to_string())]);
+            let mut fields =
+                vec![Field::new("t", t.data_type().clone(), false).with_metadata(meta)];
+            for tag in tags {
+                fields.push(Field::new(tag, DataType::Float64, true));
+                fields.push(Field::new(format!("{tag}.q"), DataType::UInt32, true));
+            }
+            let schema = Arc::new(Schema::new(fields));
+            let w = ParquetWriter::new(file()?, schema.clone())?;
+            Ok(WideWriter::Parquet(Box::new(w), unit, schema))
+        } else {
+            Err(format!("{path}: the name must end in .csv or .parquet").into())
+        }
+    }
+
+    fn write(&mut self, times: &[i64], columns: &[Vec<Option<Reading>>]) -> Result<()> {
+        match self {
+            WideWriter::Csv(w) => {
+                for (i, t) in times.iter().enumerate() {
+                    write!(w, "{t}")?;
+                    for column in columns {
+                        match column[i] {
+                            // `{:?}` gives the shortest text that parses back to the same f64.
+                            Some((Some(v), q)) => write!(w, ",{v:?},{q}")?,
+                            Some((None, q)) => write!(w, ",,{q}")?,
+                            None => write!(w, ",,")?,
+                        }
+                    }
+                    writeln!(w)?;
+                }
+                Ok(())
+            }
+            WideWriter::Parquet(w, unit, schema) => {
+                let mut arrays = vec![time_column(times, *unit)?];
+                for column in columns {
+                    let v = column.iter().map(|x| x.and_then(|x| x.0));
+                    let q = column.iter().map(|x| x.map(|x| x.1));
+                    arrays.push(Arc::new(Float64Array::from_iter(v)));
+                    arrays.push(Arc::new(UInt32Array::from_iter(q)));
+                }
+                w.write(&RecordBatch::try_new(schema.clone(), arrays)?)
+            }
+        }
+    }
+
+    fn finish(self) -> Result<()> {
+        match self {
+            WideWriter::Csv(mut w) => w.flush()?,
+            WideWriter::Parquet(w, _, _) => drop(w.finish()?),
+        }
+        Ok(())
+    }
 }
 
 /// The export file, written as it goes, with times in a unit it names.
@@ -1289,25 +1453,8 @@ impl Writer {
 /// `t`'s metadata (see [`UNIT_KEY`]).
 fn rows(tag: &str, points: &[(Point, Quality)], unit: Unit) -> Result<RecordBatch> {
     let n = points.len();
-    let t = points.iter().map(|p| p.0.0);
-    let t: Arc<dyn Array> = match unit {
-        Unit::Seconds => {
-            let ms = (points.iter())
-                .map(|p| (p.0.0.checked_mul(1000)).ok_or(p.0.0))
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(|t| format!("{tag}: time {t} s does not fit a millisecond timestamp"))?;
-            Arc::new(TimestampMillisecondArray::from(ms).with_timezone(UTC))
-        }
-        Unit::Milliseconds => {
-            Arc::new(TimestampMillisecondArray::from_iter_values(t).with_timezone(UTC))
-        }
-        Unit::Microseconds => {
-            Arc::new(TimestampMicrosecondArray::from_iter_values(t).with_timezone(UTC))
-        }
-        Unit::Nanoseconds => {
-            Arc::new(TimestampNanosecondArray::from_iter_values(t).with_timezone(UTC))
-        }
-    };
+    let times: Vec<i64> = points.iter().map(|p| p.0.0).collect();
+    let t = time_column(&times, unit).map_err(|e| format!("{tag}: {e}"))?;
     let unit = HashMap::from([(UNIT_KEY.to_string(), unit.name().to_string())]);
     let schema = Schema::new(vec![
         Field::new("tag", DataType::Utf8, false),
@@ -1324,6 +1471,28 @@ fn rows(tag: &str, points: &[(Point, Quality)], unit: Unit) -> Result<RecordBatc
             Arc::new(UInt32Array::from_iter_values(points.iter().map(|p| p.1))),
         ],
     )?)
+}
+
+/// Times in `unit` as an export's `t` column (see [`rows`]).
+fn time_column(times: &[i64], unit: Unit) -> Result<Arc<dyn Array>> {
+    let t = times.iter().copied();
+    Ok(match unit {
+        Unit::Seconds => {
+            let ms = (t.map(|t| t.checked_mul(1000).ok_or(t)))
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|t| format!("time {t} s does not fit a millisecond timestamp"))?;
+            Arc::new(TimestampMillisecondArray::from(ms).with_timezone(UTC))
+        }
+        Unit::Milliseconds => {
+            Arc::new(TimestampMillisecondArray::from_iter_values(t).with_timezone(UTC))
+        }
+        Unit::Microseconds => {
+            Arc::new(TimestampMicrosecondArray::from_iter_values(t).with_timezone(UTC))
+        }
+        Unit::Nanoseconds => {
+            Arc::new(TimestampNanosecondArray::from_iter_values(t).with_timezone(UTC))
+        }
+    })
 }
 
 /// A CSV line's first field, unquoted (see [`csv_field`]), and the rest of the line after its
@@ -1406,6 +1575,49 @@ impl Source {
             match next {
                 Some(t) => start = t,
                 None => return Ok(()),
+            }
+        }
+    }
+
+    /// `tags` at `start`, `start + interval`, ... up to `end`, a column per tag, as
+    /// `GET /wide` answers: from a server, one request; from a directory, the same query
+    /// ([`query::wide`]).
+    fn wide(
+        &self,
+        tags: &[String],
+        start: i64,
+        end: i64,
+        interval: i64,
+    ) -> Result<Vec<Vec<Option<Reading>>>> {
+        match self {
+            Source::Server(server) => {
+                let mut path = format!("/wide?start={start}&end={end}&interval={interval}");
+                for tag in tags {
+                    path.push_str(&format!("&tag={}", http::encode(tag)));
+                }
+                let rows: Vec<serde_json::Map<String, serde_json::Value>> =
+                    serde_json::from_slice(&server.send("GET", &path, b"")?)?;
+                let cell = |row: &serde_json::Map<_, serde_json::Value>, tag: &String| {
+                    let q = row.get(&format!("{tag}.q"))?.as_u64()? as Quality;
+                    Some((row.get(tag).and_then(|v| v.as_f64()), q))
+                };
+                Ok(tags
+                    .iter()
+                    .map(|tag| rows.iter().map(|row| cell(row, tag)).collect())
+                    .collect())
+            }
+            Source::Dir(d) => {
+                let codecs = tags
+                    .iter()
+                    .map(|tag| {
+                        let s = d
+                            .catalog
+                            .get(tag)
+                            .ok_or_else(|| format!("no tag {tag:?}"))?;
+                        Ok((tag.as_str(), s.codec))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                query::wide(&d.archive, &d.snapshot, &codecs, start, end, interval)
             }
         }
     }

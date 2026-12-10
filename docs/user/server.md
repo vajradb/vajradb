@@ -60,7 +60,7 @@ On a loopback address (`127.0.0.1`, the default, or `[::1]`), the server answers
 
 | Role | May |
 |---|---|
-| `read` | Query: `GET /tags`, `/browse`, `/server`, `/metrics`, `/snapshot`, `/recorded`, `/interpolated`, `/plot`, `/time-weighted`, `/stats`, [`/subscribe`](#subscribing-to-new-readings), [SQL](sql.md) and [MCP](mcp.md) (`/mcp`) |
+| `read` | Query: `GET /tags`, `/browse`, `/server`, `/metrics`, `/snapshot`, `/recorded`, `/interpolated`, `/plot`, `/time-weighted`, `/stats`, `/wide`, [`/subscribe`](#subscribing-to-new-readings), [SQL](sql.md) and [MCP](mcp.md) (`/mcp`) |
 | `write` | What `read` may, and write readings (all tags, or [those starting with a prefix](#1-make-tokens)): `POST /points` and MCP's `write_readings`. For connectors and importers |
 | `admin` | What `write` may, and change and delete tags (their metadata too): `PUT /tags`, `DELETE /tags`, `POST /purge` and MCP's `define_tag`, `delete_tag` and `purge` |
 
@@ -242,6 +242,7 @@ Every query takes the tag as `tag`, URL-encoded (`/` is `%2F`), and a time range
 | `GET /interpolated` | `tag`, `start`, `end`, `interval` | The value at `start`, `start + interval`, ... up to `end` |
 | `GET /plot` | `tag`, `start`, `end`, `intervals` or `interval` | The range cut into `intervals` parts (one per pixel, say), or into parts at most `interval` wide; per part, the first and last point and the points with the smallest and largest value |
 | `GET /time-weighted` | `tag`, `start`, `end` | `average`, `integral` (value × time unit) and `duration`: the time covered |
+| `GET /wide` | `tag` (repeated), `start`, `end`, `interval`, optional `format` | Several tags on one grid: a row per time, each tag's value and quality ([below](#wide-tables)) |
 | `GET /stats` | `tag`, `start`, `end`, optional `interval` | Statistics of the range, or of each interval `interval` wide: averages, minimum and maximum with their times, count, range, standard deviation and the percentage Good ([below](#statistics-per-interval)) |
 
 ```sh
@@ -259,7 +260,7 @@ curl 'localhost:8650/plot?tag=plant%2Farea1%2FTI-101&tag=plant%2Farea1%2FTI-102&
 # {"plant/area1/TI-101": [{"t": 1000, "v": 21.37, "q": 0}, ...], "plant/area1/TI-102": [...]}
 ```
 
-A tag given twice is refused with `400`, and a tag not in the catalog with `404`, for the whole query. The bounds below count all the tags together: `/interpolated`'s values and `/plot`'s and `/stats`' intervals are summed over the tags, and `/recorded`'s `limit` times the number of tags is at most 1,000,000.
+A tag given twice is refused with `400`, and a tag not in the catalog with `404`, for the whole query. The bounds below count all the tags together: `/interpolated`'s and `/wide`'s values and `/plot`'s and `/stats`' intervals are summed over the tags, and `/recorded`'s `limit` times the number of tags is at most 1,000,000.
 
 How values are read:
 
@@ -294,6 +295,17 @@ Each row is one interval, `t` to `t_end`, and two kinds of statistic, which diff
 - **Time-weighted, over the line read between stored points** (interpolated, or held for a `deadband` tag, as `/interpolated` reads it), from `t` to `t_end`. `time_average` is `/time-weighted`'s average over the interval: Bad stretches and time outside the stored points are left out. `percent_good` is the share of the interval, in percent, where the line's quality is Good: neither Uncertain nor Bad, and within the stored points.
 
 A statistic with nothing to cover is `null`: everything but `count` and `percent_good` in an interval without a stored point that is not Bad (`time_average` is `null` only if no time is covered), and `percent_good` in an interval of no width (`start` = `end`). The minimum and maximum are of stored points, so in an interval between two points the line's value at the interval's edges is not among them.
+
+### Wide tables
+
+Analysis and machine learning start from a table with one row per time and a column per tag. `/wide` gives it in one query: the tags (`tag` repeated, up to 100) at `start`, `start + interval`, ... up to `end`, each read exactly as `/interpolated` reads it (interpolated, or held for a `deadband` tag), at most 1,000,000 values (rows times tags). Each row has `t`, then per tag its value under the tag's name and its quality under the name with `.q`: the value is `null` where the quality is Bad, and both are `null` outside the tag's stored points.
+
+```sh
+curl 'localhost:8650/wide?tag=plant%2Farea1%2FTI-101&tag=plant%2Farea1%2FFQ-200&start=0&end=120000&interval=60000'
+# [{"t": 0, "plant/area1/TI-101": 21.4, "plant/area1/TI-101.q": 0, "plant/area1/FQ-200": null, "plant/area1/FQ-200.q": null}, ...]
+```
+
+With `format=csv` the answer is CSV (`text/csv`): a header `t,<tag>,<tag>.q,...` (a name holding a comma or quote quoted), then a line per time, a `null` left empty. Two columns may not share a name, so a tag named `t`, or `a` and `a.q` in one query, is refused with `400`. [`vajradb-cli export --wide`](cli.md#wide-tables) writes the same table to a CSV or Parquet file of any length.
 
 The same queries, and ordinary SQL on top of them, are available over [Arrow Flight SQL](sql.md), and to AI agents over [MCP](mcp.md). [Grafana](grafana.md) charts them over either.
 

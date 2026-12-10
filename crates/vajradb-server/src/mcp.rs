@@ -456,6 +456,29 @@ impl Historian {
                 },
             ),
             tool(
+                "wide",
+                format!(
+                    "Several tags on one time grid, one row per time, for analysis: at \
+                     `start`, `start + interval`, ... up to `end`, each tag interpolated (or \
+                     held, for a step tag) as `interpolated` reads it. Each row has `t`, then \
+                     per tag its value under the tag's name and its quality under the name \
+                     with `.q` (both null outside its stored points). At most `limit` rows \
+                     (default {DEFAULT_LIMIT}), and at most {MAX_LIMIT} values (rows × tags) \
+                     whatever the limit: if `next` is not null, more rows follow: call again \
+                     with `start` set to `next`. {times} {values}"
+                ),
+                schema(
+                    json!({
+                        "tags": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": api::MAX_TAGS},
+                        "start": time("Start, inclusive"),
+                        "end": time("End, inclusive"),
+                        "interval": {"type": "integer", "minimum": 1, "description": "Spacing, in the data directory's unit."},
+                        "limit": limit_arg,
+                    }),
+                    &["tags", "start", "end", "interval"],
+                ),
+            ),
+            tool(
                 "sql",
                 format!(
                     "Runs one read-only SQL query (DataFusion's dialect). Tables: `tags` (tag, \
@@ -463,7 +486,8 @@ impl Historian {
                      null where unset) and `snapshot` (tag, t, value, quality); \
                      table functions `recorded(tag, start, end)`, `interpolated(tag, start, \
                      end, interval)`, `plot(tag, start, end, intervals)` (or an interval, a width, last), \
-                     `time_weighted(tag, start, end)` and `stats(tag, start, end[, interval])`, whose `t` columns are UTC timestamps \
+                     `time_weighted(tag, start, end)`, `stats(tag, start, end[, interval])` and `wide(start, \
+                     end, interval, tag, ...)` (columns `t`, then `\"<tag>\"` and `\"<tag>.q\"`), whose `t` columns are UTC timestamps \
                      and which take whole numbers in the unit or timestamps (TIMESTAMP \
                      '2026-01-31T08:00:00Z'). Answers `rows` (objects) and `truncated`, true \
                      if there were more than `limit` rows (default {DEFAULT_LIMIT}, at most \
@@ -588,6 +612,43 @@ impl Historian {
                 let name = name.to_string();
                 tokio::task::spawn_blocking(move || {
                     range(&db, &name, &a, start, end, limit).map_err(|e| e.1)
+                })
+                .await
+                .map_err(|e| e.to_string())?
+            }
+            "wide" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Args {
+                    tags: Vec<String>,
+                    start: Value,
+                    end: Value,
+                    interval: i64,
+                    limit: Option<usize>,
+                }
+                let a: Args = parse(args)?;
+                let start = time(&a.start, unit, Round::Up)?;
+                let end = time(&a.end, unit, Round::Down)?;
+                let limit = match a.limit {
+                    None => DEFAULT_LIMIT,
+                    Some(n @ 1..=MAX_LIMIT) => n,
+                    Some(_) => return Err(format!("limit must be from 1 to {MAX_LIMIT}")),
+                };
+                if a.interval <= 0 || end < start || a.tags.is_empty() {
+                    return Err("need a positive interval, start <= end and a tag".into());
+                }
+                // A page of rows, values bounded whatever the limit; its last time, and the
+                // next page's first if the range goes on.
+                let rows = limit.min(MAX_LIMIT / a.tags.len().max(1)).max(1);
+                let (s, i) = (start as i128, a.interval as i128);
+                let steps = ((end as i128 - s) / i).min(rows as i128 - 1);
+                let last = (s + steps * i) as i64;
+                let next = last.checked_add(a.interval).filter(|&n| n <= end);
+                tokio::task::spawn_blocking(move || {
+                    let most = MAX_LIMIT as i64;
+                    let wide = api::wide_of(&db, &a.tags, start, last, a.interval, most);
+                    wide.map(|w| json!({"rows": w.rows(), "next": next}))
+                        .map_err(|e| e.1)
                 })
                 .await
                 .map_err(|e| e.to_string())?

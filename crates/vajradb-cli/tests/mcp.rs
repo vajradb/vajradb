@@ -155,7 +155,7 @@ fn the_relay_serves_the_servers_tools_on_stdio() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names.len(), 13, "{tools}");
+    assert_eq!(names.len(), 14, "{tools}");
     assert!(names.contains(&"write_readings") && !names.contains(&"define_tag"));
 
     let call = |relay: &mut Relay, id, name: &str, arguments: Value| {

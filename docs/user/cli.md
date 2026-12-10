@@ -60,7 +60,7 @@ vajradb-server --dir data
 
 ## export
 
-Writes every tag's readings, or one tag's with `--tag`, from a running server, or with `--dir DIR` from a stopped data directory, to one file of plain rows:
+Writes every tag's readings, or the tags given with `--tag` (repeated for several), from a running server, or with `--dir DIR` from a stopped data directory, to one file of plain rows:
 
 ```sh
 vajradb-cli export everything.parquet
@@ -80,6 +80,23 @@ The file's extension picks the format: `.parquet` (zstd-compressed) or `.csv` (w
 Any tool that reads Parquet or CSV can then use the data without knowing the archive's encoding (see [Data on disk](data-on-disk.md)). With `--dir` it reads the directory as the server would, so the file is the same either way; it refuses a directory a running server holds, so export through that server instead.
 
 Export reads each tag in pages of about 100,000 points (`--page N` to change it) and writes each page to the file as it goes, so a long history needs memory for a page, not for the whole export. From a server, a page is one `GET /recorded` answer with that many points as its `limit` (at most 1,000,000), the next one starting where the server says; from a stopped directory (`--dir`), the same query is read from the directory, opening only the archive files the page's time range needs. Either way, however the tag's density changes, no page holds more than that many points. Readings written to a running server during an export are in the file if their page is read after they arrive. If the export fails, the partial file is removed.
+
+### Wide tables
+
+With `--wide INTERVAL`, export writes one row per time instead, for analysis and machine learning: from `--start` to `--end` every `INTERVAL` (all three whole numbers in the server's or directory's [time unit](server.md#time-unit)), the time, then for each tag its value and its quality, each tag read as [`GET /wide`](server.md#wide-tables) reads it (interpolated, or held for a `deadband` tag). Up to 100 tags, named with `--tag` (every tag if there are no more than 100):
+
+```sh
+vajradb-cli export --wide 60000 --start 1767225600000 --end 1767312000000 \
+    --tag plant/area1/TI-101 --tag plant/area1/FQ-200 day.parquet
+```
+
+| Column | Type | |
+|---|---|---|
+| `t` (CSV: `t_ms` and the like) | timestamp in the directory's unit, UTC, as above | The time |
+| `<tag>` | 64-bit float, empty (null) where Bad or outside the tag's stored points | The tag's value |
+| `<tag>.q` | 32-bit unsigned integer, empty (null) outside the tag's stored points | Its [quality code](quality.md) |
+
+A Bad value is empty, so training data never takes a Bad reading's stored 0 for a measurement; its quality says why. Two columns may not share a name (a tag `t`, or tags `a` and `a.q` together). The file is written a page of about `--page` values (rows times tags) at a time, each page one `GET /wide` request or, with `--dir`, the same query read from the stopped directory, so both give the same file. Wide files are for analysis; `import` does not read them.
 
 ## metadata
 

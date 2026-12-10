@@ -77,6 +77,7 @@ pub fn router(db: Arc<Db>, local: bool) -> Router {
         .route("/plot", get(plot))
         .route("/time-weighted", get(time_weighted))
         .route("/stats", get(stats))
+        .route("/wide", get(wide))
         .route("/server", get(server))
         .route("/purge", post(purge))
         .route("/metrics", get(crate::metrics::metrics))
@@ -655,6 +656,8 @@ struct RangeQuery {
     limit: Option<i64>,
     /// `bad=null`: a Bad stored point's value as null.
     null_bad: bool,
+    /// `format=csv`, rather than `json`, the default.
+    csv: bool,
 }
 
 /// A time as a whole number in `unit`: a whole number as it is, or an RFC 3339 timestamp
@@ -703,6 +706,13 @@ impl RangeQuery {
                 "intervals" => q.intervals = number(&value)?,
                 "limit" => q.limit = number(&value)?,
                 "bad" => q.null_bad = null_bad(Some(&value))?,
+                "format" => {
+                    q.csv = match value.as_str() {
+                        "json" => false,
+                        "csv" => true,
+                        _ => return Err(bad_request("format must be json or csv")),
+                    }
+                }
                 _ => {}
             }
         }
@@ -1018,6 +1028,151 @@ async fn stats(State(db): State<Arc<Db>>, Query(pairs): Pairs) -> Answer<Respons
         let (start, end) = q.times(db)?;
         stats_intervals(start, end, q.interval, q.tags.len()).map_err(bad_request)?;
         per_tag(&q.tags, |tag| stats_of(db, tag, start, end, q.interval))
+    })
+    .await
+}
+
+/// Many tags on one grid ([`query::wide`]): `times`, and for each of `tags`, its column of
+/// values there.
+pub(crate) struct Wide {
+    pub(crate) times: Vec<i64>,
+    pub(crate) tags: Vec<String>,
+    pub(crate) columns: Vec<Vec<Option<query::Reading>>>,
+}
+
+/// [`query::wide`] of `tags` (each with its codec), checked: 400 unless `interval` is
+/// positive, `start <= end`, the rows times the tags are at most `most`, there are at most
+/// [`MAX_TAGS`] tags and no two of the columns (`t`, each tag, each tag's `.q`) share a name;
+/// 404 for a tag not in the catalog.
+pub(crate) fn wide_of(
+    db: &Db,
+    tags: &[String],
+    start: i64,
+    end: i64,
+    interval: i64,
+    most: i64,
+) -> Answer<Wide> {
+    if interval <= 0 {
+        return Err(bad_request("interval must be a positive number"));
+    }
+    let rows = (end as i128 - start as i128) / interval as i128 + 1;
+    if end < start || rows * tags.len() as i128 > most as i128 {
+        return Err(bad_request(format!(
+            "need start <= end and at most {most} values, all tags together"
+        )));
+    }
+    if tags.is_empty() || tags.len() > MAX_TAGS {
+        return Err(bad_request(format!("give 1 to {MAX_TAGS} tags")));
+    }
+    let mut names = std::collections::HashSet::from(["t".to_string()]);
+    for tag in tags {
+        for name in [tag.clone(), format!("{tag}.q")] {
+            if !names.insert(name.clone()) {
+                return Err(bad_request(format!("two columns would be named {name:?}")));
+            }
+        }
+    }
+    let codecs = {
+        let catalog = db.catalog.read().unwrap();
+        let mut codecs = Vec::new();
+        for tag in tags {
+            let s = catalog.get(tag);
+            let s = s.ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("no tag {tag:?}")))?;
+            codecs.push((tag.as_str(), s.codec));
+        }
+        codecs
+    };
+    let store = db.store.lock().unwrap();
+    let columns = query::wide(
+        &store.archive,
+        &store.snapshot,
+        &codecs,
+        start,
+        end,
+        interval,
+    )
+    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    drop(store);
+    Ok(Wide {
+        times: (start..=end).step_by(interval as usize).collect(),
+        tags: tags.to_vec(),
+        columns,
+    })
+}
+
+impl Wide {
+    /// One object per time: `t`, each tag's value (null where Bad or outside its stored
+    /// points) and its quality as `<tag>.q` (null outside its stored points).
+    pub(crate) fn rows(&self) -> Vec<serde_json::Map<String, serde_json::Value>> {
+        (self.times.iter().enumerate())
+            .map(|(i, &t)| {
+                let mut row = serde_json::Map::new();
+                row.insert("t".into(), t.into());
+                for (tag, column) in self.tags.iter().zip(&self.columns) {
+                    let (v, q) = column[i].map_or((None, None), |(v, q)| (v, Some(q)));
+                    row.insert(tag.clone(), v.into());
+                    row.insert(format!("{tag}.q"), q.into());
+                }
+                row
+            })
+            .collect()
+    }
+
+    /// The same as CSV: a header `t,<tag>,<tag>.q,...` (a name quoted where it holds a
+    /// comma, quote or line break), then a line per time, a missing value or quality empty.
+    pub(crate) fn csv(&self) -> String {
+        use std::fmt::Write;
+        let mut out = String::from("t");
+        for tag in &self.tags {
+            let _ = write!(
+                out,
+                ",{},{}",
+                csv_field(tag),
+                csv_field(&format!("{tag}.q"))
+            );
+        }
+        out.push('\n');
+        for (i, t) in self.times.iter().enumerate() {
+            let _ = write!(out, "{t}");
+            for column in &self.columns {
+                match column[i] {
+                    // `{:?}` gives the shortest text that parses back to the same f64.
+                    Some((Some(v), q)) => write!(out, ",{v:?},{q}"),
+                    Some((None, q)) => write!(out, ",,{q}"),
+                    None => write!(out, ",,"),
+                }
+                .expect("a String takes any text");
+            }
+            out.push('\n');
+        }
+        out
+    }
+}
+
+/// `s` as a CSV field: quoted, with quotes doubled, if it holds a comma, quote or line break.
+fn csv_field(s: &str) -> String {
+    if s.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
+/// Many tags interpolated onto one grid, as JSON rows or CSV (`format=csv`).
+async fn wide(State(db): State<Arc<Db>>, Query(pairs): Pairs) -> Answer<Response> {
+    let q = RangeQuery::parse(pairs)?;
+    let interval = q
+        .interval
+        .ok_or_else(|| bad_request("interval must be a positive number"))?;
+    blocking(db, move |db| {
+        let (start, end) = q.times(db)?;
+        let wide = wide_of(db, &q.tags, start, end, interval, MAX_VALUES)?;
+        Ok(if q.csv {
+            let csv = [(axum::http::header::CONTENT_TYPE, "text/csv; charset=utf-8")];
+            (csv, wide.csv()).into_response()
+        } else {
+            Json(wide.rows()).into_response()
+        })
     })
     .await
 }

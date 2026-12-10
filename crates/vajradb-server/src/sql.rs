@@ -169,6 +169,7 @@ impl Sql {
             Kind::Plot,
             Kind::TimeWeighted,
             Kind::Stats,
+            Kind::Wide,
         ] {
             let fun = Function {
                 db: self.db.clone(),
@@ -738,6 +739,7 @@ enum Kind {
     Plot,
     TimeWeighted,
     Stats,
+    Wide,
 }
 
 impl Kind {
@@ -748,6 +750,7 @@ impl Kind {
             Kind::Plot => "plot",
             Kind::TimeWeighted => "time_weighted",
             Kind::Stats => "stats",
+            Kind::Wide => "wide",
         }
     }
 
@@ -758,6 +761,7 @@ impl Kind {
             Kind::Interpolated => "start, end, interval",
             Kind::Plot => "start, end, intervals or interval",
             Kind::Stats => "start, end[, interval]",
+            Kind::Wide => "start, end, interval, tag, ...",
         }
     }
 }
@@ -780,6 +784,9 @@ impl TableFunctionImpl for Function {
         let kind = self.kind;
         let usage = || format!("{}(tag, {})", kind.name(), kind.arguments());
         let args = args.exprs();
+        if let Kind::Wide = kind {
+            return self.wide(args);
+        }
         let numbers = kind.arguments().split(", ").count();
         // `stats`' interval is optional.
         let optional = matches!(kind, Kind::Stats) && args.len() == numbers;
@@ -827,6 +834,52 @@ impl TableFunctionImpl for Function {
         let table =
             tokio::task::block_in_place(move || query(&db, kind, unit, &tag, start, end, x))?;
         Ok(Arc::new(table))
+    }
+}
+
+impl Function {
+    /// `wide(start, end, interval, tag, ...)`: [`api::wide_of`] as a table, `t`, then each
+    /// tag's value (null where Bad) and quality, named `<tag>` and `<tag>.q`.
+    fn wide(&self, args: &[Expr]) -> Result<Arc<dyn TableProvider>> {
+        let usage = "expected wide(start, end, interval, tag, ...)";
+        let (unit, mut n) = (self.unit, [0i64; 3]);
+        if args.len() < 4 {
+            return plan_err!("{usage}");
+        }
+        for (i, e) in args[..3].iter().enumerate() {
+            let x = match e {
+                Expr::Literal(v, _) => whole(v, unit, [Round::Up, Round::Down, Round::Exact][i])?,
+                _ => None,
+            };
+            n[i] = x.ok_or_else(|| plan_datafusion_err!("{usage}: whole numbers or timestamps"))?;
+        }
+        let mut tags = Vec::new();
+        for e in &args[3..] {
+            match e {
+                Expr::Literal(ScalarValue::Utf8(Some(s)) | ScalarValue::LargeUtf8(Some(s)), _)
+                | Expr::Literal(ScalarValue::Utf8View(Some(s)), _) => tags.push(s.clone()),
+                _ => return plan_err!("{usage}: the tags must be strings"),
+            }
+        }
+        let [start, end, interval] = n;
+        let db = self.db.clone();
+        let wide = tokio::task::block_in_place(move || {
+            api::wide_of(&db, &tags, start, end, interval, MAX_VALUES)
+        })
+        .map_err(|e| DataFusionError::Plan(e.1))?;
+        let mut fields = vec![Field::new("t", time_type(unit), false)];
+        let mut columns = vec![times(unit, wide.times.iter().copied())];
+        for (tag, column) in wide.tags.iter().zip(&wide.columns) {
+            fields.push(Field::new(tag, DataType::Float64, true));
+            fields.push(Field::new(format!("{tag}.q"), DataType::Int64, true));
+            columns.push(Arc::new(Float64Array::from_iter(
+                column.iter().map(|x| x.and_then(|x| x.0)),
+            )));
+            columns.push(Arc::new(Int64Array::from_iter(
+                column.iter().map(|x| x.map(|x| i64::from(x.1))),
+            )));
+        }
+        Ok(Arc::new(table(Schema::new(fields), columns)?))
     }
 }
 
@@ -910,6 +963,7 @@ fn query(
                 ],
             )
         }
+        Kind::Wide => unreachable!("wide is answered by Function::wide"),
         Kind::TimeWeighted => {
             let (integral, duration) =
                 api::time_weighted_of(db, tag, start, end).map_err(|e| fail(e.1))?;

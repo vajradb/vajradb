@@ -237,6 +237,7 @@ fn mcp_answers_as_the_http_api() {
             "plot",
             "time_weighted",
             "stats",
+            "wide",
             "sql"
         ]
     );
@@ -399,6 +400,25 @@ fn mcp_answers_as_the_http_api() {
         assert_eq!(hourly["rows"], want);
         assert_eq!(want.as_array().unwrap().len(), 12);
     }
+
+    // Every tag on one grid, as HTTP's /wide, in pages.
+    let tags = ["exact", "door"];
+    let mut q: String = tags.iter().map(|t| format!("tag={t}&")).collect();
+    q += "start=0&end=1199&interval=10";
+    let want = get(&base, &format!("/wide?{q}"));
+    let mut rows = vec![];
+    let mut start = json!(0);
+    while !start.is_null() {
+        let page = call(
+            &base,
+            "wide",
+            json!({"tags": tags, "start": start, "end": 1199, "interval": 10, "limit": 50}),
+        );
+        rows.extend(page["rows"].as_array().unwrap().iter().cloned());
+        start = page["next"].clone();
+    }
+    assert_eq!(json!(rows), want);
+    assert_eq!(rows.len(), 120);
 
     // Times as RFC 3339 timestamps, a start finer than the unit rounding up.
     let by_number = call(
@@ -791,7 +811,7 @@ fn mcp_tools_follow_the_token_role() {
 
     // Each role sees the tools it may call, and is refused the ones above it.
     let read = names(&rpc(&base, Some(READ), "tools/list", json!({})));
-    assert_eq!(read.len(), 12);
+    assert_eq!(read.len(), 13);
     for n in ["browse", "find_tags", "describe_tag"] {
         assert!(read.iter().any(|r| r == n), "{n}");
     }
@@ -803,7 +823,7 @@ fn mcp_tools_follow_the_token_role() {
     );
     let write = names(&rpc(&base, Some(WRITE), "tools/list", json!({})));
     assert_eq!(write[0], "write_readings");
-    assert_eq!(write.len(), 13);
+    assert_eq!(write.len(), 14);
     assert_eq!(
         names(&rpc(&base, Some(ADMIN), "tools/list", json!({})))[..4],
         ["purge", "delete_tag", "define_tag", "write_readings"]

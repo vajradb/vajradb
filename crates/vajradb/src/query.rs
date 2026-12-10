@@ -481,6 +481,32 @@ pub fn plot(
     Ok(series.plot(start, end, intervals))
 }
 
+/// Many tags on one grid: each of `tags`, read with its codec, at `start`, `start + interval`,
+/// ... up to `end`, exactly as [`Series::interpolated`] reads it (interpolated, or held for a
+/// step tag; `None` outside the tag's stored points). One column per tag, in the order given.
+///
+/// # Panics
+/// If `interval` is not positive.
+pub fn wide(
+    archive: &Archive,
+    snapshot: &Snapshot,
+    tags: &[(&str, Codec)],
+    start: i64,
+    end: i64,
+    interval: i64,
+) -> Result<Vec<Vec<Option<Reading>>>> {
+    assert!(interval > 0, "interval must be positive");
+    tags.iter()
+        .map(|&(tag, codec)| {
+            let s = Series::of(archive, snapshot, tag, codec, start, end)?;
+            Ok(s.interpolated(start, end, interval)
+                .into_iter()
+                .map(|x| x.1)
+                .collect())
+        })
+        .collect()
+}
+
 /// [`Series::time_weighted`] of `tag`'s history from `start` to `end` ([`Series::of`]),
 /// with each archive block that lies wholly inside the range and that no late point comes
 /// within one time unit of taken from its summary's integral rather than read. The duration
