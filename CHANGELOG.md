@@ -7,6 +7,8 @@ Every notable change to VajraDB is listed here. The format follows [Keep a Chang
 ### Added
 
 - **Discovery rules for OPC UA browse**: `vajradb-opcua browse --rules FILE` chooses the variables that become tags and names them, a rule per line (`include` or `exclude`; by browse path or name glob, by the type definition of the variable or an object above it, by data type; a tag template from the browse path), and `--known nodes.tsv` lists only the variables the node list does not have yet, so a scheduled run writes newly found nodes to a file for review, never to the node list (docs/user/opcua.md, Discovery rules).
+- **The web page follows new readings as they are written**: the current value and a trend that ends now are fed by `GET /subscribe` instead of a refresh every 5 seconds, which remains the fallback while the subscription is down (docs/user/web.md, Trend).
+- **The web page's trend in its link, an axis per tag, sub-second From and To**: the page's address holds the trend's tags and its range and opens them; choosing a tag in the legend shows its value axis; **From** and **To** are text, a local time with a fraction of the second down to the directory's unit, kept exact (docs/user/web.md).
 
 ### Changed
 
@@ -19,7 +21,6 @@ A release candidate for 0.3.0, and the first run of the release workflow that pu
 ### Added
 
 - **A Python client**, `pip install vajradb`: the historian queries (several tags per call, `recorded` without the 1,000,000-value bound) and SQL over Flight SQL as Arrow tables (to pandas or Polars), times as timestamps in the directory's unit; writing readings from lists of dicts or tables, defining tags; tokens and TLS. Released with the server, the same version (docs/user/python.md).
-- **The web page's trend in its link, an axis per tag, sub-second From and To**: the page's address holds the trend's tags and its range and opens them; choosing a tag in the legend shows its value axis; **From** and **To** are text, a local time with a fraction of the second down to the directory's unit, kept exact (docs/user/web.md).
 - **A suggested error bound from the data**: `vajradb-cli suggest` estimates each tag's noise floor from its readings (CSV files, or a server's lossless tags through `/recorded`) and proposes `dev` (three times the noise's standard deviation, rounded up to 1, 2 or 5) and `step`, with `bench`'s compression at them; `--out` writes them as `PUT /tags` lines to review and load (docs/user/cli.md, suggest; docs/user/tags.md, The error bound).
 
 ### Changed

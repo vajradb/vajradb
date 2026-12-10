@@ -1,6 +1,9 @@
 //! The web page: its files are served at `/` and `/ui/` without a token, with their content
 //! types, and the API requests its JavaScript makes answer as it expects, without tokens and
-//! with a read-only one. A browser does not run here; docs/user/web.md says what the page does.
+//! with a read-only one, and the subscription it opens delivers a new reading as it reads
+//! it. A browser does not run here; docs/user/web.md says what the page does.
+
+use std::io::{BufRead, BufReader};
 
 use serde_json::Value;
 use vajradb::catalog::Unit;
@@ -272,6 +275,51 @@ fn requests_answer(base: &str, token: Option<&str>, unit: &str, t0: i64) {
     assert_eq!(times, (t0..t0 + 10).collect::<Vec<_>>());
 }
 
+/// Opens the subscription the script opens for a trend of both tags, as it opens it, writes a
+/// reading and checks it arrives as a `reading` event with its time exact in the data.
+fn subscription_answers(base: &str, token: Option<&str>, admin: Option<&str>, t0: i64) {
+    let script = include_str!("../src/page/app.js");
+    assert!(
+        script.contains("\"subscribe?\""),
+        "app.js does not subscribe"
+    );
+    assert!(script.contains("\"tag=\" + enc(t)"));
+    let mut r = agent().get(format!(
+        "{base}/subscribe?tag=plant%2Farea1%2FTI-101&tag=zone%2FLT-102"
+    ));
+    if let Some(t) = token {
+        r = r.header("Authorization", format!("Bearer {t}"));
+    }
+    let answer = r.call().unwrap();
+    assert_eq!(answer.status().as_u16(), 200);
+    let mut events = BufReader::new(answer.into_body().into_reader());
+    let t = t0 + 20;
+    let reading = serde_json::json!([{"tag": TAG, "t": t, "v": 31.5, "q": 0}]);
+    send(base, "POST", "points", admin, reading);
+    // The script reads `event:` and `data:` lines up to a blank line.
+    let (mut event, mut data) = (String::new(), String::new());
+    loop {
+        let mut line = String::new();
+        assert!(events.read_line(&mut line).unwrap() > 0, "the stream ended");
+        let line = line.trim_end();
+        if let Some(e) = line.strip_prefix("event:") {
+            event = e.trim().into();
+        } else if let Some(d) = line.strip_prefix("data:") {
+            data = d.trim().into();
+        } else if line.is_empty() && !data.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(event, "reading");
+    assert!(data.contains(&format!("\"t\":{t}")), "{data}");
+    let r: Value = serde_json::from_str(&data).unwrap();
+    assert_eq!(
+        (r["tag"].as_str(), r["v"].as_f64()),
+        (Some(TAG), Some(31.5))
+    );
+    assert!(r.get("late").is_none(), "{data}");
+}
+
 #[test]
 fn page_without_tokens() {
     let tmp = std::env::temp_dir().join(format!("vajradb-page-open-{}", std::process::id()));
@@ -281,6 +329,7 @@ fn page_without_tokens() {
     let t0 = 1_765_190_400_000;
     fill(&base, None, t0);
     requests_answer(&base, None, "ms", t0);
+    subscription_answers(&base, None, None, t0);
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
@@ -307,5 +356,6 @@ fn page_with_a_read_token() {
     let t0 = 1_765_190_400_000_000_001;
     fill(&base, Some(ADMIN), t0);
     requests_answer(&base, Some(READ), "ns", t0);
+    subscription_answers(&base, Some(READ), Some(ADMIN), t0);
     let _ = std::fs::remove_dir_all(&tmp);
 }

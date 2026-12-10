@@ -38,7 +38,7 @@ const perSecond = () => (1000n * UNITS[unit][0]) / UNITS[unit][1];
 // next page of recorded values starts, the drag and the time under the cursor.
 const state = {
   tag: null, trend: [], series: [], range: null, back: [], next: null, drag: null, hover: null,
-  shown: 0, loads: 0, loading: false, axis: null,
+  shown: 0, loads: 0, loading: false, axis: null, dirty: false, live: null,
 };
 const MAX_TREND = 6;
 
@@ -52,9 +52,9 @@ class HttpError extends Error {
 }
 
 // GETs `path` (relative to the page) with the token, if there is one. A 401 asks for a token.
-async function api(path) {
+async function api(path, signal) {
   const headers = token ? { Authorization: "Bearer " + token } : {};
-  const r = await fetch(path, { headers });
+  const r = await fetch(path, { headers, signal });
   if (r.status === 401) {
     askToken(token ? "The server does not accept this token." : "This server needs a token.");
     throw new HttpError(401, "a token is needed");
@@ -282,6 +282,7 @@ function addToTrend(t) {
 function trendChanged() {
   legend();
   link();
+  subscribe();
   loadTrend().catch(fail);
 }
 
@@ -365,6 +366,7 @@ function show() {
   say("");
   legend();
   link();
+  subscribe();
   state.shown++;
   Promise.all([loadCurrent(), loadTrend(), loadRecorded(true)]).catch(fail);
 }
@@ -410,19 +412,82 @@ $("back").onclick = () => {
   show();
 };
 
-// Every few seconds while the page is shown: the current value, and a range that ends now
-// moved on to now. A trend still loading is left to finish.
+// New readings of the trend's tags, from `GET /subscribe` (read with fetch, which can send
+// the token as every request does): each moves the current value on, and a range that ends
+// now is read again with it, at most once a second, and otherwise once a pixel's time has
+// passed. Without a subscription (refused, or ended), the current value and a range that
+// ends now are read again every 5 seconds, and it is tried again.
 const REFRESH_MS = 5000;
+let since = 0; // when a subscription was last tried or lost, or the values last read
+
+function subscribe() {
+  const tags = state.trend.map((t) => t.tag);
+  const key = tags.join("\n");
+  if (state.live && state.live.key === key) return;
+  if (state.live) state.live.stop.abort();
+  const live = { key, stop: new AbortController(), on: false };
+  state.live = live;
+  since = Date.now();
+  listen(live, tags).catch((e) => {
+    if (e.name !== "AbortError" && !(e instanceof HttpError && e.status === 401)) console.warn(e);
+  }).finally(() => {
+    live.on = false;
+    since = Date.now();
+    if (state.live === live) state.live = null;
+  });
+}
+
+async function listen(live, tags) {
+  const r = await api("subscribe?" + tags.map((t) => "tag=" + enc(t)).join("&"), live.stop.signal);
+  live.on = true;
+  const reader = r.body.pipeThrough(new TextDecoderStream()).getReader();
+  let text = "";
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) return;
+    text += value;
+    let end;
+    while ((end = text.indexOf("\n\n")) >= 0) {
+      const lines = text.slice(0, end).split("\n");
+      text = text.slice(end + 2);
+      const field = (name) => lines.filter((l) => l.startsWith(name + ":")).map((l) => l.slice(name.length + 1).trim()).join("\n");
+      if (field("event") === "reading") received(field("data"));
+      else if (field("event") === "dropped") return;
+    }
+  }
+}
+
+// A reading event: the current value if it is the selected tag's and not late, and a mark
+// that the trend has new readings, if they fall in its range.
+function received(data) {
+  const r = JSON.parse(data);
+  const t = BigInt(data.match(/"t":(-?\d+)/)[1]); // exact, as `exact` reads times
+  if (state.tag && r.tag === state.tag.tag && !r.late) showCurrent(isBad(r.q) ? null : r.v, r.q, t);
+  const range = state.range;
+  if (range && (range.live || (t >= range.from && t <= range.to))) state.dirty = true;
+}
+
 setInterval(() => {
   if (!state.tag || document.hidden || state.drag) return;
-  loadCurrent().catch(fail);
-  const live = state.range.live;
-  if (!live || state.loading) return;
-  const to = nowUnit();
-  state.range = { from: to - live, to, live };
-  showInputs();
+  const on = !!(state.live && state.live.on);
+  if (!on) {
+    if (Date.now() - since < REFRESH_MS) return;
+    since = Date.now();
+    loadCurrent().catch(fail);
+    if (!state.live) subscribe();
+  }
+  const { live, from, to } = state.range;
+  const pixel = (to - from) / BigInt(Math.max(1, $("chart").clientWidth));
+  const due = on ? state.dirty || (live && nowUnit() - to > pixel) : !!live;
+  if (!due || state.loading) return;
+  state.dirty = false;
+  if (live) {
+    const now = nowUnit();
+    state.range = { from: now - live, to: now, live };
+    showInputs();
+  }
   loadTrend().catch(fail);
-}, REFRESH_MS);
+}, 1000);
 
 // --- The trend ------------------------------------------------------------------------------
 
