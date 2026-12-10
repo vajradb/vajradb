@@ -2,7 +2,8 @@
 //!
 //! The catalog lives in one text file, `catalog.tsv`, one tag per line: the tag, its codec,
 //! `dev`, `step` and `max_gap`, separated by tabs (a line without `max_gap`, as written before
-//! it existed, means 0), then, only for a tag with [`Metadata`], its description, its unit and
+//! it existed, means 0), then, only for a tag with [`Metadata`], its description, its unit,
+//! its `stale_after` if set (a whole number: the only column after the unit without `=`) and
 //! a column per label, `key=value`. A tag without metadata has the five columns 0.1 wrote, so a
 //! catalog without metadata is the same file it was. No field may hold a control character
 //! (tabs and line breaks are the separators), so nothing is escaped. The file is readable and
@@ -134,8 +135,9 @@ impl Settings {
     }
 }
 
-/// What a tag measures, for people and agents looking for it; it does not change how the tag
-/// is stored. Empty fields are unset.
+/// About a tag, for people, agents and monitoring: what it measures and how often it should
+/// update. It never changes how the tag is stored. Empty fields (and a `stale_after` of 0)
+/// are unset.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Metadata {
     pub description: String,
@@ -143,17 +145,33 @@ pub struct Metadata {
     pub unit: String,
     /// `key=value` labels, such as `area=1`.
     pub labels: BTreeMap<String, String>,
+    /// The longest the tag should go without a new current value, in the directory's time
+    /// unit: older than this, it is stale (see [`Metadata::is_stale`]). 0 means none.
+    pub stale_after: i64,
 }
 
 impl Metadata {
     /// Whether every field is unset.
     pub fn is_empty(&self) -> bool {
-        self.description.is_empty() && self.unit.is_empty() && self.labels.is_empty()
+        self.description.is_empty()
+            && self.unit.is_empty()
+            && self.labels.is_empty()
+            && self.stale_after == 0
     }
 
-    /// An error unless the catalog file can hold this: no control characters anywhere, and
-    /// label keys not empty and without `=`.
+    /// Whether a tag whose current value is at `last` (`None`: it has none) is stale at `now`
+    /// when it should update within `age`: it has no value, or its value is older than
+    /// `now - age`. Never panics.
+    pub fn is_stale(last: Option<i64>, now: i64, age: i64) -> bool {
+        last.is_none_or(|t| t < now.saturating_sub(age))
+    }
+
+    /// An error unless the catalog file can hold this: no control characters anywhere, label
+    /// keys not empty and without `=`, and `stale_after` at least 0.
     pub fn check(&self) -> Result<()> {
+        if self.stale_after < 0 {
+            return Err(format!("stale_after must be at least 0, not {}", self.stale_after).into());
+        }
         let control = |s: &str| s.chars().any(char::is_control);
         if control(&self.description) || control(&self.unit) {
             return Err("a description or unit may not hold control characters".into());
@@ -241,8 +259,8 @@ impl Catalog {
             }
             let bad = || {
                 format!(
-                    "{}:{}: expected tag, codec, dev, step[, max_gap[, description, unit, \
-                     key=value...]]",
+                    "{}:{}: expected tag, codec, dev, step[, max_gap[, description, unit[, \
+                     stale_after], key=value...]]",
                     path.display(),
                     i + 1
                 )
@@ -260,6 +278,14 @@ impl Catalog {
                 metadata.description = description.to_string();
                 if let [unit, labels @ ..] = rest {
                     metadata.unit = unit.to_string();
+                    let mut labels = labels;
+                    // A label always has `=`; `stale_after` never does.
+                    if let [after, rest @ ..] = labels
+                        && !after.contains('=')
+                    {
+                        metadata.stale_after = after.parse().map_err(|_| bad())?;
+                        labels = rest;
+                    }
                     for label in labels {
                         let (k, v) = label.split_once('=').ok_or_else(bad)?;
                         metadata.labels.insert(k.to_string(), v.to_string());
@@ -361,6 +387,9 @@ impl Catalog {
             text += &format!("{tag}\t{codec}\t{dev}\t{step}\t{gap}");
             if !m.is_empty() {
                 text += &format!("\t{}\t{}", m.description, m.unit);
+                if m.stale_after != 0 {
+                    text += &format!("\t{}", m.stale_after);
+                }
                 for (k, v) in &m.labels {
                     text += &format!("\t{k}={v}");
                 }
@@ -549,6 +578,7 @@ mod tests {
             labels: [("area", "1"), ("kind", "pump"), ("empty", "")]
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .into(),
+            ..Default::default()
         };
         // Metadata alone: the settings stay.
         c.define("plant/area1/pump3/flow", None, Some(m.clone()))
@@ -600,6 +630,57 @@ mod tests {
             );
         }
         assert_eq!(c.metadata("bare"), Some(&Metadata::default()));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn stale_after_is_metadata_kept_apart_from_labels() {
+        let dir = temp_dir("stale");
+        let mut c = Catalog::open(&dir).unwrap();
+        let s = Settings {
+            codec: Codec::Lossless,
+            dev: 0.0,
+            step: 0.0,
+            max_gap: 0,
+        };
+        let alone = Metadata {
+            stale_after: 60_000,
+            ..Default::default()
+        };
+        let labelled = Metadata {
+            stale_after: 5,
+            labels: [("12".to_string(), "x".to_string())].into(),
+            ..Default::default()
+        };
+        c.define("alone", Some(s), Some(alone.clone())).unwrap();
+        c.define("labelled", Some(s), Some(labelled.clone()))
+            .unwrap();
+        let bad = Metadata {
+            stale_after: -1,
+            ..Default::default()
+        };
+        assert!(c.define("alone", None, Some(bad)).is_err());
+        let text = fs::read_to_string(dir.join("catalog.tsv")).unwrap();
+        assert!(
+            text.contains("\nalone\tlossless\t0\t0\t0\t\t\t60000\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("\nlabelled\tlossless\t0\t0\t0\t\t\t5\t12=x\n"),
+            "{text}"
+        );
+        let c = Catalog::open(&dir).unwrap();
+        assert_eq!(c.metadata("alone"), Some(&alone));
+        assert_eq!(c.metadata("labelled"), Some(&labelled));
+        // Not a number where stale_after would be: refused with its line.
+        fs::write(dir.join("catalog.tsv"), "t\tlossless\t0\t0\t0\t\t\tsoon\n").unwrap();
+        let e = Catalog::open(&dir).err().unwrap().to_string();
+        assert!(e.contains("catalog.tsv:1:"), "{e}");
+        // Stale: no value, or a value older than now - age.
+        assert!(Metadata::is_stale(None, 100, 10));
+        assert!(Metadata::is_stale(Some(89), 100, 10));
+        assert!(!Metadata::is_stale(Some(90), 100, 10));
+        assert!(!Metadata::is_stale(Some(i64::MIN), i64::MIN, i64::MAX));
         fs::remove_dir_all(&dir).unwrap();
     }
 

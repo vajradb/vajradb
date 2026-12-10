@@ -675,6 +675,7 @@ b"}))
     );
     let mut want = by("plant/area1/pump3/flow");
     want["current"] = json!({"t": 5, "v": 12.5, "q": 0});
+    want["stale"] = Value::Null; // no stale_after
     assert_eq!(d, want);
     assert_eq!(
         call(&base, "describe_tag", json!({"tag": "other"}))["current"],
@@ -1038,5 +1039,132 @@ fn the_server_answers_with_one_worker_thread() {
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("--threads"));
+    std::fs::remove_dir_all(&tmp).unwrap();
+}
+
+/// Milliseconds since the Unix epoch, the server's unit here.
+fn now_ms() -> i64 {
+    let d = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    d.unwrap().as_millis() as i64
+}
+
+/// The stale tags' names and last times, as `GET /tags?…` or `find_tags` lists them.
+fn stale_of(found: &Value) -> Vec<(String, Value)> {
+    (found["tags"].as_array().unwrap().iter())
+        .map(|t| (t["tag"].as_str().unwrap().to_string(), t["last"].clone()))
+        .collect()
+}
+
+/// `vajradb_stale_tags` in a scrape.
+fn stale_metric(base: &str) -> f64 {
+    let text = http("GET", &format!("{base}/metrics"), "");
+    let line = text.lines().find(|l| l.starts_with("vajradb_stale_tags "));
+    line.unwrap().split(' ').nth(1).unwrap().parse().unwrap()
+}
+
+#[test]
+fn tags_go_stale_and_fresh_again() {
+    let tmp = std::env::temp_dir().join(format!("vajradb-mcp-stale-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let (server, base) = start(&tmp, &[]);
+    let put = |body: Value| status("PUT", &format!("{base}/tags"), &body.to_string());
+    // a: expected every 3 s, so a write is fresh however slow the machine; b: no stale_after; c and other/d: expected, never written.
+    let after = 3000;
+    for (tag, stale_after) in [
+        ("plant/a", Some(after)),
+        ("plant/b", None),
+        ("plant/c", Some(after)),
+        ("other/d", Some(after)),
+    ] {
+        let r = put(json!({"tag": tag, "codec": "lossless"}));
+        assert_eq!(r.0, 204, "{}", r.1);
+        if let Some(a) = stale_after {
+            // Metadata: settable alone, through MCP's define_tag too.
+            call(&base, "define_tag", json!({"tag": tag, "stale_after": a}));
+        }
+    }
+    let write = |tag: &str, t: i64| {
+        let body = json!([{"tag": tag, "t": t, "v": 1.0}]);
+        http("POST", &format!("{base}/points"), &body.to_string());
+    };
+    let t0 = now_ms();
+    write("plant/a", t0);
+    write("plant/b", t0);
+    let null = Value::Null;
+    let never = |tag: &str| (tag.to_string(), Value::Null);
+
+    // Fresh: a was just written; c and d never were; b has no stale_after.
+    let stale = get(&base, "/tags?stale=true");
+    assert_eq!(stale_of(&stale), [never("other/d"), never("plant/c")]);
+    assert_eq!(stale["truncated"], json!(false));
+    let found = call(&base, "find_tags", json!({"text": "", "stale": true}));
+    assert_eq!(found, stale);
+    // Combined with path and search as without stale.
+    let under = get(&base, "/tags?stale=true&path=plant&search=C");
+    assert_eq!(stale_of(&under), [never("plant/c")]);
+    // An age given: every tag, b among them, by that age.
+    let aged = get(&base, "/tags?stale=true&stale_after=100000");
+    assert_eq!(stale_of(&aged), [never("other/d"), never("plant/c")]);
+    let a = call(&base, "describe_tag", json!({"tag": "plant/a"}));
+    assert_eq!(
+        (&a["stale_after"], &a["stale"]),
+        (&json!(after), &json!(false))
+    );
+    let b = call(&base, "describe_tag", json!({"tag": "plant/b"}));
+    assert_eq!((&b["stale_after"], &b["stale"]), (&null, &null));
+    assert_eq!(stale_metric(&base), 2.0);
+
+    // Time passes: a goes stale, with its last time; b only by an age shorter than its own.
+    std::thread::sleep(std::time::Duration::from_millis(after as u64 + 200));
+    let stale = get(&base, "/tags?stale=true");
+    let a_last = ("plant/a".to_string(), json!(t0));
+    assert_eq!(
+        stale_of(&stale),
+        [never("other/d"), a_last.clone(), never("plant/c")]
+    );
+    let aged = call(
+        &base,
+        "find_tags",
+        json!({"text": "plant/", "stale": true, "stale_after": 100}),
+    );
+    let b_last = ("plant/b".to_string(), json!(t0));
+    assert_eq!(stale_of(&aged), [a_last, b_last, never("plant/c")]);
+    let a = call(&base, "describe_tag", json!({"tag": "plant/a"}));
+    assert_eq!(a["stale"], json!(true));
+    assert_eq!(stale_metric(&base), 3.0);
+
+    // A reading comes: a is fresh again. One for d older than its stale_after keeps it stale.
+    write("plant/a", now_ms());
+    write("other/d", t0);
+    let stale = get(&base, "/tags?stale=true");
+    let d_last = ("other/d".to_string(), json!(t0));
+    assert_eq!(stale_of(&stale), [d_last, never("plant/c")]);
+    // stale_after 0 removes it: c is no longer expected, and GET /tags leaves it out.
+    assert_eq!(put(json!({"tag": "plant/c", "stale_after": 0})).0, 204);
+    assert_eq!(stale_metric(&base), 1.0);
+    let tags = get(&base, "/tags");
+    let c = (tags.as_array().unwrap().iter()).find(|t| t["tag"] == "plant/c");
+    assert_eq!(c.unwrap()["stale_after"], null);
+    assert!(c.unwrap().get("last").is_none());
+    // A plain listing has no last times.
+    let plain = get(&base, "/tags?path=plant");
+    assert!(plain["tags"][0].get("last").is_none(), "{plain}");
+
+    // Refused: an age without stale, a negative one, a negative setting.
+    let tags_url = format!("{base}/tags");
+    for q in ["?stale_after=10", "?stale=true&stale_after=-1"] {
+        assert_eq!(status("GET", &format!("{tags_url}{q}"), "").0, 400, "{q}");
+    }
+    assert_eq!(put(json!({"tag": "plant/a", "stale_after": -1})).0, 400);
+    let e = fails(&base, "find_tags", json!({"text": "", "stale_after": 10}));
+    assert!(e.contains("stale=true"), "{e}");
+
+    // Kept across a restart, current values too: d stale with its last time, c not expected.
+    stop(server);
+    let (server, base) = start(&tmp, &[]);
+    let stale = stale_of(&get(&base, "/tags?stale=true"));
+    assert_eq!(stale[0], ("other/d".to_string(), json!(t0)));
+    assert!(stale.iter().all(|t| t.0 != "plant/c"), "{stale:?}");
+    stop(server);
     std::fs::remove_dir_all(&tmp).unwrap();
 }

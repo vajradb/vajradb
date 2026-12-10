@@ -348,7 +348,7 @@ fn sql_answers_as_the_http_api() {
                 "DDL not supported",
             ),
             (
-                "INSERT INTO tags VALUES ('a', 'lossless', 0, 0, 0, NULL, NULL, NULL)",
+                "INSERT INTO tags VALUES ('a', 'lossless', 0, 0, 0, NULL, NULL, NULL, NULL, NULL, NULL)",
                 "DML not supported",
             ),
             (
@@ -600,4 +600,75 @@ fn sql_takes_and_gives_timestamps_in_the_directorys_unit() {
         stop(server);
         std::fs::remove_dir_all(&tmp).unwrap();
     }
+}
+
+#[test]
+fn the_tags_table_says_which_tags_are_stale() {
+    let tmp = std::env::temp_dir().join(format!("vajradb-sql-stale-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let (server, base, flight) = start(&tmp, &[]);
+    let base = format!("http://{base}");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    // fresh: within its hour; late: a reading 5 s ago, expected every second; none: unset.
+    for body in [
+        r#"{"tag":"fresh","codec":"lossless","stale_after":3600000}"#,
+        r#"{"tag":"late","codec":"lossless","stale_after":1000}"#,
+        r#"{"tag":"none","codec":"lossless"}"#,
+    ] {
+        http("PUT", &format!("{base}/tags"), body);
+    }
+    let points = format!(
+        r#"[{{"tag":"fresh","t":{},"v":1}},{{"tag":"late","t":{},"v":1}}]"#,
+        now - 1000,
+        now - 5000
+    );
+    http("POST", &format!("{base}/points"), &points);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let channel = Endpoint::from_shared(format!("http://{flight}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let mut c = client(channel, None).await;
+        let q = "SELECT tag, stale_after, last, stale FROM tags ORDER BY tag";
+        let b = &sql(&mut c, q, false).await.unwrap()[0];
+        let after = b.column(1).as_primitive::<Int64Type>();
+        assert_eq!(
+            (0..3)
+                .map(|i| after.is_valid(i).then(|| after.value(i)))
+                .collect::<Vec<_>>(),
+            [Some(3_600_000), Some(1000), None]
+        );
+        assert_eq!(
+            b.column(2).data_type(),
+            &DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into()))
+        );
+        let last = cast(b.column(2), &DataType::Int64).unwrap();
+        let last = last.as_primitive::<Int64Type>();
+        assert_eq!(
+            (0..3)
+                .map(|i| last.is_valid(i).then(|| last.value(i)))
+                .collect::<Vec<_>>(),
+            [Some(now - 1000), Some(now - 5000), None]
+        );
+        let stale = b.column(3).as_boolean();
+        assert_eq!(
+            (0..3)
+                .map(|i| stale.is_valid(i).then(|| stale.value(i)))
+                .collect::<Vec<_>>(),
+            [Some(false), Some(true), None]
+        );
+        // An age of the query's own: by `last`.
+        let q = "SELECT tag FROM tags WHERE last IS NULL OR last < now() - interval '2 seconds' \
+                 ORDER BY tag";
+        let b = &sql(&mut c, q, false).await.unwrap()[0];
+        let tags: Vec<_> = (b.column(0).as_string::<i32>().iter()).flatten().collect();
+        assert_eq!(tags, ["late", "none"]);
+    });
+    stop(server);
+    std::fs::remove_dir_all(&tmp).unwrap();
 }

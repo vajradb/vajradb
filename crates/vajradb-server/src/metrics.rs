@@ -101,6 +101,8 @@ pub(crate) struct Metrics {
     snapshot_tags: AtomicU64,
     unsealed: AtomicU64,
     summary_bytes: AtomicU64,
+    /// As of the last scrape that found the store's lock free.
+    stale_tags: AtomicU64,
     /// The archive's own files and their sizes, as of its last change.
     files: Mutex<HashMap<String, u64>>,
 }
@@ -313,12 +315,26 @@ impl Out {
 }
 
 /// Every metric, as a scrape answers it. Takes the catalog's read lock and reads `/proc/self`
-/// and the volume; never the store's lock or the data directory.
+/// and the volume; never waits for the store's lock or reads the data directory. The stale
+/// tags are counted only when the store's lock is free, else the last count stands.
 pub(crate) fn families(db: &Db) -> Vec<Family> {
     let m = &db.metrics;
     let mut out = Out(vec![]);
     process(&mut out);
     volume(&mut out, &db.running.dir);
+
+    // ponytail: a scrape during a seal reports the count of the scrape before; a count kept
+    // up by writes if that proves too coarse.
+    if let Ok(store) = db.store.try_lock() {
+        let stale = crate::api::stale_in(&store.snapshot, &db.catalog.read().unwrap(), None);
+        m.stale_tags.store(stale.len() as u64, Relaxed);
+    }
+    out.one(
+        "vajradb_stale_tags",
+        "Tags with a stale_after not updated within it.",
+        Kind::Gauge,
+        m.stale_tags.load(Relaxed) as f64,
+    );
 
     let tags = db.catalog.read().unwrap().tags().count();
     out.one(

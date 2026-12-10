@@ -138,7 +138,7 @@ curl localhost:8650/tags
 
 ### Metadata
 
-A tag's `description`, `unit` (its engineering unit) and `labels` (see [Names, paths and metadata](tags.md#names-paths-and-metadata)) go in the same request, with the settings or alone. Without `codec`, the settings stay as they are (`dev`, `step` and `max_gap` are refused) and the tag must exist (`404` if not). Each metadata field left out stays as it is; one given replaces it, `""` or `{}` clearing it. So putting a tag's settings again keeps its metadata:
+A tag's `description`, `unit` (its engineering unit), `labels` (see [Names, paths and metadata](tags.md#names-paths-and-metadata)) and `stale_after` (see [Tags that stop updating](tags.md#tags-that-stop-updating)) go in the same request, with the settings or alone. Without `codec`, the settings stay as they are (`dev`, `step` and `max_gap` are refused) and the tag must exist (`404` if not). Each metadata field left out stays as it is; one given replaces it, `""`, `{}` or a `stale_after` of 0 clearing it. So putting a tag's settings again keeps its metadata:
 
 ```sh
 curl -X PUT localhost:8650/tags -H 'Content-Type: application/json' \
@@ -155,6 +155,18 @@ curl -X PUT localhost:8650/tags -H 'Content-Type: application/json' \
 curl 'localhost:8650/tags?search=pump&path=plant%2Farea1'
 # {"tags":[{"tag":"plant/area1/pump3/flow",...},{"tag":"plant/area1/pump3/speed",...}],"truncated":false}
 ```
+
+### Finding stale tags
+
+`GET /tags?stale=true` lists the tags that stopped updating: those whose current value is older than their `stale_after`, or that never had one (see [Tags that stop updating](tags.md#tags-that-stop-updating)). Each comes with `last`, the time of its current value, null if it has none. With `stale_after=AGE` (in the directory's unit), every tag not updated within `AGE` is listed instead, whether it has a `stale_after` or not. It combines with `search`, `path` and `limit`, and answers as [Finding tags](#finding-tags) does:
+
+```sh
+curl 'localhost:8650/tags?stale=true&path=plant%2Farea1'
+# {"tags":[{"tag":"plant/area1/FT-102",...,"stale_after":60000,"last":1767225600000}],"truncated":false}
+curl 'localhost:8650/tags?stale=true&stale_after=3600000'   # not updated for an hour
+```
+
+The clock is the server's. Only the current values the server holds in memory are looked at, no archive file is read: a request costs one in-memory lookup per tag in the catalog, made while holding the lock writes take, so writes wait for that pass, and the request waits for a seal in progress. `stale_after` without `stale=true`, or below 0, is refused (`400`).
 
 ### Browsing
 
@@ -299,6 +311,7 @@ vajradb_write_points_total{outcome="refused"} 3
 | `vajradb_archive_files{kind}`, `vajradb_archive_bytes{kind}` | Archive files and their bytes, by `kind`: `data`, `late` and `summary` (see [Data on disk](data-on-disk.md)) |
 | `vajradb_archive_summary_memory_bytes` | An estimate of the memory the archive's summaries take; it grows with the readings stored |
 | `vajradb_tags` | Tags defined in the catalog |
+| `vajradb_stale_tags` | Tags with a [`stale_after`](tags.md#tags-that-stop-updating) not updated within it, or never. Counted at each scrape that finds the store free; a scrape during a seal gives the count of the scrape before |
 | `vajradb_snapshot_tags`, `vajradb_snapshot_unsealed_readings` | Tags with a current value, and readings written since the last seal (in the write-ahead log, waiting for a seal) |
 | `vajradb_write_requests_total{outcome}`, `vajradb_write_points_total{outcome}` | Write requests (`POST /points` and MCP's `write_readings`) and their points, `accepted` or `refused` (invalid, not allowed for the token, or failed) |
 | `vajradb_wal_write_duration_seconds` | Histogram: time to append an accepted write to the write-ahead log and sync it to disk, which a write waits for |
@@ -327,4 +340,15 @@ scrape_configs:
       - targets: ["historian:8650"]
 ```
 
-Without tokens and TLS, leave out `scheme`, `authorization` and `tls_config`. Alerts worth having: the volume running out of space (`vajradb_volume_free_bytes`), seals failing (`increase(vajradb_seal_failures_total[1h]) > 0`) or not happening (`time() - vajradb_last_seal_timestamp_seconds` well past `--seal-every`), and refused writes (`rate(vajradb_write_points_total{outcome="refused"}[5m]) > 0`), which a connector with a misconfigured tag causes.
+Without tokens and TLS, leave out `scheme`, `authorization` and `tls_config`. Alerts worth having: the volume running out of space (`vajradb_volume_free_bytes`), seals failing (`increase(vajradb_seal_failures_total[1h]) > 0`) or not happening (`time() - vajradb_last_seal_timestamp_seconds` well past `--seal-every`), refused writes (`rate(vajradb_write_points_total{outcome="refused"}[5m]) > 0`), which a connector with a misconfigured tag causes, and tags that stopped updating, which a failed device or connector causes; `GET /tags?stale=true` then names them:
+
+```yaml
+groups:
+  - name: vajradb
+    rules:
+      - alert: VajraDBStaleTags
+        expr: vajradb_stale_tags > 0
+        for: 5m
+        annotations:
+          summary: "{{ $value }} tags stopped updating: GET /tags?stale=true lists them"
+```

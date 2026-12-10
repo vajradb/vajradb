@@ -60,9 +60,19 @@ A tag can also say what it measures, for the people and AI agents looking for it
 
 All three are optional, and none may hold control characters (tabs, line breaks); a label's key is not empty and has no `=`. They are set with `PUT /tags` or MCP's `define_tag` (on their own, without the settings, see [Running the server](server.md#tags)), loaded from a file with [`vajradb-cli metadata`](cli.md#metadata) (through a server, or into a stopped directory with `--dir`) (which [`vajradb-opcua browse --metadata`](opcua.md#browse-a-server-for-its-nodes) writes from what the OPC UA server knows), and returned by `GET /tags`, the [SQL](sql.md) `tags` table and MCP. `GET /tags?search=...` and MCP's `find_tags` search names, descriptions, units and labels ([Finding tags](server.md#finding-tags)).
 
-In `catalog.tsv` they follow `max_gap`, only on the lines of tags that have them: the description, the unit, then a column per label:
+In `catalog.tsv` they follow `max_gap`, only on the lines of tags that have them: the description, the unit, the expected interval if set (below), then a column per label:
 
 ```text
-plant/area1/pump3/flow	pla	0.5	0.1	0	Pump 3 discharge flow	m3/h	area=1	kind=pump
+plant/area1/pump3/flow	pla	0.5	0.1	0	Pump 3 discharge flow	m3/h	60000	area=1	kind=pump
 ```
+
+The expected interval is the only column after the unit without `=`, so a line without it, as written before it existed, reads as it did.
+
+## Tags that stop updating
+
+A tag whose device or connector failed quietly keeps its last value: its trend looks flat, not broken. A tag can say how often it should update, `stale_after`, in the directory's time unit (for millisecond timestamps, 60000 is a minute). It is **stale** when its current value, the latest reading the server has, sealed or not, is older than that by the server's clock, or when it has never had a reading. It is 0 by default, meaning none; it must be at least 0.
+
+`stale_after` is metadata, like the description: it never changes how the tag is stored, and it is set the same way, with `PUT /tags` or MCP's `define_tag`, with the settings or alone. Set it a few times longer than the tag's update rate, so one late reading does not flag it.
+
+Stale tags are listed by `GET /tags?stale=true` and MCP's `find_tags` ([Finding stale tags](server.md#finding-stale-tags)), shown in the [SQL](sql.md) `tags` table (`last`, `stale`), and counted in `/metrics` (`vajradb_stale_tags`, [Monitoring](server.md#monitoring)). A tag without `stale_after` is checked only when a request gives an age of its own.
 

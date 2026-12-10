@@ -25,7 +25,7 @@ use arrow_flight::{
     IpcMessage, SchemaAsIpc, Ticket,
 };
 use datafusion::arrow::array::{
-    ArrayRef, Float64Array, Int64Array, RecordBatch, StringArray, StringBuilder,
+    ArrayRef, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray, StringBuilder,
 };
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
@@ -39,7 +39,7 @@ use futures::{Stream, TryStreamExt, stream};
 use prost::Message;
 use tonic::transport::{Identity, Server, ServerTlsConfig};
 use tonic::{Request, Response, Status, Streaming};
-use vajradb::catalog::Unit;
+use vajradb::catalog::{Metadata, Unit};
 use vajradb::codec::Point;
 use vajradb::snapshot::{Quality, is_bad};
 
@@ -426,7 +426,10 @@ impl FlightSqlService for Sql {
     ) -> std::result::Result<Response<DoGetStream>, Status> {
         let mut b = query.into_builder();
         let unit = self.db.catalog.read().unwrap().unit();
-        for (name, schema) in [("tags", tags_schema()), ("snapshot", snapshot_schema(unit))] {
+        for (name, schema) in [
+            ("tags", tags_schema(unit)),
+            ("snapshot", snapshot_schema(unit)),
+        ] {
             b.append(CATALOG, SCHEMA, name, "TABLE", &schema)
                 .map_err(|e| Status::internal(e.to_string()))?;
         }
@@ -490,7 +493,7 @@ fn table_types_schema() -> Schema {
     Schema::new(vec![Field::new("table_type", DataType::Utf8, false)])
 }
 
-fn tags_schema() -> Schema {
+fn tags_schema(unit: Unit) -> Schema {
     Schema::new(vec![
         Field::new("tag", DataType::Utf8, false),
         Field::new("codec", DataType::Utf8, false),
@@ -502,6 +505,10 @@ fn tags_schema() -> Schema {
         // A JSON object, keys sorted: no map type, which needs DataFusion's nested functions
         // to query; `labels LIKE '%"area":"1"%'` finds a label.
         Field::new("labels", DataType::Utf8, true),
+        // Null when unset; `stale` is null without it.
+        Field::new("stale_after", DataType::Int64, true),
+        Field::new("last", time_type(unit), true),
+        Field::new("stale", DataType::Boolean, true),
     ])
 }
 
@@ -614,8 +621,9 @@ fn table(schema: Schema, columns: Vec<ArrayRef>) -> Result<MemTable> {
     MemTable::try_new(schema, vec![vec![batch]])
 }
 
-/// The `tags` table (the catalog) and the `snapshot` table (each tag's current value, value
-/// null when Bad).
+/// The `tags` table (the catalog, with each tag's `last` time and whether it is `stale` by the
+/// server's clock now) and the `snapshot` table (each tag's current value, value null when
+/// Bad).
 fn tables(db: &Db, unit: Unit) -> Result<(MemTable, MemTable)> {
     let catalog: Vec<_> = {
         let c = db.catalog.read().unwrap();
@@ -630,8 +638,18 @@ fn tables(db: &Db, unit: Unit) -> Result<(MemTable, MemTable)> {
             .filter_map(|(tag, _, _)| Some((tag.as_str(), store.snapshot.current(tag)?)))
             .collect()
     };
+    let now = api::since_epoch(std::time::SystemTime::now(), unit);
+    let last: Vec<Option<i64>> = {
+        let at: std::collections::HashMap<&str, i64> =
+            current.iter().map(|(tag, c)| (*tag, c.0.0)).collect();
+        catalog
+            .iter()
+            .map(|c| at.get(c.0.as_str()).copied())
+            .collect()
+    };
+    let after = |c: &(String, _, Metadata)| (c.2.stale_after != 0).then_some(c.2.stale_after);
     let tags = table(
-        tags_schema(),
+        tags_schema(unit),
         vec![
             Arc::new(StringArray::from_iter_values(catalog.iter().map(|c| &c.0))),
             Arc::new(StringArray::from_iter_values(
@@ -658,6 +676,11 @@ fn tables(db: &Db, unit: Unit) -> Result<(MemTable, MemTable)> {
                 let l = &c.2.labels;
                 (!l.is_empty()).then(|| serde_json::to_string(l).expect("strings serialize"))
             }))),
+            Arc::new(Int64Array::from_iter(catalog.iter().map(after))),
+            cast(&Int64Array::from(last.clone()), &time_type(unit))?,
+            Arc::new(BooleanArray::from_iter(catalog.iter().zip(&last).map(
+                |(c, &last)| Some(Metadata::is_stale(last, now, after(c)?)),
+            ))),
         ],
     )?;
     let mut names = StringBuilder::new();

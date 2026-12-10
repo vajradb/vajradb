@@ -22,7 +22,7 @@ use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, Stream
 use rmcp::{ErrorData, RoleServer, ServerHandler};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use vajradb::catalog::Unit;
+use vajradb::catalog::{Metadata, Unit};
 use vajradb::codec::Point;
 use vajradb::snapshot::{Quality, is_bad};
 
@@ -225,7 +225,10 @@ impl Historian {
                      settings stay: only the metadata given changes. Metadata, all optional, \
                      each left as it is when not given: `description`, `unit` (the engineering \
                      unit, such as \"degC\") and `labels` (an object of key-value strings, \
-                     replacing the tag's labels; {{}} removes them). Name tags as paths, \
+                     replacing the tag's labels; {{}} removes them) and `stale_after` (the \
+                     longest the tag should go without a new reading, in the data directory's \
+                     unit, so `find_tags` with `stale` finds it when it stops; 0 removes it). \
+                     Name tags as paths, \
                      `site/area/unit/measurement`. `codec`: `swinging_door` or `pla` for a continuous signal, \
                      `deadband` for a step signal (a setpoint, a state), `lossless` to keep \
                      every value exactly. `dev`: the error bound, every value read back is \
@@ -245,6 +248,7 @@ impl Historian {
                             "description": {"type": "string"},
                             "unit": {"type": "string"},
                             "labels": {"type": "object", "additionalProperties": {"type": "string"}},
+                            "stale_after": {"type": "integer", "minimum": 0},
                         }),
                         &["tag"],
                     ),
@@ -316,13 +320,18 @@ impl Historian {
                      contain `text`, ignoring case, optionally only under `path`. Answers \
                      `tags` (as `tags` lists them) and `truncated`, true if more than `limit` \
                      (default {TAG_LIMIT}, at most {MAX_LIMIT}) matched: narrow the text or \
-                     the path. {times}"
+                     the path. With `stale`, only tags that stopped updating, each with \
+                     `last`, the time of its current value (null if it never had one): \
+                     those not updated within their `stale_after`, or with a `stale_after` \
+                     argument, every tag not updated within it. {times}"
                 ),
                 schema(
                     json!({
                         "text": {"type": "string", "description": "Such as \"pump\" or \"flow\"; empty matches every tag."},
                         "path": {"type": "string", "description": "Only tags under this path, such as \"plant/area1\"."},
                         "limit": limit_arg,
+                        "stale": {"type": "boolean", "description": "Only tags that stopped updating."},
+                        "stale_after": {"type": "integer", "minimum": 0, "description": "With `stale`: the age, in the data directory's unit, that makes any tag stale."},
                     }),
                     &["text"],
                 ),
@@ -331,8 +340,10 @@ impl Historian {
                 "describe_tag",
                 format!(
                     "Everything about one tag: its settings (`codec`, `dev`, `step`, \
-                     `max_gap`), its metadata where set (`description`, `unit`, `labels`) and \
-                     its `current` value (`t`, `v`, `q`; null if it has none). {times} {values}"
+                     `max_gap`), its metadata where set (`description`, `unit`, `labels`, \
+                     `stale_after`), its `current` value (`t`, `v`, `q`; null if it has none) \
+                     and whether it is `stale` (not updated within `stale_after`; null without \
+                     one). {times} {values}"
                 ),
                 schema(json!({"tag": tag}), &["tag"]),
             ),
@@ -468,10 +479,17 @@ impl Historian {
                     #[serde(default)]
                     path: String,
                     limit: Option<usize>,
+                    stale: Option<bool>,
+                    stale_after: Option<i64>,
                 }
                 let a: Args = parse(args)?;
                 let limit = tag_limit(a.limit)?;
-                let found = api::find_tags(&db.catalog.read().unwrap(), &a.text, &a.path, limit);
+                let stale = api::stale_filter(a.stale, a.stale_after)?;
+                // The store's lock may wait on a seal: off the async threads' work.
+                let stale =
+                    stale.map(|age| tokio::task::block_in_place(|| api::stale_tags(&db, age)));
+                let catalog = db.catalog.read().unwrap();
+                let found = api::find_tags(&catalog, &a.text, &a.path, limit, stale.as_ref());
                 serde_json::to_value(found).map_err(|e| e.to_string())
             }
             "describe_tag" => {
@@ -490,8 +508,12 @@ impl Historian {
                 let current = tokio::task::block_in_place(|| {
                     db.store.lock().unwrap().snapshot.current(&a.tag)
                 });
+                let now = api::since_epoch(std::time::SystemTime::now(), unit);
+                let stale =
+                    (t.stale_after).map(|age| Metadata::is_stale(current.map(|c| c.0.0), now, age));
                 let mut v = serde_json::to_value(t).map_err(|e| e.to_string())?;
                 v["current"] = current.map(point).unwrap_or(Value::Null);
+                v["stale"] = stale.into();
                 Ok(v)
             }
             "server" => {
@@ -552,6 +574,7 @@ impl Historian {
                     description: Option<String>,
                     unit: Option<String>,
                     labels: Option<std::collections::BTreeMap<String, String>>,
+                    stale_after: Option<i64>,
                 }
                 let a: Args = parse(args)?;
                 let t = api::TagSettings {
@@ -563,6 +586,8 @@ impl Historian {
                     description: a.description,
                     unit: a.unit,
                     labels: a.labels,
+                    stale_after: a.stale_after,
+                    last: None,
                 };
                 tokio::task::spawn_blocking(move || api::define(&db, &tags, &t).map(|()| t.tag))
                     .await

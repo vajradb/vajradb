@@ -1,9 +1,10 @@
 //! The HTTP/JSON API: routes, handlers and their errors. The endpoints are described in the
 //! user guide (docs/user/server.md).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use axum::Extension;
 use axum::extract::{Query, State};
@@ -88,8 +89,8 @@ async fn blocking<T: Send + 'static>(
 /// A tag, its settings and its metadata, as `PUT /tags` takes them and `GET /tags` gives
 /// them. Taken: without `codec` the settings stay (and `dev`, `step` and `max_gap` are
 /// refused), else those three default to 0; a metadata field left out stays, one given
-/// replaces it (`""` or `{}` clears it). Given: every setting, and the metadata fields that
-/// are set.
+/// replaces it (`""`, `{}` or a `stale_after` of 0 clears it). Given: every setting, the
+/// metadata fields that are set, and in a list of stale tags `last`.
 #[derive(Deserialize, Serialize)]
 pub(crate) struct TagSettings {
     pub(crate) tag: String,
@@ -108,6 +109,12 @@ pub(crate) struct TagSettings {
     pub(crate) unit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) labels: Option<BTreeMap<String, String>>,
+    /// Longest the tag should go without a new value, in the directory's unit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) stale_after: Option<i64>,
+    /// In a list of stale tags only: the time of the tag's current value, null if none.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub(crate) last: Option<Option<i64>>,
 }
 
 impl TagSettings {
@@ -123,6 +130,8 @@ impl TagSettings {
             description: set(&m.description),
             unit: set(&m.unit),
             labels: (!m.labels.is_empty()).then(|| m.labels.clone()),
+            stale_after: (m.stale_after != 0).then_some(m.stale_after),
+            last: None,
         }
     }
 }
@@ -149,21 +158,87 @@ struct TagsQuery {
     search: Option<String>,
     path: Option<String>,
     limit: Option<usize>,
+    stale: Option<bool>,
+    stale_after: Option<i64>,
 }
 
-/// Every tag as a list; with `search`, `path` or `limit`, [`find_tags`]' answer, as MCP's
-/// `find_tags` gives it.
+/// Every tag as a list; with `search`, `path`, `limit` or `stale`, [`find_tags`]' answer, as
+/// MCP's `find_tags` gives it.
 async fn tags(State(db): State<Arc<Db>>, Query(q): Query<TagsQuery>) -> Answer<Response> {
-    let catalog = db.catalog.read().unwrap();
-    let unit = [(UNIT_HEADER, catalog.unit().name())];
-    if q.search.is_none() && q.path.is_none() && q.limit.is_none() {
-        let tags = Json(tags_under(&catalog, "").collect::<Vec<_>>());
-        return Ok((unit, tags).into_response());
+    let stale = stale_filter(q.stale, q.stale_after).map_err(bad_request)?;
+    blocking(db, move |db| {
+        let stale = stale.map(|age| stale_tags(db, age));
+        let catalog = db.catalog.read().unwrap();
+        let unit = [(UNIT_HEADER, catalog.unit().name())];
+        if q.search.is_none() && q.path.is_none() && q.limit.is_none() && stale.is_none() {
+            let tags = Json(tags_under(&catalog, "").collect::<Vec<_>>());
+            return Ok((unit, tags).into_response());
+        }
+        let limit = crate::mcp::tag_limit(q.limit).map_err(bad_request)?;
+        let text = q.search.unwrap_or_default();
+        let path = q.path.unwrap_or_default();
+        let found = find_tags(&catalog, &text, &path, limit, stale.as_ref());
+        Ok((unit, Json(found)).into_response())
+    })
+    .await
+}
+
+/// A stale filter's age as [`stale_tags`] takes it, from a request's `stale` and
+/// `stale_after`: `None` without `stale`; an error for `stale_after` without `stale` or
+/// below 0.
+pub(crate) fn stale_filter(
+    stale: Option<bool>,
+    age: Option<i64>,
+) -> Result<Option<Option<i64>>, String> {
+    match (stale.unwrap_or(false), age) {
+        (_, Some(a)) if a < 0 => Err(format!("stale_after must be at least 0, not {a}")),
+        (false, Some(_)) => Err("stale_after goes with stale=true".into()),
+        (false, None) => Ok(None),
+        (true, age) => Ok(Some(age)),
     }
-    let limit = crate::mcp::tag_limit(q.limit).map_err(bad_request)?;
-    let text = q.search.unwrap_or_default();
-    let path = q.path.unwrap_or_default();
-    Ok((unit, Json(find_tags(&catalog, &text, &path, limit))).into_response())
+}
+
+/// `t` as a whole number of `unit` since the Unix epoch (0 before it).
+pub(crate) fn since_epoch(t: SystemTime, unit: Unit) -> i64 {
+    let d = t.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let n = match unit {
+        Unit::Seconds => d.as_secs() as u128,
+        Unit::Milliseconds => d.as_millis(),
+        Unit::Microseconds => d.as_micros(),
+        Unit::Nanoseconds => d.as_nanos(),
+    };
+    n as i64
+}
+
+/// The stale tags and the time of each one's current value (`None` if it has none), by the
+/// server's clock now: with `age`, every tag not updated within it, else the tags with a
+/// `stale_after` not updated within theirs ([`Metadata::is_stale`]). Blocks on the store's
+/// lock, which it holds for a lookup per tag in the catalog; reads no files.
+pub(crate) fn stale_tags(db: &Db, age: Option<i64>) -> HashMap<String, Option<i64>> {
+    // The store's lock first, then the catalog's, as the snapshot takes them.
+    let store = db.store.lock().unwrap();
+    stale_in(&store.snapshot, &db.catalog.read().unwrap(), age)
+}
+
+/// [`stale_tags`] with the locks already held.
+pub(crate) fn stale_in(
+    snapshot: &Snapshot,
+    catalog: &Catalog,
+    age: Option<i64>,
+) -> HashMap<String, Option<i64>> {
+    let now = since_epoch(SystemTime::now(), catalog.unit());
+    let mut stale = HashMap::new();
+    for (tag, _) in catalog.tags() {
+        let after = catalog.metadata(tag).unwrap().stale_after;
+        let Some(age) = age.or((after != 0).then_some(after)) else {
+            continue;
+        };
+        let last = snapshot.current(tag).map(|c| c.0.0);
+        if Metadata::is_stale(last, now, age) {
+            stale.insert(tag.to_string(), last);
+        }
+    }
+    stale
 }
 
 /// Tags found by [`find_tags`], and whether more than its `limit` matched.
@@ -175,8 +250,14 @@ pub(crate) struct Found {
 
 /// The first `limit` tags (by name) under `path` (as [`browse_of`] takes it) whose name,
 /// description, unit or a label's key or value contains `text`, ignoring case; `""` matches
-/// every tag.
-pub(crate) fn find_tags(catalog: &Catalog, text: &str, path: &str, limit: usize) -> Found {
+/// every tag. With `stale` ([`stale_tags`]), only the tags in it, each with its `last` time.
+pub(crate) fn find_tags(
+    catalog: &Catalog,
+    text: &str,
+    path: &str,
+    limit: usize,
+    stale: Option<&HashMap<String, Option<i64>>>,
+) -> Found {
     let path = path.trim_end_matches('/');
     let prefix = if path.is_empty() {
         String::new()
@@ -186,6 +267,13 @@ pub(crate) fn find_tags(catalog: &Catalog, text: &str, path: &str, limit: usize)
     let text = text.to_lowercase();
     let has = |s: &str| s.to_lowercase().contains(&text);
     let mut tags: Vec<_> = tags_under(catalog, &prefix)
+        .filter_map(|mut t| match stale {
+            None => Some(t),
+            Some(s) => {
+                t.last = Some(*s.get(&t.tag)?);
+                Some(t)
+            }
+        })
         .filter(|t| {
             has(&t.tag)
                 || t.description.as_deref().is_some_and(has)
@@ -244,7 +332,8 @@ pub(crate) fn define(db: &Db, tags: &Tags, t: &TagSettings) -> Answer<()> {
             format!("no tag {tag:?}: give a codec to define it"),
         ));
     }
-    let metadata = (t.description.is_some() || t.unit.is_some() || t.labels.is_some()).then(|| {
+    let given = t.description.is_some() || t.unit.is_some() || t.labels.is_some();
+    let metadata = (given || t.stale_after.is_some()).then(|| {
         let mut m = old.unwrap_or_default();
         if let Some(d) = &t.description {
             m.description = d.clone();
@@ -254,6 +343,9 @@ pub(crate) fn define(db: &Db, tags: &Tags, t: &TagSettings) -> Answer<()> {
         }
         if let Some(l) = &t.labels {
             m.labels = l.clone();
+        }
+        if let Some(a) = t.stale_after {
+            m.stale_after = a;
         }
         m
     });
@@ -685,16 +777,7 @@ async fn server(State(db): State<Arc<Db>>) -> Answer<Json<Server>> {
 pub(crate) fn server_of(db: &Db) -> Answer<Server> {
     let r = &db.running;
     let unit = db.catalog.read().unwrap().unit();
-    let last_seal = r.last_seal.lock().unwrap().map(|t| {
-        let d = t.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-        let n = match unit {
-            Unit::Seconds => d.as_secs() as u128,
-            Unit::Milliseconds => d.as_millis(),
-            Unit::Microseconds => d.as_micros(),
-            Unit::Nanoseconds => d.as_nanos(),
-        };
-        n as i64
-    });
+    let last_seal = r.last_seal.lock().unwrap().map(|t| since_epoch(t, unit));
     let mut s = Server {
         version: env!("CARGO_PKG_VERSION"),
         unit: unit.name(),
