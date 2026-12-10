@@ -36,6 +36,16 @@ cargo test
 
 or `make check`, which runs the same three. The [Makefile](Makefile) has shortcuts for the other commands too (`make` lists them).
 
+CI also builds the container images ([Dockerfile](Dockerfile)), amd64 only and not pushed, each checked by running its program's `--help`. On every push and pull request it builds them the way releases do (`BINARY=prebuilt`), from the debug binaries its tests just built, which takes seconds. Only when the build's own inputs change (`Dockerfile`, its Rust image included, `.dockerignore` or `Cargo.lock`) does a second job build them from source, with its layers in GitHub's cache. To check the first locally after `cargo test`:
+
+```sh
+mkdir -p binaries/amd64/data
+for b in vajradb-server vajradb-mqtt vajradb-opcua vajradb-modbus; do strip -o binaries/amd64/$b target/debug/$b; done
+docker build --build-arg BINARY=prebuilt --build-context binaries=binaries --target mqtt -t vajradb-mqtt .
+```
+
+Built on a newer Linux than Debian 13, the binaries need a newer glibc than the image has; CI's do not.
+
 ### Code style
 
 - `rustfmt` formatting and no clippy warnings.

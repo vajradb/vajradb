@@ -22,6 +22,67 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+      # The container images as releases build them (BINARY=prebuilt), from the binaries the
+      # tests just built: debug builds, stripped (the server's is gigabytes with its debug
+      # info), which is all a check of the Dockerfile needs. amd64 only, not pushed: each
+      # image is built and its program's --help run.
+      - name: Images from the built binaries
+        run: |
+          mkdir -p binaries/amd64/data
+          for bin in vajradb-server vajradb-mqtt vajradb-opcua vajradb-modbus; do
+            strip -o "binaries/amd64/$bin" "target/debug/$bin"
+          done
+          for target in server mqtt opcua modbus; do
+            docker build -q --target "$target" --build-arg BINARY=prebuilt \
+              --build-context binaries=binaries -t "vajradb-$target" .
+            docker run --rm "vajradb-$target" --help
+          done
+
+  # The images from source (the Dockerfile's default path), only when what that build takes
+  # in has changed: the Dockerfile (its Rust image too), .dockerignore or Cargo.lock. Any
+  # other change is compiled by the check job; compiling it here too would double CI's time.
+  # Not on a release's tag, whose images come from its own binaries.
+  image-source:
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      # Against the pull request's base, or the commit main was at before the push; a base
+      # git cannot find (a force push) counts as a change.
+      - name: Did the build's inputs change?
+        id: inputs
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if git diff --quiet "$BASE" HEAD -- Dockerfile .dockerignore Cargo.lock; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.inputs.outputs.changed == 'true'
+        uses: docker/setup-buildx-action@v3
+      # ponytail: the layers are cached in GitHub's cache, not cargo's cache mounts, so a
+      # changed Cargo.lock compiles everything again; carry the mounts over too if it is slow.
+      - if: steps.inputs.outputs.changed == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: vajradb-server
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      # The same builder, so the compiled stage is reused for the connectors.
+      - name: The connectors' images, and each image's --help
+        if: steps.inputs.outputs.changed == 'true'
+        run: |
+          for target in mqtt opcua modbus; do
+            docker buildx build -q --load --target "$target" -t "vajradb-$target" .
+          done
+          for target in server mqtt opcua modbus; do
+            docker run --rm "vajradb-$target" --help
+          done
 
   # The workflows themselves, shell scripts included (shellcheck): the release workflow
   # runs only on a tag, so this is where its mistakes show up first.
