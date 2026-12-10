@@ -8,11 +8,11 @@ data/
   catalog.tsv                       tags, their settings and metadata
   time_unit                         the unit of every timestamp: s, ms, us or ns
   snapshot/wal                      recent readings, not yet sealed
-  archive/<hash>.vortex             one file per seal, all tags
+  archive/<hash>.vortex             one file per seal, or several merged, all tags
   archive/<hash>.summary.vortex     per-tag summaries of that file
   archive/<seq>.late.vortex         late readings of one seal, all tags, with
   archive/<seq>.late.summary.vortex   their summaries
-  archive/compaction                only while a compaction or purge runs: its journal
+  archive/compaction                only while a compaction, merge or purge runs: its journal
   archive/deleted                   deleted tags and the files holding their history
 ```
 
@@ -22,7 +22,7 @@ A data directory written by VajraDB 0.1 or later opens in every later release as
 
 ## Other files in the directory
 
-VajraDB reads, writes and removes only the names listed above, and their temporary files: `catalog.tsv.tmp` and `time_unit.tmp` while those are written, and in `archive/` a name above with `.tmp` added while it is written. `<hash>` and `<seq>` are 16 lowercase hexadecimal digits, and `vortex` may be `parquet`. When the archive opens, it removes the temporary files a crash left behind, and a data or late file whose summary was never written (a crash mid-seal); a compaction removes the files it replaced, and the journal names only files of the archive's own.
+VajraDB reads, writes and removes only the names listed above, and their temporary files: `catalog.tsv.tmp` and `time_unit.tmp` while those are written, and in `archive/` a name above with `.tmp` added while it is written. `<hash>` and `<seq>` are 16 lowercase hexadecimal digits, and `vortex` may be `parquet`. When the archive opens, it removes the temporary files a crash left behind, and a data or late file whose summary was never written (a crash mid-seal); a compaction or merge removes the files it replaced, and the journal names only files of the archive's own.
 
 Any other file or folder, at the top level or in `archive/`, is left alone: VajraDB never reads, moves or removes it, and it does not stop the directory from opening. A backup agent's marker, another tool's notes or exports, or a folder of copies can sit beside VajraDB's files. Keep them out of `snapshot/`, and do not give them names of the shapes above: `archive/notes.vortex` is left alone, but `archive/0123456789abcdef.vortex` is taken for an archive file. Files of other tools count toward the data directory's size in [`GET /server`](server.md), but not among its data, late or summary files.
 
@@ -36,7 +36,7 @@ Every write is appended to `snapshot/wal` and synced to disk before it is acknow
 
 ## Archive files
 
-Sealed data is stored in [Vortex](https://github.com/vortex-data/vortex), an open columnar format, or in Parquet if VajraDB is set to use it; the extension (`.vortex` or `.parquet`) says which, and an archive can hold both. Each data file holds every tag's block from one seal:
+Sealed data is stored in [Vortex](https://github.com/vortex-data/vortex), an open columnar format, or in Parquet if VajraDB is set to use it; the extension (`.vortex` or `.parquet`) says which, and an archive can hold both. Each data file holds every tag's block from one seal, or from several seals merged (see below):
 
 | Column | Type | Content |
 |---|---|---|
@@ -55,6 +55,10 @@ The summary file also gives, per tag, the first and last reading, the minimum an
 Readings that arrived late are in the `.late` files, with the same columns, stored exactly (step 0), and numbered in the order written. VajraDB merges them in when it reads a tag.
 
 Once 16 late files have piled up, the server compacts the archive right after a seal: it merges the late readings into the data files they belong to, writes those data files again under new names, and removes the old ones and the late files. Queries answer exactly as before. A compacted tag can have several rows in one summary file, one per run of its block (readings on its grid, decoded with `step`, and readings stored exactly, with step 0), following one another in time. While a compaction runs, `archive/compaction` lists the files it replaces and the ones it writes; if the server stops part way, it finishes or undoes the compaction the next time it opens the directory. [`vajradb-cli compact --dir`](cli.md#compact) compacts a stopped directory on demand.
+
+## Merged files
+
+Every seal writes a data file, and VajraDB keeps each file's summaries in memory, so small files are merged as they pile up: once there are 64 data files of fewer than 524,288 rows each, the next seal first merges the oldest of them, up to 1,048,576 rows in all, into new files, joining each tag's blocks from them into one block of up to 16,384 stored points, and removes the old files. Readings and query answers are the same as before; the files and the summaries kept in memory then grow with the readings stored rather than with the number of seals, and the directory opens faster. A merged tag can have several rows in one summary file, as after a compaction. A merge runs behind the same `archive/compaction` journal, so a server stopped part way finishes or undoes it the next time it opens the directory.
 
 ## Deleted tags
 

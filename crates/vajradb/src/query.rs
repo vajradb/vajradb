@@ -882,6 +882,77 @@ mod tests {
         }
     }
 
+    /// Merging data files, stopped after each file operation as a crash would stop it:
+    /// reopened, every query answers as before, bit for bit (late points and all), plot and
+    /// time-weighted from summaries too; then compacted, the same.
+    #[test]
+    fn merging_answers_as_before_through_a_crash() {
+        for format in crate::file::Format::ALL {
+            let base = std::env::temp_dir().join(format!(
+                "vajradb-query-merge-{format:?}-{}",
+                std::process::id()
+            ));
+            let fixture = base.join("fixture");
+            fill_for_compaction(&fixture, format, 6);
+            let (snapshot, archive) = open_in(&fixture, format);
+            let before = all_answers(&archive, &snapshot, usize::MAX);
+            let before_15 = all_answers(&archive, &snapshot, 15);
+            let rows = |a: &Archive| RANGE_TAGS.map(|t| a.summaries(t).len());
+            assert_eq!(rows(&archive), [7; 3]);
+            drop(archive);
+            let dir = base.join("copy");
+            // Merged up to `stop` file operations (all if `None`), up to 1,500 points a
+            // block (two of `exact`'s); returns the number made.
+            let run = |stop: Option<usize>| {
+                let _ = std::fs::remove_dir_all(&dir);
+                for sub in ["archive", "snapshot"] {
+                    std::fs::create_dir_all(dir.join(sub)).unwrap();
+                    for name in file_names(&fixture.join(sub)) {
+                        std::fs::copy(fixture.join(sub).join(&name), dir.join(sub).join(&name))
+                            .unwrap();
+                    }
+                }
+                let mut archive = Archive::open(&dir.join("archive"), format).unwrap();
+                let mut n = 0;
+                let result = archive.merge_with(2, 1500, &mut || {
+                    n += 1;
+                    if Some(n) == stop {
+                        return Err("crash".into());
+                    }
+                    Ok(())
+                });
+                assert_eq!(result.is_ok(), stop.is_none());
+                n
+            };
+            let steps = run(None);
+            let (snapshot, mut archive) = open_in(&dir, format);
+            let merged = rows(&archive);
+            assert!(merged[0] < 4 && merged[2] == 4, "{merged:?}");
+            assert_eq!(all_answers(&archive, &snapshot, usize::MAX), before);
+            summaries_answer_as_points(&archive, &snapshot);
+            archive.compact(codec_of).unwrap();
+            assert_eq!(all_answers(&archive, &snapshot, usize::MAX), before);
+            summaries_answer_as_points(&archive, &snapshot);
+            for stop in 1..steps {
+                run(Some(stop));
+                let archive = Archive::open(&dir.join("archive"), format).unwrap();
+                let names = file_names(&dir.join("archive"));
+                assert!(!names.contains(&"compaction".to_string()));
+                let now = rows(&archive);
+                assert!(
+                    now == [7; 3] || now == merged,
+                    "stopped after {stop}: {now:?}"
+                );
+                assert_eq!(
+                    all_answers(&archive, &snapshot, 15),
+                    before_15,
+                    "{format:?} stopped after {stop}"
+                );
+            }
+            std::fs::remove_dir_all(&base).unwrap();
+        }
+    }
+
     /// Reads with many late files, before and after compaction (`cargo test --release
     /// compaction_speeds_up_reads -- --ignored --nocapture`).
     #[test]
