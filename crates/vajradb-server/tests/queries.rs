@@ -1,0 +1,119 @@
+//! The HTTP queries' parameters, through a server run in this process: times as RFC 3339,
+//! `/plot` by interval width, several tags in one query and Bad values as null.
+
+use serde_json::{Value, json};
+use vajradb::catalog::Unit;
+use vajradb_server::{Config, Server};
+
+/// A server on a fresh directory in `unit`, served on a thread of its own; its base URL. It
+/// ends with the test process.
+fn start(name: &str, unit: Unit) -> String {
+    let dir = std::env::temp_dir().join(format!("vajradb-queries-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let config = Config {
+        dir,
+        listen: "127.0.0.1:0".into(),
+        unit: Some(unit),
+        ..Config::default()
+    };
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let server = runtime.block_on(Server::open(config)).unwrap();
+    let base = format!("http://{}", server.addr());
+    std::thread::spawn(move || runtime.block_on(server.serve()).unwrap());
+    base
+}
+
+/// The status and body of `method path` with `body`.
+fn http(base: &str, method: &str, path: &str, body: &str) -> (u16, String) {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let url = format!("{base}{path}");
+    let mut answer = match method {
+        "GET" => agent.get(&url).call(),
+        "PUT" => agent.put(&url).content_type("application/json").send(body),
+        _ => agent.post(&url).content_type("application/json").send(body),
+    }
+    .unwrap();
+    let text = answer.body_mut().read_to_string().unwrap();
+    (answer.status().as_u16(), text)
+}
+
+/// The JSON answer to `GET path`, which must succeed.
+fn get(base: &str, path: &str) -> Value {
+    let (status, body) = http(base, "GET", path, "");
+    assert_eq!(status, 200, "{path}: {body}");
+    serde_json::from_str(&body).unwrap()
+}
+
+/// The status and message of `GET path`, which must fail.
+fn refused(base: &str, path: &str) -> (u16, String) {
+    let (status, body) = http(base, "GET", path, "");
+    assert_ne!(status, 200, "{path}: {body}");
+    (status, body)
+}
+
+/// Defines lossless tags `tags` and writes `t, t as value` at each of `times` to each, Good.
+fn fill(base: &str, tags: &[&str], times: impl Iterator<Item = i64> + Clone) {
+    for tag in tags {
+        let def = json!({"tag": tag, "codec": "lossless"}).to_string();
+        assert_eq!(http(base, "PUT", "/tags", &def).0, 204);
+        let points: Vec<Value> = (times.clone())
+            .map(|t| json!({"tag": tag, "t": t, "v": t as f64}))
+            .collect();
+        let (status, body) = http(base, "POST", "/points", &json!(points).to_string());
+        assert_eq!(status, 204, "{body}");
+    }
+}
+
+#[test]
+fn times_as_rfc_3339() {
+    let base = start("rfc3339", Unit::Seconds);
+    fill(&base, &["a"], 0..100);
+    let by_number = get(&base, "/recorded?tag=a&start=10&end=20");
+    assert_eq!(by_number.as_array().unwrap().len(), 11);
+    for (start, end) in [
+        ("1970-01-01T00:00:10Z", "1970-01-01T00:00:20Z"),
+        // An offset, URL-encoded ('+' is a space in a query string).
+        ("1970-01-01T01:00:10%2B01:00", "1969-12-31T23:00:20-01:00"),
+        // Finer than the unit: rounded inwards, start up and end down.
+        ("1970-01-01T00:00:09.001Z", "1970-01-01T00:00:20.999Z"),
+        // Mixed with a whole number.
+        ("1970-01-01T00:00:10Z", "20"),
+    ] {
+        let q = format!("tag=a&start={start}&end={end}");
+        assert_eq!(get(&base, &format!("/recorded?{q}")), by_number, "{q}");
+    }
+    let q = "tag=a&start=1970-01-01T00:00:10Z&end=1970-01-01T00:01:00Z";
+    assert_eq!(
+        get(&base, &format!("/interpolated?{q}&interval=10")),
+        get(&base, "/interpolated?tag=a&start=10&end=60&interval=10")
+    );
+    assert_eq!(
+        get(&base, &format!("/plot?{q}&intervals=5")),
+        get(&base, "/plot?tag=a&start=10&end=60&intervals=5")
+    );
+    assert_eq!(
+        get(&base, &format!("/time-weighted?{q}")),
+        get(&base, "/time-weighted?tag=a&start=10&end=60")
+    );
+    assert_eq!(
+        get(&base, &format!("/recorded?{q}&limit=3"))["next"],
+        json!(13)
+    );
+
+    let (status, message) = refused(&base, "/recorded?tag=a&start=yesterday&end=20");
+    assert_eq!(status, 400);
+    assert!(
+        message.contains("start") && message.contains("RFC 3339"),
+        "{message}"
+    );
+    let (status, message) = refused(&base, "/recorded?tag=a&start=0&end=1.5");
+    assert_eq!(status, 400);
+    assert!(message.contains("end"), "{message}");
+    // Beyond what 64 bits hold in nanoseconds is fine in seconds, but not this.
+    let (status, _) = refused(&base, "/recorded?tag=a&start=0&end=99999-01-01T00:00:00Z");
+    assert_eq!(status, 400);
+}

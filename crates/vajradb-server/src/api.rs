@@ -12,6 +12,8 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use datafusion::arrow::datatypes::{DataType, TimeUnit};
+use datafusion::common::ScalarValue;
 use serde::{Deserialize, Serialize};
 use vajradb::archive::{self, Archive};
 use vajradb::catalog::{Catalog, Codec, Metadata, Settings, Unit};
@@ -21,6 +23,7 @@ use vajradb::snapshot::{Quality, Snapshot};
 
 use crate::Db;
 use crate::auth::Tags;
+use crate::sql::{self, Round};
 
 /// Most values one query may return.
 pub(crate) const MAX_VALUES: i64 = 1_000_000;
@@ -557,11 +560,44 @@ struct TagQuery {
 #[derive(Deserialize)]
 struct RangeQuery {
     tag: String,
-    start: i64,
-    end: i64,
+    start: String,
+    end: String,
     interval: Option<i64>,
     intervals: Option<i64>,
     limit: Option<i64>,
+}
+
+/// A time as a whole number in `unit`: a whole number as it is, or an RFC 3339 timestamp
+/// (with `Z` or an offset) converted exactly, a time finer than the unit rounded as `round`
+/// says; an error naming `text` if it is neither, or does not fit in 64 bits in `unit`.
+pub(crate) fn time(text: &str, unit: Unit, round: Round) -> Result<i64, String> {
+    if let Ok(t) = text.trim().parse::<i64>() {
+        return Ok(t);
+    }
+    let nanos = DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into()));
+    let t = ScalarValue::Utf8(Some(text.to_string()))
+        .cast_to(&nanos)
+        .ok()
+        .filter(|t| !t.is_null())
+        .ok_or_else(|| {
+            format!("{text:?} is not a time: give a whole number or an RFC 3339 timestamp")
+        })?;
+    sql::whole(&t, unit, round)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("{text:?} is not a time"))
+}
+
+impl RangeQuery {
+    /// `start` and `end` in the data directory's unit, rounded inwards (as SQL and MCP round
+    /// them), so the range holds exactly the stored points it would at a finer unit.
+    fn times(&self, db: &Db) -> Answer<(i64, i64)> {
+        let unit = db.catalog.read().unwrap().unit();
+        let start =
+            time(&self.start, unit, Round::Up).map_err(|e| bad_request(format!("start: {e}")))?;
+        let end =
+            time(&self.end, unit, Round::Down).map_err(|e| bad_request(format!("end: {e}")))?;
+        Ok((start, end))
+    }
 }
 
 /// `tag`'s history around `start..=end` (see [`Series::of`]); 404 if the catalog doesn't
@@ -632,16 +668,17 @@ async fn recorded(State(db): State<Arc<Db>>, Query(q): Query<RangeQuery>) -> Ans
         Some(_) => return Err(bad_request(format!("limit must be from 1 to {MAX_VALUES}"))),
     };
     blocking(db, move |db| {
+        let (start, end) = q.times(db)?;
         let Some(limit) = limit else {
-            let s = series(db, &q.tag, q.start, q.end)?;
+            let s = series(db, &q.tag, start, end)?;
             let points: Vec<Out> = s
-                .recorded(q.start, q.end)
+                .recorded(start, end)
                 .into_iter()
                 .map(Out::stored)
                 .collect();
             return Ok(Json(points).into_response());
         };
-        let (points, next) = page(db, &q.tag, q.start, q.end, limit)?;
+        let (points, next) = page(db, &q.tag, start, end, limit)?;
         let points = points.into_iter().map(Out::stored).collect();
         Ok(Json(Page { points, next }).into_response())
     })
@@ -682,15 +719,15 @@ async fn interpolated(
         .interval
         .filter(|&i| i > 0)
         .ok_or_else(|| bad_request("interval must be a positive number"))?;
-    if q.end < q.start || (q.end as i128 - q.start as i128) / interval as i128 >= MAX_VALUES as i128
-    {
-        return Err(bad_request(format!(
-            "need start <= end and at most {MAX_VALUES} values"
-        )));
-    }
     blocking(db, move |db| {
-        let s = series(db, &q.tag, q.start, q.end)?;
-        let values = s.interpolated(q.start, q.end, interval);
+        let (start, end) = q.times(db)?;
+        if end < start || (end as i128 - start as i128) / interval as i128 >= MAX_VALUES as i128 {
+            return Err(bad_request(format!(
+                "need start <= end and at most {MAX_VALUES} values"
+            )));
+        }
+        let s = series(db, &q.tag, start, end)?;
+        let values = s.interpolated(start, end, interval);
         Ok(Json(
             values
                 .into_iter()
@@ -711,7 +748,7 @@ async fn plot(State(db): State<Arc<Db>>, Query(q): Query<RangeQuery>) -> Answer<
         .filter(|i| (1..=MAX_VALUES / 4).contains(i))
         .ok_or_else(|| bad_request(format!("intervals must be from 1 to {}", MAX_VALUES / 4)))?;
     blocking(db, move |db| {
-        let (start, end) = (q.start, q.end);
+        let (start, end) = q.times(db)?;
         let plot = plot_of(db, &q.tag, start, end, intervals as usize)?;
         Ok(Json(plot.into_iter().map(Out::stored).collect()))
     })
@@ -732,7 +769,8 @@ async fn time_weighted(
     Query(q): Query<RangeQuery>,
 ) -> Answer<Json<TimeWeighted>> {
     blocking(db, move |db| {
-        let (integral, duration) = time_weighted_of(db, &q.tag, q.start, q.end)?;
+        let (start, end) = q.times(db)?;
+        let (integral, duration) = time_weighted_of(db, &q.tag, start, end)?;
         Ok(Json(TimeWeighted {
             average: (duration > 0).then(|| integral / duration as f64),
             integral,

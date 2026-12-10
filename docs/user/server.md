@@ -229,7 +229,9 @@ curl -X POST localhost:8650/points -H 'Content-Type: application/json' -d '[
 
 ## Queries
 
-Every query takes the tag as `tag`, URL-encoded (`/` is `%2F`), and a time range `start` to `end`, both included. Points come back as `{"t": ..., "v": ..., "q": ...}`.
+Every query takes the tag as `tag`, URL-encoded (`/` is `%2F`), and a time range `start` to `end`, both included. Points come back as `{"t": ..., "v": ..., "q": ...}`, `t` a whole number in the [time unit](#time-unit).
+
+`start` and `end` are each a whole number in the time unit or an RFC 3339 timestamp with `Z` or an offset (`2026-01-01T00:00:00Z`, `2026-01-01T01:00:00+01:00`; URL-encode `+` as `%2B`), converted exactly. A timestamp finer than the unit is rounded inwards (`start` up, `end` down), as in [SQL](sql.md) and [MCP](mcp.md): stored times are whole units, so the range holds exactly the points it would at the finer time, and a dashboard's millisecond times work in a directory in seconds. A time that is neither, or beyond the unit's range, is refused with `400` naming the parameter.
 
 | Query | Parameters | Answer |
 |---|---|---|
@@ -241,6 +243,10 @@ Every query takes the tag as `tag`, URL-encoded (`/` is `%2F`), and a time range
 
 ```sh
 curl 'localhost:8650/interpolated?tag=plant%2Farea1%2FTI-101&start=1000&end=2000&interval=60'
+```
+
+```sh
+curl 'localhost:8650/recorded?tag=plant%2Farea1%2FTI-101&start=2026-01-01T00:00:00Z&end=2026-01-01T01:00:00Z'
 ```
 
 How values are read:

@@ -7,10 +7,8 @@
 use std::sync::Arc;
 
 use datafusion::arrow::array::RecordBatch;
-use datafusion::arrow::datatypes::{DataType, TimeUnit};
 use datafusion::arrow::json::WriterBuilder;
 use datafusion::arrow::json::writer::JsonArray;
-use datafusion::common::ScalarValue;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
     JsonObject, ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
@@ -29,7 +27,7 @@ use vajradb::snapshot::{Quality, is_bad};
 use crate::Db;
 use crate::api;
 use crate::auth::{Role, Tags};
-use crate::sql::{self, Round, Sql};
+use crate::sql::{Round, Sql};
 
 /// Rows a tool answers with when the call gives no `limit`: a page an agent's context holds.
 const DEFAULT_LIMIT: usize = 1000;
@@ -720,8 +718,8 @@ fn parse<T: serde::de::DeserializeOwned>(args: Value) -> Result<T, String> {
     serde_json::from_value(args).map_err(|e| format!("arguments: {e}"))
 }
 
-/// A time argument as a whole number in `unit`: an integer (or one in a string) as it is,
-/// an RFC 3339 timestamp converted, a time finer than the unit rounded as `round` says.
+/// A time argument as a whole number in `unit`: an integer as it is, or a string as
+/// [`api::time`] takes it.
 fn time(v: &Value, unit: Unit, round: Round) -> Result<i64, String> {
     if let Some(t) = v.as_i64() {
         return Ok(t);
@@ -729,18 +727,7 @@ fn time(v: &Value, unit: Unit, round: Round) -> Result<i64, String> {
     let text = v.as_str().ok_or_else(|| {
         format!("{v} is not a time: give a whole number or an RFC 3339 timestamp")
     })?;
-    if let Ok(t) = text.trim().parse::<i64>() {
-        return Ok(t);
-    }
-    let nanos = DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into()));
-    let t = ScalarValue::Utf8(Some(text.to_string()))
-        .cast_to(&nanos)
-        .ok()
-        .filter(|t| !t.is_null())
-        .ok_or_else(|| format!("{text:?} is not an RFC 3339 timestamp"))?;
-    sql::whole(&t, unit, round)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("{text:?} is not a time"))
+    api::time(text, unit, round)
 }
 
 /// A stored point as an answer: `v` null when Bad.
