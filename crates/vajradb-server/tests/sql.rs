@@ -369,6 +369,19 @@ fn sql_answers_as_the_http_api() {
             assert!(e.contains(why), "{refused}: {e}");
         }
     });
+    // Every call was timed, by method and gRPC status: OK, and 3 for a refused query.
+    let metrics = http("GET", &format!("{base}/metrics"), "");
+    for key in [
+        r#"vajradb_flight_request_duration_seconds_count{method="GetFlightInfo",code="0"} "#,
+        r#"vajradb_flight_request_duration_seconds_count{method="DoGet",code="0"} "#,
+        r#"vajradb_flight_request_duration_seconds_count{method="GetFlightInfo",code="3"} "#,
+    ] {
+        let line = metrics.lines().find(|l| l.starts_with(key));
+        let n: f64 = line.unwrap_or_else(|| panic!("{key}:\n{metrics}"))[key.len()..]
+            .parse()
+            .unwrap();
+        assert!(n > 0.0, "{key}");
+    }
     stop(server);
     std::fs::remove_dir_all(&tmp).unwrap();
 }

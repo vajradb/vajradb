@@ -76,11 +76,14 @@ pub async fn listen(
     }
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let local = listener.local_addr()?;
+    let metrics = axum::middleware::from_fn_with_state(db.clone(), crate::metrics::flight);
     let service = FlightServiceServer::with_interceptor(Sql { db }, move |r: Request<()>| {
         check(tokens.as_deref(), r)
     });
+    // Timed outside the token check, as over HTTP.
+    let routes = tonic::service::Routes::new(service).into_axum_router();
     let serve = server
-        .add_service(service)
+        .add_routes(routes.layer(metrics).into())
         .serve_with_incoming(tonic::transport::server::TcpIncoming::from(listener));
     Ok((local, serve))
 }

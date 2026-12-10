@@ -149,6 +149,8 @@ pub struct Snapshot {
     /// Each tag's settings, from the catalog; `None` for a tag it does not have.
     settings: Lookup,
     tags: HashMap<String, Tag>,
+    /// Readings applied since the last seal (replayed from the log too), late ones included.
+    readings: usize,
 }
 
 impl Snapshot {
@@ -175,6 +177,7 @@ impl Snapshot {
             dir: dir.to_path_buf(),
             settings: Box::new(settings),
             tags: HashMap::new(),
+            readings: 0,
         };
         for (tag, last) in sealed {
             snapshot.resume(&tag, last)?;
@@ -243,6 +246,18 @@ impl Snapshot {
             },
         );
         Ok(())
+    }
+
+    /// How many tags have a current value.
+    pub fn tag_count(&self) -> usize {
+        self.tags.len()
+    }
+
+    /// How many readings were written since the last seal (those replayed from the log on
+    /// open included), late ones too: what the next seal hands to the archive, before the
+    /// codecs thin them.
+    pub fn unsealed_readings(&self) -> usize {
+        self.readings
     }
 
     /// The last point written for `tag`, sealed or not, and its quality.
@@ -315,6 +330,7 @@ impl Snapshot {
         archive(blocks)?;
         self.wal.set_len(0)?;
         self.wal.sync_all()?;
+        self.readings = 0;
         for (tag, g) in self.tags.iter_mut() {
             g.settings = (self.settings)(tag).unwrap_or(g.settings);
             g.state = State::new(g.settings, g.quality);
@@ -380,6 +396,7 @@ impl Snapshot {
     fn apply(&mut self, tag: &str, p: Point, q: Quality) -> Result<()> {
         let settings = self.settings_of(tag)?;
         let late = self.tags.get(tag).is_some_and(|g| p.0 <= g.current.0.0);
+        self.readings += 1;
         let g = self.tags.entry(tag.to_string()).or_insert_with(|| Tag {
             settings,
             state: State::new(settings, q),
@@ -556,6 +573,30 @@ mod tests {
         let s = Snapshot::open(&dir, settings, []).unwrap();
         assert_eq!(s.unsealed("exact").0, vec![batch(n)[0].1]);
         assert_eq!(s.current("door"), Some((batch(n)[1].1, GOOD)));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn counts_tags_and_unsealed_readings_through_seals_and_replay() {
+        let dir = temp_dir("counts");
+        let mut s = Snapshot::open(&dir, settings, []).unwrap();
+        assert_eq!((s.tag_count(), s.unsealed_readings()), (0, 0));
+        for i in 0..10 {
+            s.write(&batch(i)).unwrap();
+        }
+        s.write(&[("door", (3, 1.0), GOOD)]).unwrap(); // late
+        assert_eq!((s.tag_count(), s.unsealed_readings()), (2, 21));
+        drop(s);
+        // Replayed from the log.
+        let mut s = Snapshot::open(&dir, settings, []).unwrap();
+        assert_eq!((s.tag_count(), s.unsealed_readings()), (2, 21));
+        s.seal(|_| Ok(())).unwrap();
+        assert_eq!((s.tag_count(), s.unsealed_readings()), (2, 0));
+        // A refused batch counts nothing.
+        assert!(s.write(&[("door", (20, f64::NAN), GOOD)]).is_err());
+        assert_eq!(s.unsealed_readings(), 0);
+        s.forget("door").unwrap();
+        assert_eq!(s.tag_count(), 1);
         fs::remove_dir_all(&dir).unwrap();
     }
 

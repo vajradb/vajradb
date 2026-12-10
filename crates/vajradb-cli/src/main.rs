@@ -1059,7 +1059,7 @@ fn export(a: Args) -> Result<()> {
             if !dir.is_dir() {
                 return Err(format!("{}: no such data directory", dir.display()).into());
             }
-            Source::Dir(Dir::open(dir, Format::Vortex, None, |_| Ok(()))?)
+            Source::Dir(Box::new(Dir::open(dir, Format::Vortex, None, |_| Ok(()))?))
         }
         None => Source::Server(a.server()?),
     };
@@ -1213,7 +1213,7 @@ fn csv_tag(line: &str) -> Option<(String, &str)> {
 /// Where an export reads from: a running server, or a stopped data directory.
 enum Source {
     Server(http::Server),
-    Dir(Dir),
+    Dir(Box<Dir>),
 }
 
 impl Source {

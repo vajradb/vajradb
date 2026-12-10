@@ -31,7 +31,7 @@ use std::error::Error;
 use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use axum::Router;
 use axum_server::tls_rustls::RustlsConfig;
@@ -43,6 +43,7 @@ use vajradb::snapshot::Snapshot;
 mod api;
 mod auth;
 mod mcp;
+mod metrics;
 mod page;
 mod sql;
 
@@ -171,6 +172,7 @@ struct Db {
     // it (queries read the archive's immutable files without it) when that shows.
     store: Mutex<Store>,
     running: Running,
+    metrics: metrics::Metrics,
     /// The data directory's lock, held while the server is.
     _lock: std::fs::File,
 }
@@ -214,9 +216,14 @@ impl Db {
             move |tag| lookup.read().unwrap().get(tag),
             sealed,
         )?;
+        let store = Store { snapshot, archive };
+        let metrics = metrics::Metrics::default();
+        metrics.opened(&c.dir.join("archive"));
+        metrics.store(&store, true);
         Ok(Db {
             catalog,
-            store: Mutex::new(Store { snapshot, archive }),
+            store: Mutex::new(store),
+            metrics,
             running: Running {
                 dir: c.dir.clone(),
                 seal_every: c.seal_every,
@@ -235,8 +242,13 @@ impl Db {
     }
 
     fn seal_store(&self, store: &mut Store) -> vajradb::file::Result<()> {
+        let started = Instant::now();
         let Store { snapshot, archive } = store;
-        snapshot.seal(|blocks| archive.write(blocks))?;
+        let result = snapshot.seal(|blocks| archive.write(blocks));
+        let dir = self.running.dir.join("archive");
+        (self.metrics).ran(&dir, false, result.is_ok(), started.elapsed());
+        self.metrics.store(store, true);
+        result?;
         *self.running.last_seal.lock().unwrap() = Some(SystemTime::now());
         Ok(())
     }
@@ -254,6 +266,7 @@ impl Db {
         self.seal_store(&mut store)?;
         store.archive.delete(tag)?;
         store.snapshot.forget(tag)?;
+        self.metrics.store(&store, true);
         self.catalog.write().unwrap().remove(tag)
     }
 
@@ -289,11 +302,16 @@ impl Db {
         let codecs: HashMap<String, Codec> = (self.catalog.read().unwrap().tags())
             .map(|(tag, s)| (tag.to_string(), s.codec))
             .collect();
-        let Store { archive, .. } = &mut *self.store.lock().unwrap();
-        if archive.late_files() < COMPACT_AT {
+        let mut store = self.store.lock().unwrap();
+        if store.archive.late_files() < COMPACT_AT {
             return Ok(());
         }
-        archive.compact(|tag| codecs.get(tag).copied())
+        let started = Instant::now();
+        let result = store.archive.compact(|tag| codecs.get(tag).copied());
+        let dir = self.running.dir.join("archive");
+        (self.metrics).ran(&dir, true, result.is_ok(), started.elapsed());
+        self.metrics.store(&store, true);
+        result
     }
 }
 
@@ -406,6 +424,11 @@ impl Server {
         }
         // After the token check: the page holds no data, and asks for a token itself.
         .merge(page::router())
+        // Outside the token check, so refused requests are timed too.
+        .layer(axum::middleware::from_fn_with_state(
+            db.clone(),
+            metrics::http,
+        ))
         .into_make_service();
         if tokens.is_none() && !addr.ip().is_loopback() {
             eprintln!(

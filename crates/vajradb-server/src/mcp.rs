@@ -848,7 +848,10 @@ impl ServerHandler for Historian {
         }
         let args = Value::Object(request.arguments.unwrap_or_default());
         // A query's mistake goes back to the agent as a tool error, which it can read and fix.
-        Ok(match self.call(name, args, tags).await {
+        let started = std::time::Instant::now();
+        let result = self.call(name, args, tags).await;
+        (self.db.metrics).mcp(name, result.is_ok(), started.elapsed());
+        Ok(match result {
             Ok(v) => CallToolResult::structured(v),
             Err(e) => CallToolResult::error(vec![ContentBlock::text(e)]),
         }

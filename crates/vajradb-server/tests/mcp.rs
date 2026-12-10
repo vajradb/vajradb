@@ -454,6 +454,20 @@ fn mcp_answers_as_the_http_api() {
     let get = agent().get(format!("{base}/mcp")).call().unwrap();
     assert_eq!(get.status().as_u16(), 405);
 
+    // Tool calls are timed by tool and outcome.
+    let metrics = http("GET", &format!("{base}/metrics"), "");
+    for key in [
+        r#"vajradb_mcp_tool_call_duration_seconds_count{tool="recorded",outcome="ok"} "#,
+        r#"vajradb_mcp_tool_call_duration_seconds_count{tool="plot",outcome="error"} "#,
+    ] {
+        assert!(
+            metrics
+                .lines()
+                .any(|l| l.starts_with(key) && !l.ends_with(" 0")),
+            "{key}:\n{metrics}"
+        );
+    }
+
     stop(server);
     std::fs::remove_dir_all(&tmp).unwrap();
 }

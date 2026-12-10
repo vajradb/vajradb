@@ -23,6 +23,9 @@ tonic = { workspace = true, features = ["router", "server", "tls-aws-lc"] }
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal", "time"] }
 vajradb.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
+
 [dev-dependencies]
 rcgen.workspace = true
 ureq = { workspace = true, features = ["rustls"] }

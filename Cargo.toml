@@ -38,6 +38,9 @@ rmcp = { version = "3.12", default-features = false, features = ["server", "tran
 rumqttc = { version = "0.25", default-features = false }
 rumqttd = { version = "0.20", default-features = false }
 # Every crate uses aws-lc-rs as rustls's crypto provider (as ureq does); none turns on ring.
+# The server's metrics: the data directory's volume (statvfs) and the process's clock tick
+# and page size, safely; already in the tree under tokio's and others' dependencies.
+rustix = { version = "1", default-features = false, features = ["std", "fs", "param"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

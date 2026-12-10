@@ -57,7 +57,7 @@ With `--tokens`, every request needs a bearer token, and each token has a role t
 
 | Role | May |
 |---|---|
-| `read` | Query: `GET /tags`, `/browse`, `/server`, `/snapshot`, `/recorded`, `/interpolated`, `/plot`, `/time-weighted`, [SQL](sql.md) and [MCP](mcp.md) (`/mcp`) |
+| `read` | Query: `GET /tags`, `/browse`, `/server`, `/metrics`, `/snapshot`, `/recorded`, `/interpolated`, `/plot`, `/time-weighted`, [SQL](sql.md) and [MCP](mcp.md) (`/mcp`) |
 | `write` | What `read` may, and write readings (all tags, or [those starting with a prefix](#1-make-tokens)): `POST /points` and MCP's `write_readings`. For connectors and importers |
 | `admin` | What `write` may, and change and delete tags (their metadata too): `PUT /tags`, `DELETE /tags`, `POST /purge` and MCP's `define_tag`, `delete_tag` and `purge` |
 
@@ -273,3 +273,56 @@ curl localhost:8650/server
 | `data_files`, `late_files`, `summary_files` | Archive files: one data file per seal, a late file per seal that had [late readings](#writing-readings) until a compaction folds them in, and a summary file beside each (see [Data on disk](data-on-disk.md)) |
 
 It never gives a path or a secret: not the data directory, nor the tokens file, certificate or key. The options change only on the command line, with a restart. Agents get the same answer from MCP's `server` tool.
+
+## Monitoring
+
+`GET /metrics` (role `read`) answers in the [Prometheus](https://prometheus.io) text format, for Prometheus or any tool that scrapes it (Grafana Agent, VictoriaMetrics, Datadog, ...):
+
+```sh
+curl localhost:8650/metrics
+```
+
+```text
+# HELP vajradb_write_points_total Points in write requests, accepted or refused.
+# TYPE vajradb_write_points_total counter
+vajradb_write_points_total{outcome="accepted"} 1250000
+vajradb_write_points_total{outcome="refused"} 3
+...
+```
+
+| Metric | |
+|---|---|
+| `process_cpu_seconds_total`, `process_resident_memory_bytes`, `process_virtual_memory_bytes`, `process_threads`, `process_open_fds`, `process_max_fds`, `process_start_time_seconds` | The server process, with the standard names. Linux only for now: elsewhere they are left out |
+| `vajradb_volume_free_bytes`, `vajradb_volume_size_bytes` | The volume holding the data directory: bytes free for the server's user, and its size (Unix) |
+| `vajradb_archive_files{kind}`, `vajradb_archive_bytes{kind}` | Archive files and their bytes, by `kind`: `data`, `late` and `summary` (see [Data on disk](data-on-disk.md)) |
+| `vajradb_archive_summary_memory_bytes` | An estimate of the memory the archive's summaries take; it grows with the readings stored |
+| `vajradb_tags` | Tags defined in the catalog |
+| `vajradb_snapshot_tags`, `vajradb_snapshot_unsealed_readings` | Tags with a current value, and readings written since the last seal (in the write-ahead log, waiting for a seal) |
+| `vajradb_write_requests_total{outcome}`, `vajradb_write_points_total{outcome}` | Write requests (`POST /points` and MCP's `write_readings`) and their points, `accepted` or `refused` (invalid, not allowed for the token, or failed) |
+| `vajradb_wal_write_duration_seconds` | Histogram: time to append an accepted write to the write-ahead log and sync it to disk, which a write waits for |
+| `vajradb_seal_duration_seconds`, `vajradb_seal_failures_total`, `vajradb_seal_files_written_total`, `vajradb_seal_bytes_written_total`, `vajradb_last_seal_timestamp_seconds` | Seals: how long they took (a histogram, its `_count` the number of seals), failures, the archive files they wrote (merged files included) and their bytes, and when the last one since the start ended (Unix time, 0 before the first) |
+| `vajradb_compaction_*` | The same for [compactions](#writing-readings) |
+| `vajradb_http_request_duration_seconds{route,method,status}` | Histogram of HTTP requests, by route (as the server names it, `/points`; `unmatched` for none), method and status class (`2xx`, `4xx`, ...), until their answer's headers; `_count` counts them. Refused requests (401) are counted too |
+| `vajradb_flight_request_duration_seconds{method,code}` | Histogram of [Flight SQL](sql.md) calls, by gRPC method (`GetFlightInfo`, `DoGet`, ...) and gRPC status code (0 for OK, 16 for a missing token), until their answer starts streaming |
+| `vajradb_mcp_tool_call_duration_seconds{tool,outcome}` | Histogram of [MCP](mcp.md) tool calls, by tool and outcome (`ok`, or `error` for a tool error) |
+
+The histograms' buckets run from 0.5 ms to 10 s. Rates come from the counters, as usual: `rate(vajradb_write_points_total{outcome="accepted"}[5m])` is the readings written per second.
+
+A scrape is cheap enough to run every few seconds: it reads counters kept in memory, a few files under `/proc/self` and the volume's free space, and does not walk the data directory or wait for a seal or a query (the archive's files are listed once after each seal or compaction, not at each scrape).
+
+A Prometheus scrape config, for a server with tokens and TLS (give a token with the `read` role in a file, see [Make tokens](#1-make-tokens)):
+
+```yaml
+scrape_configs:
+  - job_name: vajradb
+    scrape_interval: 15s
+    scheme: https
+    authorization:
+      credentials_file: /etc/prometheus/vajradb.token
+    tls_config:
+      ca_file: /etc/prometheus/vajradb-ca.pem
+    static_configs:
+      - targets: ["historian:8650"]
+```
+
+Without tokens and TLS, leave out `scheme`, `authorization` and `tls_config`. Alerts worth having: the volume running out of space (`vajradb_volume_free_bytes`), seals failing (`increase(vajradb_seal_failures_total[1h]) > 0`) or not happening (`time() - vajradb_last_seal_timestamp_seconds` well past `--seal-every`), and refused writes (`rate(vajradb_write_points_total{outcome="refused"}[5m]) > 0`), which a connector with a misconfigured tag causes.

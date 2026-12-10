@@ -500,6 +500,20 @@ impl Archive {
         None
     }
 
+    /// An estimate of the memory the summaries kept in memory take, in bytes: each block's
+    /// entry and the strings it holds, without the maps' spare capacity.
+    pub fn summary_bytes(&self) -> usize {
+        let entry = std::mem::size_of::<(String, Summary)>();
+        [&self.index, &self.late]
+            .into_iter()
+            .flat_map(|m| m.iter())
+            .map(|(tag, blocks)| {
+                let strings: usize = blocks.iter().map(|(f, s)| f.len() + s.tag.len()).sum();
+                tag.len() + blocks.len() * entry + strings
+            })
+            .sum()
+    }
+
     /// How many late files the archive holds.
     pub fn late_files(&self) -> usize {
         let files: HashSet<&str> = self.late.values().flatten().map(|(f, _)| &f[..]).collect();

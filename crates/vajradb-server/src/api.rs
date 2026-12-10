@@ -40,6 +40,7 @@ pub fn router(db: Arc<Db>, local: bool) -> Router {
         .route("/time-weighted", get(time_weighted))
         .route("/server", get(server))
         .route("/purge", post(purge))
+        .route("/metrics", get(crate::metrics::metrics))
         .with_state(db)
 }
 
@@ -419,8 +420,21 @@ async fn write(
 /// `Snapshot::write`) or for a tag outside `tags` (403). Blocks on disk I/O and the store's
 /// lock.
 pub(crate) fn write_points(db: &Db, tags: &Tags, points: &[(&str, Point, Quality)]) -> Answer<()> {
-    tags.check(points.iter().map(|p| p.0)).map_err(forbidden)?;
-    db.store.lock().unwrap().snapshot.write(points)?;
+    let refused = |e| {
+        db.metrics.write(points.len(), false, None);
+        e
+    };
+    (tags.check(points.iter().map(|p| p.0)))
+        .map_err(forbidden)
+        .map_err(refused)?;
+    let mut store = db.store.lock().unwrap();
+    let started = std::time::Instant::now();
+    let written = store.snapshot.write(points);
+    let took = started.elapsed();
+    db.metrics.store(&store, false);
+    drop(store);
+    db.metrics.write(points.len(), written.is_ok(), Some(took));
+    written?;
     Ok(())
 }
 
