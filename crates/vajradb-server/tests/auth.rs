@@ -171,6 +171,9 @@ fn tokens_and_roles_over_https() {
     assert_eq!(delete(WRITE), 403);
     assert_eq!(delete(ADMIN), 204);
     assert_eq!(delete(ADMIN), 404);
+    assert_eq!(status(&a, &base, "POST", "/purge", Some(READ)), 403);
+    assert_eq!(status(&a, &base, "POST", "/purge", Some(WRITE)), 403);
+    assert_eq!(status(&a, &base, "POST", "/purge", Some(ADMIN)), 200);
 
     // How it runs: TLS and tokens on, and no path to the tokens, certificate or key.
     let mut answer = a
@@ -320,6 +323,13 @@ fn a_token_limited_to_tags_writes_only_those() {
     assert_eq!(delete("plant%2Farea1%2FTI-101", READ), 403);
     assert_eq!(get("/snapshot?tag=plant%2Farea1%2FTI-101", READ), 200);
     assert_eq!(delete("derived%2Favg", READ), 204);
+
+    // A purge applies every tag's deletions: not for a token limited to tags.
+    let (status, text) = send("POST", "/purge", READ, "");
+    assert_eq!(status, 403, "{text}");
+    let (status, text) = send("POST", "/purge", ADMIN, "");
+    assert_eq!(status, 200, "{text}");
+    assert!(text.contains(r#""tags":["derived/avg"]"#), "{text}");
 
     stop(server);
     std::fs::remove_dir_all(&tmp).unwrap();

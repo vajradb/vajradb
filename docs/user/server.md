@@ -59,7 +59,7 @@ With `--tokens`, every request needs a bearer token, and each token has a role t
 |---|---|
 | `read` | Query: `GET /tags`, `/browse`, `/server`, `/snapshot`, `/recorded`, `/interpolated`, `/plot`, `/time-weighted`, [SQL](sql.md) and [MCP](mcp.md) (`/mcp`) |
 | `write` | What `read` may, and write readings (all tags, or [those starting with a prefix](#1-make-tokens)): `POST /points` and MCP's `write_readings`. For connectors and importers |
-| `admin` | What `write` may, and change and delete tags (their metadata too): `PUT /tags`, `DELETE /tags` and MCP's `define_tag` and `delete_tag` |
+| `admin` | What `write` may, and change and delete tags (their metadata too): `PUT /tags`, `DELETE /tags`, `POST /purge` and MCP's `define_tag`, `delete_tag` and `purge` |
 
 A request without a token, or with one the server does not know, gets `401 Unauthorized`; a known token whose role is too low gets `403 Forbidden`. Only the [web page](web.md)'s own files (`/` and `/ui/`) are served without a token: they hold no data, and the page asks for a token to read any.
 
@@ -169,7 +169,18 @@ curl 'localhost:8650/browse?path=plant%2Farea1'
 curl -X DELETE 'localhost:8650/tags?tag=plant%2Farea1%2FTI-101'
 ```
 
-answers `204 No Content` once the deletion is on disk, or `404` if there is no such tag. The tag leaves the catalog, and at once every query, `/snapshot`, the [SQL](sql.md) tables and MCP stop answering for it; readings for it are refused, as for any unknown tag, so stop the connectors feeding it first. Its readings not yet sealed and its current value are dropped (the server seals every tag to do this). Its history stays in the archive files, unreachable: nothing is rewritten, so deleting frees no disk space until the history is purged with [`vajradb-cli purge --dir`](cli.md#purge) on the stopped directory, and the server offers no undelete. Putting the tag again starts it empty: queries answer only the readings written after, whatever their times. A deletion survives a restart or a crash right after it; a crash part way leaves the tag either as it was or deleted and defined again, empty, so if a delete fails, send it again. A stopped data directory is deleted from with [`vajradb-cli delete --dir`](cli.md#delete), the same way. How the record is kept is in [Data on disk](data-on-disk.md#deleted-tags).
+answers `204 No Content` once the deletion is on disk, or `404` if there is no such tag. The tag leaves the catalog, and at once every query, `/snapshot`, the [SQL](sql.md) tables and MCP stop answering for it; readings for it are refused, as for any unknown tag, so stop the connectors feeding it first. Its readings not yet sealed and its current value are dropped (the server seals every tag to do this). Its history stays in the archive files, unreachable: nothing is rewritten, so deleting frees no disk space until the history is [purged](#purging-deleted-tags), and the server offers no undelete. Putting the tag again starts it empty: queries answer only the readings written after, whatever their times. A deletion survives a restart or a crash right after it; a crash part way leaves the tag either as it was or deleted and defined again, empty, so if a delete fails, send it again. A stopped data directory is deleted from with [`vajradb-cli delete --dir`](cli.md#delete), the same way. How the record is kept is in [Data on disk](data-on-disk.md#deleted-tags).
+
+### Purging deleted tags
+
+```sh
+curl -X POST localhost:8650/purge
+# {"tags":["plant/area1/TI-101"],"files":12,"bytes":48213990}
+```
+
+removes deleted tags' history from disk for good, to get the space back or to show the data is gone, while the server runs (role `admin`; a token [limited to tags](#1-make-tokens) is refused with `403`, since a purge applies every tag's deletions). It answers once it is done: `tags`, the deleted tags whose history is gone; `files`, the archive files removed; `bytes`, the bytes freed (those files less the ones written in their place). With nothing deleted it changes nothing and answers `{"tags":[],"files":0,"bytes":0}`. No query answer changes, since deleted tags are already gone from every answer.
+
+It works in steps: it seals, then folds the late files in as a compaction does, then rewrites the archive files holding deleted history without it, a group of up to 256 MiB of files at a time (so it needs about that much free disk), then removes the deletion record. Writes and queries go on between the steps and wait for the one running: the fold takes as long as a compaction, and each group as long as rewriting its files. A tag deleted while a purge runs is purged too. If the server stops or crashes part way, the next start finishes or undoes the step it was in, every other tag answering as before; send the purge again to finish it. A stopped data directory is purged with [`vajradb-cli purge --dir`](cli.md#purge), the same way.
 
 ## Time unit
 

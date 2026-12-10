@@ -121,7 +121,7 @@ Deletes a tag in a stopped data directory, exactly as [`DELETE /tags`](server.md
 vajradb-cli purge --dir data
 ```
 
-Removes deleted tags' history from a stopped data directory for good, to get the disk space back or to show the data is gone. A deletion only hides a tag's history (see [Deleting a tag](server.md#deleting-a-tag)); purge rewrites every archive file holding it without it, a group of up to 256 MiB of files at a time (so it needs about that much free disk, not the archive's size again), and removes the [deletion record](data-on-disk.md#deleted-tags) once it is all gone, then prints the deletions it applied, the tags, the files removed and the bytes freed:
+Removes deleted tags' history from a stopped data directory for good, to get the disk space back or to show the data is gone; a running server does the same with [`POST /purge`](server.md#purging-deleted-tags). A deletion only hides a tag's history (see [Deleting a tag](server.md#deleting-a-tag)); purge rewrites every archive file holding it without it, a group of up to 256 MiB of files at a time (so it needs about that much free disk, not the archive's size again), and removes the [deletion record](data-on-disk.md#deleted-tags) once it is all gone, then prints the deletions it applied, the tags, the files removed and the bytes freed:
 
 ```text
 purged 1 deletion (plant/area1/TI-101): 12 files removed, 48213990 bytes freed

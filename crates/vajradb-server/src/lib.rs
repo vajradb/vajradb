@@ -35,7 +35,7 @@ use std::time::{Duration, SystemTime};
 
 use axum::Router;
 use axum_server::tls_rustls::RustlsConfig;
-use vajradb::archive::Archive;
+use vajradb::archive::{Archive, Purged};
 use vajradb::catalog::{Catalog, Codec, Unit};
 use vajradb::file::Format;
 use vajradb::snapshot::Snapshot;
@@ -255,6 +255,31 @@ impl Db {
         store.archive.delete(tag)?;
         store.snapshot.forget(tag)?;
         self.catalog.write().unwrap().remove(tag)
+    }
+
+    /// Purges deleted tags' history from disk (see docs/design.md, Storage) a step at a time
+    /// ([`Archive::purge_step`]), and says what it removed. The store's lock is taken for one
+    /// step at once, with a seal before it (so late files are folded in bit for bit): writes
+    /// and queries wait at most one step, the late files folded in, one group of files
+    /// rewritten, or the record removed. Nothing deleted: nothing changes, not even a seal. A
+    /// crash or error part way leaves the step it was in finished or undone, every other tag
+    /// answering as before; purging again carries on.
+    fn purge(&self) -> vajradb::file::Result<Purged> {
+        let mut purged = Purged::default();
+        loop {
+            // Codecs first: the store's lock is never held while waiting for the catalog's.
+            let codecs: HashMap<String, Codec> = (self.catalog.read().unwrap().tags())
+                .map(|(tag, s)| (tag.to_string(), s.codec))
+                .collect();
+            let mut store = self.store.lock().unwrap();
+            if store.archive.deletions()? == 0 {
+                return Ok(purged);
+            }
+            self.seal_store(&mut store)?;
+            if (store.archive).purge_step(|tag| codecs.get(tag).copied(), &mut purged)? {
+                return Ok(purged);
+            }
+        }
     }
 
     /// Folds the late files into the data files once there are [`COMPACT_AT`] of them. Run

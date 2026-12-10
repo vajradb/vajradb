@@ -172,7 +172,29 @@ impl Historian {
             .destructive(true)
             .idempotent(false)
             .open_world(false);
+        // Purging cannot be undone either, but purging again changes nothing more.
+        let purge = ToolAnnotations::new()
+            .read_only(false)
+            .destructive(true)
+            .idempotent(true)
+            .open_world(false);
         vec![
+            (
+                Role::Admin,
+                Tool::new(
+                    "purge",
+                    "Removes deleted tags' history from disk for good, as `POST /purge` does, \
+                     to free the space: the archive files holding it are rewritten without it, \
+                     a group at a time, while queries and writes go on. Deleted tags are \
+                     already gone from every query, so no answer changes. This cannot be \
+                     undone: confirm with the user first. Answers `tags` (the deleted tags \
+                     purged), `files` (archive files removed) and `bytes` (bytes freed); with \
+                     nothing deleted, changes nothing. Refused for a token limited to tags."
+                        .to_string(),
+                    schema(json!({}), &[]),
+                )
+                .with_annotations(purge),
+            ),
             (
                 Role::Admin,
                 Tool::new(
@@ -548,6 +570,17 @@ impl Historian {
                     .map(|tag| json!({"defined": tag}))
                     .map_err(|e| e.1)
             }
+            "purge" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Args {}
+                let _: Args = parse(args)?;
+                tokio::task::spawn_blocking(move || api::purge_all(&db, &tags))
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .map(|p| json!(p))
+                    .map_err(|e| e.1)
+            }
             "delete_tag" => {
                 #[derive(Deserialize)]
                 #[serde(deny_unknown_fields)]
@@ -773,8 +806,8 @@ impl ServerHandler for Historian {
                  Values are within each tag's `dev` of what was recorded. Quality 0 is Good; \
                  a Bad value is null. Answers are limited in rows: for long ranges use `plot` \
                  or `time_weighted`. The tools offered are the ones the token's role allows: \
-                 queries for `read`, `write_readings` for `write`, `define_tag` and `delete_tag` \
-                 for `admin`.",
+                 queries for `read`, `write_readings` for `write`, `define_tag`, `delete_tag` \
+                 and `purge` for `admin`.",
                 unit_words(unit)
             ))
     }

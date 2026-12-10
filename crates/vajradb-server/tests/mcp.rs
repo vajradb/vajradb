@@ -222,6 +222,7 @@ fn mcp_answers_as_the_http_api() {
     assert_eq!(
         names,
         [
+            "purge",
             "delete_tag",
             "define_tag",
             "write_readings",
@@ -238,19 +239,19 @@ fn mcp_answers_as_the_http_api() {
             "sql"
         ]
     );
-    for t in &tools[..3] {
+    for t in &tools[..4] {
         assert_eq!(t["annotations"]["readOnlyHint"], false, "{t}");
         assert_eq!(t["annotations"]["destructiveHint"], true, "{t}");
         let idempotent = t["name"] != "delete_tag";
         assert_eq!(t["annotations"]["idempotentHint"], idempotent, "{t}");
     }
     assert!(
-        tools[2]["description"]
+        tools[3]["description"]
             .as_str()
             .unwrap()
             .contains("milliseconds")
     );
-    for t in &tools[3..] {
+    for t in &tools[4..] {
         assert_eq!(t["annotations"]["readOnlyHint"], true, "{t}");
         assert_eq!(t["inputSchema"]["type"], "object", "{t}");
         assert!(
@@ -749,14 +750,14 @@ fn mcp_tools_follow_the_token_role() {
     assert!(
         !read
             .iter()
-            .any(|n| n == "write_readings" || n == "define_tag" || n == "delete_tag")
+            .any(|n| ["write_readings", "define_tag", "delete_tag", "purge"].contains(&&n[..]))
     );
     let write = names(&rpc(&base, Some(WRITE), "tools/list", json!({})));
     assert_eq!(write[0], "write_readings");
     assert_eq!(write.len(), 12);
     assert_eq!(
-        names(&rpc(&base, Some(ADMIN), "tools/list", json!({})))[..3],
-        ["delete_tag", "define_tag", "write_readings"]
+        names(&rpc(&base, Some(ADMIN), "tools/list", json!({})))[..4],
+        ["purge", "delete_tag", "define_tag", "write_readings"]
     );
     let tag = json!({"tag": "flow", "codec": "swinging_door", "dev": 0.5, "step": 0.1});
     let readings = json!({"readings": [
@@ -768,6 +769,7 @@ fn mcp_tools_follow_the_token_role() {
     assert!(refused(&base, WRITE, "define_tag", tag.clone()).contains("needs the admin role"));
     let flow = json!({"tag": "flow"});
     assert!(refused(&base, WRITE, "delete_tag", flow.clone()).contains("needs the admin role"));
+    assert!(refused(&base, WRITE, "purge", json!({})).contains("needs the admin role"));
     let tags = call_as(&base, READ, "tags", json!({}));
     assert_eq!(tags["structuredContent"]["tags"], json!([]));
 
@@ -895,6 +897,19 @@ fn mcp_tools_follow_the_token_role() {
             "{r}"
         );
     }
+    // An admin token purges the deleted tag's history, as POST /purge would; one limited to
+    // tags may not, since a purge applies every tag's deletions.
+    let r = call_as(&base, PLANT_ADMIN, "purge", json!({}));
+    assert_eq!(r["isError"], true, "{r}");
+    let r = call_as(&base, ADMIN, "purge", json!({}));
+    let purged = &r["structuredContent"];
+    assert_eq!(purged["tags"], json!(["flow"]), "{r}");
+    assert!(purged["files"].as_u64().unwrap() >= 1, "{r}");
+    let r = call_as(&base, ADMIN, "purge", json!({}));
+    assert_eq!(
+        r["structuredContent"],
+        json!({"tags": [], "files": 0, "bytes": 0})
+    );
     let r = call_as(&base, PLANT_ADMIN, "delete_tag", json!({"tag": "plant/x"}));
     assert_eq!(r["structuredContent"], json!({"deleted": "plant/x"}), "{r}");
 

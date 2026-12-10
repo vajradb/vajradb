@@ -39,6 +39,7 @@ pub fn router(db: Arc<Db>, local: bool) -> Router {
         .route("/plot", get(plot))
         .route("/time-weighted", get(time_weighted))
         .route("/server", get(server))
+        .route("/purge", post(purge))
         .with_state(db)
 }
 
@@ -351,6 +352,40 @@ pub(crate) fn delete(db: &Db, tags: &Tags, tag: &str) -> Answer<()> {
         Ok(false) => Err(ApiError(StatusCode::NOT_FOUND, format!("no tag {tag:?}"))),
         Err(e) => Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
     }
+}
+
+/// What `POST /purge` answers: the deleted tags whose history is gone, the archive files
+/// removed and the bytes freed ([`vajradb::archive::Purged`]).
+#[derive(Serialize)]
+pub(crate) struct PurgeAnswer {
+    tags: Vec<String>,
+    files: usize,
+    bytes: i64,
+}
+
+async fn purge(State(db): State<Arc<Db>>, limit: Limit) -> Answer<Json<PurgeAnswer>> {
+    let tags = limit.map(|e| e.0).unwrap_or_default();
+    blocking(db, move |db| Ok(Json(purge_all(db, &tags)?))).await
+}
+
+/// Purges every deleted tag's history from disk (`Db::purge`) and says what it removed;
+/// with nothing deleted, changes nothing. Refused (403) for a token limited to tags, since it
+/// applies every tag's deletions. Blocks on disk I/O and, a step at a time, the store's lock.
+pub(crate) fn purge_all(db: &Db, tags: &Tags) -> Answer<PurgeAnswer> {
+    if let Some(prefix) = tags.prefix() {
+        return Err(forbidden(format!(
+            "purging removes every deleted tag's history; the token may only write tags \
+             starting with {prefix:?}"
+        )));
+    }
+    let p = db
+        .purge()
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(PurgeAnswer {
+        tags: p.tags,
+        files: p.files,
+        bytes: p.bytes,
+    })
 }
 
 #[derive(Deserialize)]

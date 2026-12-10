@@ -1,6 +1,6 @@
 # AI agents (MCP)
 
-The server speaks the [Model Context Protocol](https://modelcontextprotocol.io) (MCP), so an AI agent (Claude Code, an IDE's agent, your own) can find and run the historian's queries itself: list the tags, read current values, query a range, run SQL. The endpoint is `/mcp` on the server's HTTP address, always on, behind the same [tokens and TLS](server.md#authentication-and-tls) as the HTTP API. With a `read` token it only reads; a `write` token adds a tool to write readings, and an `admin` token one to define tags (see [Which token](#which-token)).
+The server speaks the [Model Context Protocol](https://modelcontextprotocol.io) (MCP), so an AI agent (Claude Code, an IDE's agent, your own) can find and run the historian's queries itself: list the tags, read current values, query a range, run SQL. The endpoint is `/mcp` on the server's HTTP address, always on, behind the same [tokens and TLS](server.md#authentication-and-tls) as the HTTP API. With a `read` token it only reads; a `write` token adds a tool to write readings, and an `admin` token ones to define, delete and purge tags (see [Which token](#which-token)).
 
 ## Tools
 
@@ -20,6 +20,7 @@ The server speaks the [Model Context Protocol](https://modelcontextprotocol.io) 
 | `write_readings` (`write`) | `readings`: a list of `tag`, `t`, `v`, `q` (default 0, Good) | `written`, how many |
 | `define_tag` (`admin`) | `tag`, `codec`, `dev`, `step`, `max_gap`, `description`, `unit`, `labels` (without `codec`: the metadata alone, of a tag that exists) | `defined`, the tag |
 | `delete_tag` (`admin`) | `tag` | `deleted`, the tag |
+| `purge` (`admin`) | | `tags`, the deleted tags purged; `files`, archive files removed; `bytes`, bytes freed |
 
 The first eleven are the [HTTP queries](server.md#queries) and [SQL](sql.md) (the same read-only session as Flight SQL, whether or not `--flight` is on), with these differences, which the tools' descriptions also tell the agent:
 
@@ -32,6 +33,8 @@ The first eleven are the [HTTP queries](server.md#queries) and [SQL](sql.md) (th
 
 `delete_tag` is [`DELETE /tags`](server.md#deleting-a-tag) as a tool: the tag leaves the catalog and its history, current value and unsealed readings are gone from every answer at once, and there is no undelete through the server. Its annotations mark it destructive and not idempotent (deleting a name again after it was defined again deletes the new history), and its description tells the agent to confirm with the user first.
 
+`purge` is [`POST /purge`](server.md#purging-deleted-tags) as a tool: deleted tags' history is removed from the archive files for good, while the server goes on answering, and it answers what it removed. No query's answer changes. Its annotations mark it destructive and idempotent (purging again changes nothing more), and its description tells the agent to confirm with the user first. A token limited to tags gets a tool error: a purge applies every tag's deletions.
+
 ## Which token
 
 The tools an agent is offered (`tools/list`) are the ones its token's role allows, and calling another is refused:
@@ -40,7 +43,7 @@ The tools an agent is offered (`tools/list`) are the ones its token's role allow
 |---|---|---|
 | answer questions about the data | `read` | the queries |
 | also record readings (a backfill from a file, a derived value, an operator note as a tag) | `write` | and `write_readings` |
-| also set up, change or delete tags | `admin` | and `define_tag` and `delete_tag` |
+| also set up, change or delete tags, and purge deleted ones | `admin` | and `define_tag`, `delete_tag` and `purge` |
 
 Give an agent the lowest role that does the job, in a token of its own so it can be revoked alone. **An agent with `write` can write any tag in the catalog**, including ones fed by connectors, and a reading at an existing time replaces the recorded one, unless its token is [limited to tags starting with a prefix](server.md#1-make-tokens) (`write:derived/`, say): then `write_readings`, `define_tag` and `delete_tag` say so in their descriptions, and a call naming another tag is a tool error, with nothing written. The limit is on writes: the agent still reads every tag. Without `--tokens` every tool is offered.
 
