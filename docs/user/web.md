@@ -20,7 +20,7 @@ Choosing a tag shows its name, description, current value with its unit, [qualit
 
 The trend shows the last 24 hours at first. The buttons choose the last hour, 8 hours, 24 hours, 7 days or 30 days, and **From** and **To** any range, shown with **Show** (which also refreshes the current value). Dragging across the trend zooms in to the stretch dragged across; **Back** returns to the range before.
 
-The trend comes from [`/plot`](server.md#queries), one interval per pixel of its width, so it shows every peak and dip at any range without reading every value. It is drawn as the tag is read: straight lines between points, or each value held until the next for a `deadband` tag. Uncertain stretches are drawn in orange, and Bad ones as a red band with no line, from the Bad point to the next one.
+The trend comes from [`/plot`](server.md#queries), one interval per pixel of its width, so it shows every peak and dip at any range without reading every value. It is drawn as the tag is read: straight lines between points, or each value held until the next for a `deadband` tag. It starts at the left edge with the value in force at the range's start ([`/interpolated`](server.md#queries) there, or the current value when the tag's last reading is before the range), so a value held from before the range or a long gap still shows, and a `deadband` tag's last value is held to the right edge (or now). Uncertain stretches are drawn in orange, and Bad ones as a red band with no line, from the Bad point to the next one.
 
 All times are shown in the browser's time zone. The server's [time unit](server.md#time-unit) is read from its `vajradb-time-unit` header, and times are sent to it in that unit.
 
@@ -35,4 +35,3 @@ Below the trend, the recorded values in the range are listed 200 at a time (**Mo
 - The page reads, it does not write: defining tags, writing readings and deleting are done with the API, the [command-line tool](cli.md) or [MCP](mcp.md).
 - It shows one tag at a time.
 - The trend's time axis is in milliseconds, as a browser's clock is: a range shorter than a millisecond cannot be zoomed into, though the recorded values keep their exact times.
-- The trend starts at the first stored point in the range: a value held from before the range is not drawn up to its start.

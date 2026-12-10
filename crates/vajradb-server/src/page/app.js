@@ -284,11 +284,37 @@ async function loadPlot() {
   const range = state.range;
   // One interval per pixel: /plot gives at most four points each.
   const width = Math.max(1, Math.round($("chart").clientWidth - MARGIN.left - MARGIN.right));
-  const r = await api("plot?" + rangeQuery() + "&intervals=" + width + "&bad=null");
-  const points = await r.json();
+  const [points, first] = await Promise.all([
+    api("plot?" + rangeQuery() + "&intervals=" + width + "&bad=null").then((r) => r.json()),
+    valueAt(tag, toUnit(range.from)),
+  ]);
   if (state.tag.tag !== tag || state.range !== range) return;
-  state.points = points.map((p) => ({ t: toMs(p.t), v: p.v, q: p.q })).sort((a, b) => a.t - b.t);
+  points.sort((a, b) => a.t - b.t);
+  // The value in force at the range's start, so the line starts at the left edge.
+  if (first && (!points.length || toMs(points[0].t) > range.from)) points.unshift(first);
+  state.points = points.map((p) => ({ t: toMs(p.t), v: p.v, q: p.q }));
+  // A held value is in force until the next point, after the range: draw it to the right edge.
+  const last = state.points[state.points.length - 1];
+  const edge = Math.min(range.to, Date.now());
+  if (state.tag.codec === "deadband" && last && !isBad(last.q) && last.t < edge) {
+    state.points.push({ ...last, t: edge });
+  }
   draw();
+}
+
+// The value in force at `t` (in the directory's unit) as a point at `t`, or null if there is
+// none. /interpolated gives it between two stored points; after the last one, the current
+// value is in force if it is no later than `t`.
+async function valueAt(tag, t) {
+  const [p] = await (await api("interpolated?tag=" + enc(tag) + "&start=" + t + "&end=" + t + "&interval=1")).json();
+  if (p.q !== null) return p;
+  try {
+    const now = await (await api("snapshot?bad=null&tag=" + enc(tag))).json();
+    return BigInt(now.t) <= BigInt(t) ? { t, v: now.v, q: now.q } : null;
+  } catch (e) {
+    if (e instanceof HttpError && e.status === 404) return null;
+    throw e;
+  }
 }
 
 // Round numbers between lo and hi, about n of them.

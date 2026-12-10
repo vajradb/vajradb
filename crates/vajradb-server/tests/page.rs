@@ -9,6 +9,7 @@ use vajradb_server::{Config, Server};
 const READ: &str = "read-token-0123456789abcdef0123456789abcdef";
 const ADMIN: &str = "admin-token-0123456789abcdef0123456789abcde";
 const TAG: &str = "plant/area1/TI-101";
+const HELD: &str = "zone/LT-102";
 
 fn hex_sha256(s: &str) -> String {
     let d = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, s.as_bytes());
@@ -129,6 +130,17 @@ fn fill(base: &str, admin: Option<&str>, t0: i64) {
         })
         .collect();
     send(base, "POST", "points", admin, Value::Array(readings));
+
+    // A held tag: 1.0 from t0 to t0 + 10, then 5.0.
+    send(
+        base,
+        "PUT",
+        "tags",
+        admin,
+        serde_json::json!({"tag": HELD, "codec": "deadband", "dev": 0.5}),
+    );
+    let readings = serde_json::json!([{"tag": HELD, "t": t0, "v": 1.0}, {"tag": HELD, "t": t0 + 10, "v": 5.0}]);
+    send(base, "POST", "points", admin, readings);
 }
 
 /// Makes the requests `app.js` makes, as it makes them, and checks the answers are what it
@@ -191,6 +203,29 @@ fn requests_answer(base: &str, token: Option<&str>, unit: &str, t0: i64) {
         let bad = p["q"].as_u64().unwrap() >= 0x8000_0000;
         assert_eq!(p["v"].is_null(), bad, "{p}");
     }
+
+    // The value in force at a trend's start: held between stored points, none after the
+    // last one, where the current value, no later, is in force.
+    let at = |t: i64| {
+        let a = request(&format!(
+            "interpolated?tag=zone%2FLT-102&start={t}&end={t}&interval=1"
+        ));
+        assert!(a.body.contains(&format!("\"t\":{t}")), "{}", a.body);
+        a.json()[0].clone()
+    };
+    let held = at(t0 + 5);
+    assert_eq!(
+        (held["v"].as_f64(), held["q"].as_u64()),
+        (Some(1.0), Some(0))
+    );
+    assert!(at(t0 + 20)["q"].is_null());
+    let now = request("snapshot?bad=null&tag=zone%2FLT-102");
+    assert!(
+        now.body.contains(&format!("\"t\":{}", t0 + 10)),
+        "{}",
+        now.body
+    );
+    assert_eq!(now.json()["v"].as_f64(), Some(5.0));
 
     // Recorded values in pages: the times and `next` are exact in the body, as the script
     // reads them, and the pages together are every reading.
