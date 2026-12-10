@@ -121,7 +121,13 @@ Deletes a tag in a stopped data directory, exactly as [`DELETE /tags`](server.md
 vajradb-cli purge --dir data
 ```
 
-Removes deleted tags' history from a stopped data directory for good, to get the disk space back or to show the data is gone. A deletion only hides a tag's history (see [Deleting a tag](server.md#deleting-a-tag)); purge rewrites every archive file holding it without it, and removes the [deletion record](data-on-disk.md#deleted-tags) once it is all gone, then prints how many deletions it applied. It is a [compaction](#compact) too: it seals first and folds every late file into the data files, so the late files go as well. Every other tag answers exactly as before, while it runs and after; if it is stopped part way (killed, or the power fails), the next open of the directory finishes or undoes it, and running it again completes it. A name deleted, purged and defined again starts empty. A directory with nothing deleted (such as one from 0.1) is left exactly as it is, and it prints `nothing to purge`. It takes the directory's lock, as `compact` does, and `--format vortex|parquet` picks the format of the files it writes. There is no undo: back up the directory first if you might want the data.
+Removes deleted tags' history from a stopped data directory for good, to get the disk space back or to show the data is gone. A deletion only hides a tag's history (see [Deleting a tag](server.md#deleting-a-tag)); purge rewrites every archive file holding it without it, a group of up to 256 MiB of files at a time (so it needs about that much free disk, not the archive's size again), and removes the [deletion record](data-on-disk.md#deleted-tags) once it is all gone, then prints the deletions it applied, the tags, the files removed and the bytes freed:
+
+```text
+purged 1 deletion (plant/area1/TI-101): 12 files removed, 48213990 bytes freed
+```
+
+It is a [compaction](#compact) too: it seals first and folds every late file into the data files, so the late files go as well. Every other tag answers exactly as before, while it runs and after; if it is stopped part way (killed, or the power fails), the next open of the directory finishes or undoes the group it was in, and running it again carries on from there. A name deleted, purged and defined again starts empty. A directory with nothing deleted (such as one from 0.1) is left exactly as it is, and it prints `nothing to purge`. It takes the directory's lock, as `compact` does, and `--format vortex|parquet` picks the format of the files it writes. There is no undo: back up the directory first if you might want the data.
 
 ## inspect
 

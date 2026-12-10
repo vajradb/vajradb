@@ -14,6 +14,7 @@ Every notable change to VajraDB is listed here. The format follows [Keep a Chang
 ### Changed
 
 - **Small archive files are merged as they pile up**, so the summaries the server keeps in memory grow with the readings stored, not with the number of seals: before storing a seal, once there are 64 small data files, the oldest are merged into larger ones (each tag's blocks joined), behind the compaction journal; answers are unchanged. Measured with 1,000 tags sealed every 600 s, a month of seals took 1.26 GB of memory and 117 s to open; it now takes about 30 MB and 25 ms (docs/design.md, Storage; docs/user/data-on-disk.md, Merged files). Directories from 0.1.x open as they are and are merged as new seals arrive.
+- **`vajradb-cli purge` needs at most about 256 MiB of extra disk** (one group of files) instead of up to the archive's size again: it rewrites the files holding deleted tags' history a group at a time, each group its own crash-safe step, and removes `archive/deleted` after the last; it now also prints the tags purged, the files removed and the bytes freed (docs/design.md, Storage; docs/user/cli.md, purge).
 - **Opening a data directory with many archive files is much faster**: each tag's summaries are sorted once, not as each file is read.
 
 ## [0.1.2] - 2026-12-09

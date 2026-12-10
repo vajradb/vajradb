@@ -110,7 +110,10 @@ fn unknown_files_are_left_alone() {
     assert!(dir.join("archive/empty").is_dir());
     assert_eq!(planted(&dir), before);
     // Purged: the deleted tag's history goes, the planted files stay.
-    assert_eq!(archive.purge(|_| Some(Codec::Lossless)).unwrap(), 1);
+    assert_eq!(
+        archive.purge(|_| Some(Codec::Lossless)).unwrap().tags.len(),
+        1
+    );
     assert!(!dir.join("archive/deleted").exists());
     assert_eq!(planted(&dir), before);
     drop((catalog, archive, snapshot));

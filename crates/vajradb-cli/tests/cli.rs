@@ -1713,7 +1713,7 @@ fn purge_removes_deleted_history_through_a_kill() {
     assert!(killed > 0, "never killed while running");
 
     let text = ok(&["purge", "--dir", d]);
-    assert!(text.contains("purged 1 deletion"), "{text}");
+    assert!(text.contains("purged 1 deletion (TI-1): "), "{text}");
     assert!(!data.join("archive/deleted").exists());
     // No file holds the deleted tag's blocks any more, hidden or not.
     for e in std::fs::read_dir(data.join("archive")).unwrap() {

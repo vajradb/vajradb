@@ -968,17 +968,25 @@ fn delete(a: Args) -> Result<()> {
 }
 
 /// Purges deleted tags' history from a stopped data directory ([`Archive::purge`]): seals,
-/// so answers stay bit for bit, then rewrites the files holding it without it. A directory
-/// with no deletion record is left as it is, not even sealed.
+/// so answers stay bit for bit, then rewrites the files holding it without it, a group at a
+/// time, and prints what it removed. A directory with no deletion record is left as it is,
+/// not even sealed.
 fn purge(a: Args) -> Result<()> {
     let mut d = stopped(&a, "purge")?;
-    if d.archive.deletions()? == 0 {
+    let n = d.archive.deletions()?;
+    if n == 0 {
         println!("nothing to purge");
         return Ok(());
     }
     d.snapshot.seal(|blocks| d.archive.write(blocks))?;
-    let n = d.archive.purge(|tag| d.catalog.get(tag).map(|s| s.codec))?;
-    println!("purged {n} deletion{}", if n == 1 { "" } else { "s" });
+    let p = d.archive.purge(|tag| d.catalog.get(tag).map(|s| s.codec))?;
+    println!(
+        "purged {n} deletion{} ({}): {} files removed, {} bytes freed",
+        if n == 1 { "" } else { "s" },
+        p.tags.join(", "),
+        p.files,
+        p.bytes
+    );
     Ok(())
 }
 
