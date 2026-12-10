@@ -4,6 +4,10 @@ Every notable change to VajraDB is listed here. The format follows [Keep a Chang
 
 ## [Unreleased]
 
+### Added
+
+- **Discovery rules for OPC UA browse**: `vajradb-opcua browse --rules FILE` chooses the variables that become tags and names them, a rule per line (`include` or `exclude`; by browse path or name glob, by the type definition of the variable or an object above it, by data type; a tag template from the browse path), and `--known nodes.tsv` lists only the variables the node list does not have yet, so a scheduled run writes newly found nodes to a file for review, never to the node list (docs/user/opcua.md, Discovery rules).
+
 ## [0.3.0-rc.1] - 2026-12-10
 
 A release candidate for 0.3.0, and the first run of the release workflow that publishes the Python client to PyPI.

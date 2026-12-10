@@ -1,5 +1,6 @@
-//! `vajradb-opcua browse`: lists an OPC UA server's variables in the node-list format, and
-//! with `--metadata`, their descriptions and engineering units as a tag metadata file.
+//! `vajradb-opcua browse`: lists an OPC UA server's variables in the node-list format, chosen
+//! and named by rules if given, and with `--metadata`, their descriptions and engineering units
+//! as a tag metadata file.
 
 use std::collections::HashSet;
 
@@ -9,14 +10,19 @@ use opcua::types::{
     ByteString, EUInformation, NodeClass, NodeClassMask, NodeId, ObjectId, ReadValueId,
     ReferenceTypeId, TimestampsToReturn, Variant,
 };
+use vajradb_opcua::{Browsed, Rule};
 
 /// Nodes asked about in one request.
 const CHUNK: usize = 500;
 
-/// A variable found by [`browse`]: its node id and its browse path below the root.
+/// A variable found by [`browse`]: its node id, its browse path below the root, the type
+/// definition of each node on that path (null where the server gives none), and its DataType
+/// (`None` if the server did not say).
 pub struct Found {
     pub node: NodeId,
     pub path: Vec<String>,
+    pub types: Vec<NodeId>,
+    pub data_type: Option<NodeId>,
 }
 
 /// The variables below `root`, breadth first along hierarchical references (not properties),
@@ -35,7 +41,7 @@ pub async fn browse(
     let server = NodeId::from(ObjectId::Server);
     let property = NodeId::from(ReferenceTypeId::HasProperty);
     let mut seen = HashSet::from([root.clone()]);
-    let mut level = vec![(root.clone(), vec![])];
+    let mut level = vec![(root.clone(), vec![], vec![])];
     let mut variables = vec![];
     let mut stopped = false;
     let mut down = 0;
@@ -51,8 +57,9 @@ pub async fn browse(
                 break;
             }
             let hierarchical = ReferenceTypeId::HierarchicalReferences;
-            let results = references(session, chunk.iter().map(|(n, _)| n), hierarchical).await?;
-            for ((_, path), refs) in chunk.iter().zip(results) {
+            let results =
+                references(session, chunk.iter().map(|(n, _, _)| n), hierarchical).await?;
+            for ((_, path, types), refs) in chunk.iter().zip(results) {
                 for r in refs {
                     let node = r.node_id.node_id;
                     if r.reference_type_id == property
@@ -68,13 +75,22 @@ pub async fn browse(
                     }
                     let mut path = path.clone();
                     path.push(r.browse_name.name.to_string());
+                    let mut types = types.clone();
+                    let t = r.type_definition;
+                    types.push(if t.server_index == 0 {
+                        t.node_id
+                    } else {
+                        NodeId::null()
+                    });
                     if r.node_class == NodeClass::Variable {
                         variables.push(Found {
                             node: node.clone(),
                             path: path.clone(),
+                            types: types.clone(),
+                            data_type: None,
                         });
                     }
-                    next.push((node, path));
+                    next.push((node, path, types));
                 }
             }
         }
@@ -83,9 +99,13 @@ pub async fn browse(
         }
         level = next;
     }
-    let numbers = numeric(session, &variables).await?;
-    let found = variables.into_iter().zip(numbers).filter(|(_, n)| *n);
-    Ok((found.map(|(v, _)| v).collect(), stopped))
+    let kinds = numeric(session, &variables).await?;
+    let found = variables
+        .into_iter()
+        .zip(kinds)
+        .filter(|(_, (number, _))| *number)
+        .map(|(v, (_, data_type))| Found { data_type, ..v });
+    Ok((found.collect(), stopped))
 }
 
 /// The forward references of type `kind` (and its subtypes) of each node to objects and
@@ -147,9 +167,12 @@ fn continuations(start: usize, results: &[BrowseResult]) -> Vec<(usize, ByteStri
         .collect()
 }
 
-/// For each variable, whether it may hold a number or a Boolean: its DataType is not known to
-/// be anything else, and its ValueRank is not that of an array.
-async fn numeric(session: &Session, variables: &[Found]) -> Result<Vec<bool>, String> {
+/// For each variable, whether it may hold a number or a Boolean (its DataType is not known to
+/// be anything else, and its ValueRank is not that of an array), and its DataType.
+async fn numeric(
+    session: &Session,
+    variables: &[Found],
+) -> Result<Vec<(bool, Option<NodeId>)>, String> {
     let mut out = Vec::with_capacity(variables.len());
     for chunk in variables.chunks(CHUNK / 2) {
         let read: Vec<ReadValueId> = chunk
@@ -167,13 +190,14 @@ async fn numeric(session: &Session, variables: &[Found]) -> Result<Vec<bool>, St
             .await
             .map_err(|e| format!("reading data types: {e}"))?;
         for pair in values.chunks(2) {
-            let number = match &pair[0].value {
-                Some(Variant::NodeId(t)) => vajradb_opcua::maybe_number(t),
-                _ => true,
+            let data_type = match &pair[0].value {
+                Some(Variant::NodeId(t)) => Some((**t).clone()),
+                _ => None,
             };
+            let number = data_type.as_ref().is_none_or(vajradb_opcua::maybe_number);
             // -1 scalar, -2 any, -3 scalar or one dimension; 0 and up are arrays.
             let scalar = !matches!(pair.get(1).and_then(|v| v.value.as_ref()), Some(Variant::Int32(r)) if *r >= 0);
-            out.push(number && scalar);
+            out.push((number && scalar, data_type));
         }
     }
     Ok(out)
@@ -248,16 +272,27 @@ pub async fn about(session: &Session, variables: &[Found]) -> Result<Vec<About>,
     Ok(out)
 }
 
-/// Each variable's tag, sorted, and its index in `found`: its browse path
-/// ([`vajradb_opcua::tag_for`]), with `_2`, `_3`, ... added to a tag already taken.
-fn tags(found: &[Found]) -> Vec<(String, usize)> {
+/// The variables of `found` to list, with their tags, sorted by tag: each one `rules` give a tag
+/// ([`vajradb_opcua::choose`]; all of them under their browse path without rules), but for the
+/// nodes in `known` (a node list); `_2`, `_3`, ... added to a tag already taken, in `known` too.
+/// Each comes with its index in `found`.
+pub fn tags(found: &[Found], rules: &[Rule], known: &[(NodeId, String)]) -> Vec<(String, usize)> {
+    let known_nodes: HashSet<&NodeId> = known.iter().map(|(n, _)| n).collect();
     let mut tagged: Vec<(String, usize)> = found
         .iter()
         .enumerate()
-        .map(|(i, f)| (vajradb_opcua::tag_for(&f.path), i))
+        .filter(|(_, f)| !known_nodes.contains(&f.node))
+        .filter_map(|(i, f)| {
+            let node = Browsed {
+                path: &f.path,
+                types: &f.types,
+                data_type: f.data_type.as_ref(),
+            };
+            Some((vajradb_opcua::choose(rules, &node)?, i))
+        })
         .collect();
     tagged.sort();
-    let mut used = HashSet::new();
+    let mut used: HashSet<String> = known.iter().map(|(_, t)| t.clone()).collect();
     tagged
         .into_iter()
         .map(|(tag, i)| {
@@ -271,18 +306,18 @@ fn tags(found: &[Found]) -> Vec<(String, usize)> {
         .collect()
 }
 
-/// The node list lines for `found`, sorted by tag (see [`tags`]).
-pub fn lines(found: &[Found]) -> Vec<String> {
-    tags(found)
-        .into_iter()
-        .map(|(tag, i)| format!("{}\t{tag}", found[i].node))
+/// The node list lines of `tagged` (from [`tags`]).
+pub fn lines(found: &[Found], tagged: &[(String, usize)]) -> Vec<String> {
+    tagged
+        .iter()
+        .map(|(tag, i)| format!("{}\t{tag}", found[*i].node))
         .collect()
 }
 
-/// The tag metadata file lines for `found` and its [`about`], with the tags of [`lines`]:
+/// The tag metadata file lines for `tagged` (from [`tags`]) and the [`about`] of `found`:
 /// `tag<TAB>description<TAB>unit` for each variable with either, control characters (which
 /// the catalog refuses) as spaces.
-pub fn metadata_lines(found: &[Found], about: &[About]) -> Vec<String> {
+pub fn metadata_lines(about: &[About], tagged: &[(String, usize)]) -> Vec<String> {
     let clean = |s: &str| -> String {
         let s: String = s
             .chars()
@@ -290,10 +325,10 @@ pub fn metadata_lines(found: &[Found], about: &[About]) -> Vec<String> {
             .collect();
         s.trim().to_string()
     };
-    tags(found)
-        .into_iter()
+    tagged
+        .iter()
         .filter_map(|(tag, i)| {
-            let (d, u) = (clean(&about[i].description), clean(&about[i].unit));
+            let (d, u) = (clean(&about[*i].description), clean(&about[*i].unit));
             (!d.is_empty() || !u.is_empty()).then(|| format!("{tag}\t{d}\t{u}"))
         })
         .collect()

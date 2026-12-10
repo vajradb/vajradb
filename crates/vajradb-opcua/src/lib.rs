@@ -1,6 +1,7 @@
 //! The parts of the `vajradb-opcua` connector that need no connection: reading the node list
 //! ([`nodes`]), turning an OPC UA data value into a reading ([`reading`]), and what browsing
-//! keeps and suggests ([`maybe_number`], [`tag_for`]). Times are milliseconds since the Unix
+//! keeps and suggests ([`maybe_number`], [`tag_for`]), and the rules choosing and naming what
+//! it lists ([`rules`], [`choose`], [`glob`]). Times are milliseconds since the Unix
 //! epoch. The binary (`src/main.rs`) subscribes, buffers and sends.
 
 use std::collections::HashSet;
@@ -116,8 +117,190 @@ pub fn maybe_number(t: &NodeId) -> bool {
 /// names joined by `/`, with tabs, line breaks and other control characters, which a node list
 /// cannot hold, as `_`.
 pub fn tag_for(path: &[String]) -> String {
-    path.join("/")
-        .chars()
+    clean(&path.join("/"))
+}
+
+/// A browse rule: whether the variables it matches become tags (`include`) or not, what they
+/// must match (every condition given), and for an `include`, the tag template.
+#[derive(Debug, PartialEq)]
+pub struct Rule {
+    pub include: bool,
+    /// A glob over the browse path joined by `/` ([`glob`]).
+    pub path: Option<String>,
+    /// A glob over the variable's own browse name.
+    pub name: Option<String>,
+    /// A type definition the variable or a node above it on its path has (exactly, not a
+    /// subtype).
+    pub type_definition: Option<NodeId>,
+    /// The variable's DataType (exactly).
+    pub data_type: Option<NodeId>,
+    /// The tag: `{path}`, `{name}`, `{N}` (the Nth browse name from the top) and `{-N}` (the
+    /// Nth from the variable) replaced; [`tag_for`] when `None`.
+    pub tag: Option<String>,
+}
+
+/// A browsed variable, as rules see it: its browse path (from below the root), the type
+/// definition of each node on it (null where a node has none), and its DataType if read.
+pub struct Browsed<'a> {
+    pub path: &'a [String],
+    pub types: &'a [NodeId],
+    pub data_type: Option<&'a NodeId>,
+}
+
+/// The browse rules file: one rule per line, `include` or `exclude` then tab-separated
+/// conditions, `path=GLOB`, `name=GLOB`, `type=NODE ID`, `datatype=NODE ID`, and for an
+/// `include`, `tag=TEMPLATE`. Blank lines and lines starting with `#` are skipped.
+///
+/// Errors, naming the line, on another first word, an unknown or repeated key, a node id that
+/// does not parse, a `tag` on an `exclude`, or a template with an unknown `{...}` or an
+/// unclosed `{`.
+pub fn rules(text: &str) -> Result<Vec<Rule>, String> {
+    let mut out = vec![];
+    for (i, line) in text.lines().enumerate() {
+        let at = |m: &str| format!("line {}: {m}", i + 1);
+        if line.trim().is_empty() || line.trim_start().starts_with('#') {
+            continue;
+        }
+        let mut fields = line.split('\t').map(str::trim).filter(|f| !f.is_empty());
+        let include = match fields.next() {
+            Some("include") => true,
+            Some("exclude") => false,
+            _ => {
+                return Err(at(
+                    "expected include or exclude, then tab-separated conditions",
+                ));
+            }
+        };
+        let mut rule = Rule {
+            include,
+            path: None,
+            name: None,
+            type_definition: None,
+            data_type: None,
+            tag: None,
+        };
+        for field in fields {
+            let (key, value) = field
+                .split_once('=')
+                .ok_or_else(|| at(&format!("{field:?} is not key=value")))?;
+            let id = || {
+                value
+                    .parse::<NodeId>()
+                    .map_err(|_| at(&format!("{value:?} is not a node id")))
+            };
+            let repeated = match key {
+                "path" => rule.path.replace(value.into()).is_some(),
+                "name" => rule.name.replace(value.into()).is_some(),
+                "type" => rule.type_definition.replace(id()?).is_some(),
+                "datatype" => rule.data_type.replace(id()?).is_some(),
+                "tag" if !include => return Err(at("an exclude rule has no tag")),
+                "tag" => {
+                    // A path long enough for any index checks the template's form.
+                    expand(value, &vec![String::new(); 1 << 16]).map_err(|e| at(&e))?;
+                    rule.tag.replace(value.into()).is_some()
+                }
+                _ => return Err(at(&format!("unknown key {key:?}"))),
+            };
+            if repeated {
+                return Err(at(&format!("{key} is given twice")));
+            }
+        }
+        out.push(rule);
+    }
+    Ok(out)
+}
+
+/// The tag of `node` under `rules`: the first rule whose conditions it all meets decides;
+/// `None` if that rule is an `exclude`, or if no rule matches. An `include` whose template
+/// names a browse name the path does not have (`{4}` on a path of three) does not match.
+/// With no rules at all, every variable is included under [`tag_for`].
+pub fn choose(rules: &[Rule], node: &Browsed) -> Option<String> {
+    if rules.is_empty() {
+        return Some(tag_for(node.path));
+    }
+    let joined = node.path.join("/");
+    let name = node.path.last().map_or("", String::as_str);
+    for r in rules {
+        let tag = match &r.tag {
+            Some(t) if r.include => match expand(t, node.path) {
+                Ok(tag) => tag,
+                Err(_) => continue,
+            },
+            _ => tag_for(node.path),
+        };
+        let matches = r.path.as_ref().is_none_or(|g| glob(g, &joined))
+            && r.name.as_ref().is_none_or(|g| glob(g, name))
+            && r.type_definition
+                .as_ref()
+                .is_none_or(|t| node.types.contains(t))
+            && r.data_type
+                .as_ref()
+                .is_none_or(|t| node.data_type == Some(t));
+        if matches {
+            return r.include.then(|| clean(&tag)).filter(|t| !t.is_empty());
+        }
+    }
+    None
+}
+
+/// `template` with `{path}`, `{name}`, `{N}` and `{-N}` replaced from `path`; an error for an
+/// unknown placeholder, an unclosed `{`, or an index the path does not have.
+fn expand(template: &str, path: &[String]) -> Result<String, String> {
+    let mut out = String::new();
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        out += &rest[..open];
+        let close = rest[open..]
+            .find('}')
+            .ok_or(format!("unclosed {{ in tag {template:?}"))?;
+        let key = &rest[open + 1..open + close];
+        let index = key.parse::<i64>().ok().and_then(|n| match n {
+            1.. => path.get(n as usize - 1),
+            ..0 => path
+                .len()
+                .checked_sub(n.unsigned_abs() as usize)
+                .map(|i| &path[i]),
+            0 => None,
+        });
+        match (key, index) {
+            ("path", _) => out += &path.join("/"),
+            ("name", _) => out += path.last().map_or("", String::as_str),
+            (_, Some(part)) => out += part,
+            _ if key.parse::<i64>().is_ok_and(|n| n != 0) => {
+                return Err(format!("{{{key}}} is past the browse path"));
+            }
+            _ => return Err(format!("unknown {{{key}}} in tag {template:?}")),
+        }
+        rest = &rest[open + close + 1..];
+    }
+    Ok(out + rest)
+}
+
+/// Whether `text` matches the glob `pattern`: `?` is one character and `*` any run of them,
+/// neither crossing a `/`; `**` is any run, across `/` too, and `**/` also matches nothing.
+// ponytail: backtracking, exponential on many `*`s; fine for rule-sized patterns.
+pub fn glob(pattern: &str, text: &str) -> bool {
+    fn go(p: &[char], s: &[char]) -> bool {
+        match p {
+            [] => s.is_empty(),
+            ['*', '*', '/', rest @ ..] => {
+                go(rest, s) || (0..s.len()).any(|i| s[i] == '/' && go(rest, &s[i + 1..]))
+            }
+            ['*', '*', rest @ ..] => (0..=s.len()).any(|i| go(rest, &s[i..])),
+            ['*', rest @ ..] => (0..=s.len())
+                .take_while(|&i| i == 0 || s[i - 1] != '/')
+                .any(|i| go(rest, &s[i..])),
+            ['?', rest @ ..] => matches!(s, [c, ..] if *c != '/') && go(rest, &s[1..]),
+            [c, rest @ ..] => s.first() == Some(c) && go(rest, &s[1..]),
+        }
+    }
+    let (p, s): (Vec<char>, Vec<char>) = (pattern.chars().collect(), text.chars().collect());
+    go(&p, &s)
+}
+
+/// `s` with control characters, which a node list cannot hold, as `_`.
+fn clean(s: &str) -> String {
+    s.chars()
         .map(|c| if c.is_control() { '_' } else { c })
         .collect()
 }
@@ -126,6 +309,104 @@ pub fn tag_for(path: &[String]) -> String {
 mod tests {
     use super::*;
     use opcua::types::{DateTime, StatusCode};
+
+    #[test]
+    fn globs() {
+        for (p, s, want) in [
+            ("Line1/*/PV", "Line1/Pump1/PV", true),
+            ("Line1/*/PV", "Line1/Area/Pump1/PV", false),
+            ("Line1/**/PV", "Line1/Area/Pump1/PV", true),
+            ("Line1/**/PV", "Line1/PV", true),
+            ("**/PV", "PV", true),
+            ("**", "a/b", true),
+            ("*PV", "a/PV", false),
+            ("Pump?", "Pump1", true),
+            ("Pump?", "Pump12", false),
+            ("*Spare*", "MySpare2", true),
+            ("PV", "pv", false),
+        ] {
+            assert_eq!(glob(p, s), want, "{p} {s}");
+        }
+    }
+
+    #[test]
+    fn rules_choose_tags() {
+        let text = "# rules\n\
+                    exclude\tname=*Spare*\n\
+                    include\ttype=ns=2;s=MotorType\ttag=motors/{-2}/{name}\n\
+                    include\tpath=Line1/**\tdatatype=i=11\ttag=l1/{2}/{3}\n\
+                    include\tpath=Line1/*/PV\n";
+        let rules = rules(text).unwrap();
+        assert_eq!(rules.len(), 4);
+        let s = |p: &[&str]| p.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let motor = NodeId::new(2, "MotorType");
+        let double = NodeId::new(0, 11u32);
+        let none = NodeId::null();
+        let tag = |path: &[&str], types: &[NodeId], dt: Option<&NodeId>| {
+            let path = s(path);
+            choose(
+                &rules,
+                &Browsed {
+                    path: &path,
+                    types,
+                    data_type: dt,
+                },
+            )
+        };
+        let two = [none.clone(), none.clone()];
+        assert_eq!(
+            tag(
+                &["Line1", "M1", "Speed"],
+                &[none.clone(), motor.clone(), none.clone()],
+                None
+            ),
+            Some("motors/M1/Speed".into())
+        );
+        assert_eq!(
+            tag(
+                &["Line1", "M1", "Spare"],
+                &[none.clone(), motor.clone(), none.clone()],
+                None
+            ),
+            None
+        );
+        let three = [none.clone(), none.clone(), none.clone()];
+        assert_eq!(
+            tag(&["Line1", "P1", "PV"], &three, Some(&double)),
+            Some("l1/P1/PV".into())
+        );
+        // Not a Double: the next rule.
+        assert_eq!(
+            tag(&["Line1", "P1", "PV"], &three, Some(&NodeId::new(0, 6u32))),
+            Some("Line1/P1/PV".into())
+        );
+        // {3} is past a path of two: that rule does not match, and no other does.
+        assert_eq!(tag(&["Line1", "PV"], &two, Some(&double)), None);
+        assert_eq!(tag(&["Line2", "P1", "PV"], &three, None), None);
+        // No rules: everything, as browse suggests.
+        let path = s(&["a", "b"]);
+        let all = Browsed {
+            path: &path,
+            types: &two,
+            data_type: None,
+        };
+        assert_eq!(choose(&[], &all), Some("a/b".into()));
+
+        for (bad, error) in [
+            ("keep\tname=x", "line 1: expected include"),
+            ("include\tname", "line 1: \"name\" is not key=value"),
+            ("include\tcolour=red", "line 1: unknown key \"colour\""),
+            ("include\tname=a\tname=b", "line 1: name is given twice"),
+            ("\ninclude\ttype=x", "line 2: \"x\" is not a node id"),
+            ("exclude\ttag=a", "line 1: an exclude rule has no tag"),
+            ("include\ttag={nme}", "line 1: unknown {nme}"),
+            ("include\ttag={0}", "line 1: unknown {0}"),
+            ("include\ttag=a{1", "line 1: unclosed {"),
+        ] {
+            let e = super::rules(bad).unwrap_err();
+            assert!(e.starts_with(error), "{bad:?}: {e}");
+        }
+    }
 
     #[test]
     fn browsed_types_and_tags() {

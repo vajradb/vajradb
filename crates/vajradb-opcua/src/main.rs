@@ -11,7 +11,8 @@
 //!
 //! On SIGHUP it rereads the node list: it subscribes to the nodes added, drops those removed
 //! and keeps the others as they are. `vajradb-opcua browse` lists a server's variables in the
-//! node-list format instead (`src/browse.rs`).
+//! node-list format instead (`src/browse.rs`), chosen and named by rules if given, and only
+//! those not in a node list with `--known`, for review.
 //!
 //! Usage: see `USAGE` and `BROWSE_USAGE`, and the user guide (docs/user/opcua.md).
 
@@ -60,14 +61,19 @@ const USAGE: &str = "usage: vajradb-opcua --nodes FILE [--endpoint URL] [--serve
 On SIGHUP it rereads the node list. To list a server's variables: vajradb-opcua browse --help";
 
 const BROWSE_USAGE: &str = "usage: vajradb-opcua browse [--endpoint URL] [--root NODE] \
-[--depth N] [--max-nodes N] [--metadata FILE]
+[--depth N] [--max-nodes N] [--rules FILE] [--known FILE] [--metadata FILE]
 Prints the variables below NODE as a node list (`node id<TAB>tag`), the tag suggested from each
-variable's browse path. Variables the server says are not numbers or Booleans, and arrays, are
-left out.
+variable's browse path, or chosen and named by rules. Variables the server says are not numbers
+or Booleans, and arrays, are left out.
   --endpoint   OPC UA server to browse (default: opc.tcp://127.0.0.1:4840/)
   --root       node to start from (default: i=85, the Objects folder)
   --depth      levels to go down at most (default: 10)
   --max-nodes  nodes to visit at most, objects and variables (default: 100000)
+  --rules      rules choosing the variables and naming their tags, one per line: `include` or
+               `exclude`, then tab-separated `path=GLOB`, `name=GLOB`, `type=NODE`,
+               `datatype=NODE` and `tag=TEMPLATE`; the first rule a variable matches decides
+  --known      a node list (the connector's): only variables not in it are printed, with tags
+               it does not use, for review
   --metadata   also write each variable's description and engineering unit, where the server
                has them, to FILE as tag metadata (`tag<TAB>description<TAB>unit`), which
                `vajradb-cli metadata FILE` loads into the server's catalog";
@@ -263,6 +269,10 @@ fn run_browse() -> Result<(), String> {
     let mut root = NodeId::objects_folder_id();
     let (mut depth, mut max) = (10, 100_000);
     let mut metadata = None;
+    let (mut rules, mut known) = (vec![], vec![]);
+    let read = |option: &str, file: &str| {
+        std::fs::read_to_string(file).map_err(|e| format!("{option} {file}: {e}"))
+    };
     let mut args = std::env::args().skip(2);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
@@ -278,6 +288,16 @@ fn run_browse() -> Result<(), String> {
             "--depth" => depth = number(value()?)?,
             "--max-nodes" => max = number(value()?)?,
             "--metadata" => metadata = Some(value()?),
+            "--rules" => {
+                let file = value()?;
+                rules = vajradb_opcua::rules(&read(&arg, &file)?)
+                    .map_err(|e| format!("--rules {file}: {e}"))?;
+            }
+            "--known" => {
+                let file = value()?;
+                known = vajradb_opcua::nodes(&read(&arg, &file)?)
+                    .map_err(|e| format!("--known {file}: {e}"))?;
+            }
             "-h" | "--help" => {
                 println!("{BROWSE_USAGE}");
                 std::process::exit(0);
@@ -306,22 +326,28 @@ fn run_browse() -> Result<(), String> {
         .await;
         let _ = tokio::time::timeout(GOODBYE, session.disconnect()).await;
         let (found, stopped, about) = found?;
+        let tagged = browse::tags(&found, &rules, &known);
         if let Some(file) = &metadata {
             let mut text = format!(
                 "# tag\tdescription\tunit: tag metadata from {endpoint}; load it with \
                  vajradb-cli metadata\n"
             );
-            for line in browse::metadata_lines(&found, &about) {
+            for line in browse::metadata_lines(&about, &tagged) {
                 text += &line;
                 text.push('\n');
             }
             std::fs::write(file, text).map_err(|e| format!("--metadata {file}: {e}"))?;
         }
-        println!("# node id\ttag: the variables below {root} on {endpoint}");
-        for line in browse::lines(&found) {
+        let new = if known.is_empty() {
+            ""
+        } else {
+            " not in --known"
+        };
+        println!("# node id\ttag: the variables below {root} on {endpoint}{new}");
+        for line in browse::lines(&found, &tagged) {
             println!("{line}");
         }
-        eprintln!("{} variables", found.len());
+        eprintln!("{} variables", tagged.len());
         if stopped {
             eprintln!(
                 "stopped at --depth {depth} or --max-nodes {max}: there may be more; browse \

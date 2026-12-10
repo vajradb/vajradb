@@ -66,6 +66,8 @@ ns=2;s=Boiler1.Temperature	Boiler1/Temperature
 | `--root` | `i=85` (the Objects folder) | Node to start from; its own name is not part of the tags |
 | `--depth` | `10` | Levels to go down at most |
 | `--max-nodes` | `100000` | Objects and variables to visit at most |
+| `--rules FILE` | | Choose and name the variables by [discovery rules](#discovery-rules) |
+| `--known FILE` | | Print only the variables not in this node list, for [review](#new-nodes-for-review) |
 | `--metadata FILE` | | Also write each variable's description and engineering unit to `FILE`, as [tag metadata](tags.md#names-paths-and-metadata) |
 
 It follows the hierarchical references (Organizes, HasComponent and their subtypes) but not properties (such as a variable's EURange), visits each node once, and skips the server's own `Server` object (its diagnostics) unless it is `--root`. It leaves out variables whose data type the server says is not a number or a Boolean (strings, times, structures) and arrays; a variable of a type the server defines itself is kept, since it may be an enumeration or a number. When a limit stops it, it says so on standard error: browse a part with `--root`, or raise the limit. Edit the result before using it: drop what you do not want to keep, and rename the tags to your naming scheme (two variables with the same path get `_2`, `_3`, ...). It connects as the connector does, with security None and anonymous login.
@@ -76,6 +78,42 @@ With `--metadata FILE`, it also reads each variable's Description and the displa
 vajradb-opcua browse --endpoint opc.tcp://plc1:4840/ --metadata metadata.tsv > nodes.tsv
 vajradb-cli metadata metadata.tsv
 ```
+
+### Discovery rules
+
+Plants name and structure their nodes by convention: `Line1/*/PV`, or an object type for every motor. With `--rules FILE`, `browse` lists only the variables the rules choose, under the tags they give. The file has one rule per line: `include` or `exclude`, then conditions separated by tabs. Blank lines and lines starting with `#` are skipped.
+
+```text
+# rules.tsv: the first rule a variable matches decides; one no rule matches is left out
+exclude	name=*Spare*
+include	type=ns=2;s=MotorType	tag=motors/{-2}/{name}
+include	path=Line1/*/PV	datatype=i=11	tag=line1/{2}/pv
+include	path=Line2/**
+```
+
+| Condition | Matches a variable |
+|---|---|
+| `path=GLOB` | whose browse path below `--root`, joined by `/`, matches: `*` is any part of one browse name, `?` one character, `**` any number of levels (`Line1/**/PV` matches `Line1/PV` and `Line1/A/B/PV`) |
+| `name=GLOB` | whose own browse name matches |
+| `type=NODE ID` | that has this type definition, or is below an object that has it on its path (every variable of every motor, for a motor type); exactly that type, not its subtypes |
+| `datatype=NODE ID` | whose DataType is this one, such as `i=1` Boolean, `i=6` Int32, `i=10` Float, `i=11` Double |
+
+A rule matches a variable when all its conditions do; `include` with none matches everything. An `include` may name the tag with `tag=TEMPLATE`, in which `{path}` is the browse path joined by `/`, `{name}` the variable's browse name, `{1}`, `{2}`, ... the browse names from the top and `{-1}`, `{-2}`, ... from the variable (`{-2}` is its parent). A rule whose template names a level the path does not have does not match, so the next rule may. Without `tag=`, the tag is the browse path, as without rules. With the file above, `Line1/Motor3/Speed` under a `MotorType` object becomes `motors/Motor3/Speed`, and a Double `Line1/FIC-7/PV` becomes `line1/FIC-7/pv`. A rule that cannot be read stops `browse` with its line (`line 3: unknown key "colour"`).
+
+```sh
+vajradb-opcua browse --endpoint opc.tcp://plc1:4840/ --rules rules.tsv > nodes.tsv
+```
+
+#### New nodes for review
+
+Programs change, and new nodes appear. With `--known nodes.tsv`, the connector's node list, `browse` prints only the variables the rules choose that the list does not have, under tags it does not use (`_2` added to one it does). Run it on a schedule, writing to a file someone reviews; it never changes the node list. Add the lines you want to `nodes.tsv` and reload the connector; for those you do not want, add an `exclude` rule so they are not listed again.
+
+```sh
+# crontab: every night at 02:00, the nodes found since, in new-nodes.tsv
+0 2 * * * vajradb-opcua browse --endpoint opc.tcp://plc1:4840/ --rules /etc/vajradb/rules.tsv --known /etc/vajradb/nodes.tsv > /var/lib/vajradb-opcua/new-nodes.tsv.tmp && mv /var/lib/vajradb-opcua/new-nodes.tsv.tmp /var/lib/vajradb-opcua/new-nodes.tsv
+```
+
+Writing to a temporary file and moving it keeps the last list if a run fails (the OPC UA server is down, say): `browse` exits non-zero and prints nothing then. With `--metadata FILE` it writes the new variables' descriptions and units too.
 
 ### Change the list while it runs
 

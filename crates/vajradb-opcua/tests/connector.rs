@@ -344,6 +344,36 @@ impl UaServer {
         space.add_variables(vec![variable], &NodeId::new(self.ns, "Plant"));
     }
 
+    /// Adds object `name` of type `MotorType` (made the first time) to folder `Plant` while the
+    /// server runs, with variables `Speed` (a Double) and `Mode` (an Int32).
+    fn add_motor(&self, name: &str) {
+        use opcua::nodes::{ObjectBuilder, ObjectTypeBuilder, VariableBuilder};
+        use opcua::types::{DataTypeId, ObjectTypeId};
+        let ns = self.ns;
+        let motor_type = NodeId::new(ns, "MotorType");
+        let mut space = self.nodes.address_space().write();
+        if !space.node_exists(&motor_type) {
+            ObjectTypeBuilder::new(&motor_type, "MotorType", "MotorType")
+                .subtype_of(ObjectTypeId::BaseObjectType)
+                .insert(&mut *space);
+        }
+        let motor = NodeId::new(ns, name);
+        ObjectBuilder::new(&motor, name, name)
+            .organized_by(NodeId::new(ns, "Plant"))
+            .has_type_definition(motor_type)
+            .insert(&mut *space);
+        for (var, dt, v) in [
+            ("Speed", DataTypeId::Double, Variant::from(0.0f64)),
+            ("Mode", DataTypeId::Int32, Variant::from(0i32)),
+        ] {
+            VariableBuilder::new(&NodeId::new(ns, format!("{name}.{var}")), var, var)
+                .data_type(dt)
+                .value(v)
+                .component_of(motor.clone())
+                .insert(&mut *space);
+        }
+    }
+
     /// How many monitored items the server holds for each node it has taken one for.
     fn items(&self) -> HashMap<String, usize> {
         let held = self.nodes.inner().items.lock().unwrap();
@@ -848,6 +878,84 @@ fn browse_lists_numeric_variables_as_a_node_list() {
     let (out, err) = browse(&["--root", &root, "--max-nodes", "3"]);
     assert!(out.lines().count() <= 3, "{out}");
     assert!(err.contains("stopped"), "{err}");
+    drop(ua);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn browse_rules_choose_and_name_tags_and_list_new_nodes() {
+    let dir = std::env::temp_dir().join(format!("vajradb-opcua-rules-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let ua = UaServer::start(0, &dir.join("pki"));
+    ua.add_motor("Motor1");
+    let endpoint = format!("opc.tcp://127.0.0.1:{}/", ua.port);
+    let browse = |args: &[&str]| {
+        let out = Command::new(binaries().0)
+            .args(["browse", "--endpoint", &endpoint])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let body = String::from_utf8(out.stdout).unwrap();
+        body.lines()
+            .filter(|l| !l.starts_with('#'))
+            .map(String::from)
+            .collect::<Vec<_>>()
+    };
+    let ns = ua.ns;
+    // By name, by type definition (an object above the variable), by data type (Boolean), by
+    // path; `Count` matches none, so is left out.
+    let rules = dir.join("rules.tsv");
+    std::fs::write(
+        &rules,
+        format!(
+            "# discovery rules\n\
+             exclude\tname=Unknown\n\
+             include\ttype=ns={ns};s=MotorType\ttag=motors/{{-2}}/{{name}}\n\
+             include\tdatatype=i=1\ttag=flags/{{name}}\n\
+             include\tpath=Plant/*\tname=T*\ttag=temps/{{name}}\n"
+        ),
+    )
+    .unwrap();
+    let rules = rules.to_str().unwrap();
+    let first = browse(&["--rules", rules]);
+    assert_eq!(
+        first,
+        [
+            format!("ns={ns};s=Running\tflags/Running"),
+            format!("ns={ns};s=Motor1.Mode\tmotors/Motor1/Mode"),
+            format!("ns={ns};s=Motor1.Speed\tmotors/Motor1/Speed"),
+            format!("ns={ns};s=Temp\ttemps/Temp"),
+        ]
+    );
+    // The node list in use, with a tag a new node would take.
+    let nodes = dir.join("nodes.tsv");
+    let other = "ns=9;s=Elsewhere\tmotors/Motor2/Speed";
+    std::fs::write(&nodes, format!("{}\n{other}\n", first.join("\n"))).unwrap();
+    let known = ["--rules", rules, "--known", nodes.to_str().unwrap()];
+    assert!(browse(&known).is_empty());
+    // Nodes the running server gains are listed for review, and only they.
+    ua.add_motor("Motor2");
+    ua.add("Tank");
+    assert_eq!(
+        browse(&known),
+        [
+            format!("ns={ns};s=Motor2.Mode\tmotors/Motor2/Mode"),
+            format!("ns={ns};s=Motor2.Speed\tmotors/Motor2/Speed_2"),
+            format!("ns={ns};s=Tank\ttemps/Tank"),
+        ]
+    );
+    // A bad rule is refused with its line.
+    std::fs::write(dir.join("bad.tsv"), "include\tcolour=red\n").unwrap();
+    let out = Command::new(binaries().0)
+        .args(["browse", "--endpoint", &endpoint, "--rules"])
+        .arg(dir.join("bad.tsv"))
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(err.contains("line 1: unknown key \"colour\""), "{err}");
     drop(ua);
     let _ = std::fs::remove_dir_all(&dir);
 }
