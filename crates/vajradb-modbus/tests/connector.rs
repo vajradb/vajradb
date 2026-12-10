@@ -10,20 +10,22 @@
 
 #[path = "../../../tests/first_lines.rs"]
 mod first_lines;
-use first_lines::first_lines;
+use first_lines::{drain_stderr, first_lines};
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 use tokio_modbus::{ExceptionCode, Request, Response};
 
-/// A child process, killed when dropped so a failed test leaves none behind.
-struct Process(Child);
+/// A child process and the lines it writes to stderr, killed when dropped so a failed test
+/// leaves none behind.
+struct Process(Child, Receiver<String>);
 
 impl Drop for Process {
     fn drop(&mut self) {
@@ -32,16 +34,54 @@ impl Drop for Process {
     }
 }
 
+impl Process {
+    /// Waits until the process writes a line containing `text` to stderr, at most 30 seconds.
+    fn logs(&self, text: &str) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.1.recv_timeout(left) {
+                Ok(line) if line.contains(text) => return,
+                Ok(_) => {}
+                Err(e) => panic!("waiting for {text:?} on stderr: {e}"),
+            }
+        }
+    }
+}
+
 /// Starts `program` and returns it with the first line it prints. The rest of its output is
-/// read and dropped, so it can keep printing.
+/// read on threads (stderr printed with the test's output), so it can keep printing.
 fn start(program: &Path, args: &[&str]) -> (Process, String) {
     let mut child = Command::new(program)
         .args(args)
         .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
         .unwrap_or_else(|e| panic!("{}: {e}", program.display()));
     let line = first_lines(&mut child, 1).remove(0);
-    (Process(child), line)
+    let name = program.file_name().unwrap().to_string_lossy();
+    let stderr = drain_stderr(&mut child, &name);
+    (Process(child, stderr), line)
+}
+
+/// A listener on `127.0.0.1:port` (any free port for 0). std sets `SO_REUSEADDR`, so a port
+/// a device just closed can be listened on again at once. A port in use is tried again for
+/// up to 10 seconds: once a test has a port, only another program listening on it in the
+/// moment it is closed and opened again can take it.
+fn listen(port: u16) -> TcpListener {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match TcpListener::bind(("127.0.0.1", port)) {
+            Ok(l) => {
+                l.set_nonblocking(true).unwrap();
+                return l;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => panic!("listening on port {port}: {e}"),
+        }
+    }
 }
 
 /// The API token the test server accepts (as admin), and the connector sends.
@@ -83,11 +123,6 @@ fn recorded(addr: &str, tag: &str, t0: i64) -> Vec<(i64, f64, u32)> {
             (t, p["v"].as_f64().unwrap(), p["q"].as_u64().unwrap() as u32)
         })
         .collect()
-}
-
-fn free_port() -> u16 {
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
 }
 
 fn now_ms() -> i64 {
@@ -233,15 +268,19 @@ const VALUES: [(&str, f64); 15] = [
     ("m/refused", 0.0),
 ];
 
-/// A Modbus TCP device on `127.0.0.1:port`, serving `device` on a thread of its own until
-/// dropped; dropping it closes its connections.
+/// A Modbus TCP device on `127.0.0.1:port` (any free port for 0), serving `device` on a
+/// thread of its own until dropped; dropping it closes its connections and its port.
 struct TcpDevice {
+    port: u16,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl TcpDevice {
     fn start(port: u16, device: Device) -> TcpDevice {
+        // Listening before the thread starts, so connections wait in the backlog meanwhile.
+        let listener = listen(port);
+        let port = listener.local_addr().unwrap().port();
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let thread = std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
@@ -249,9 +288,7 @@ impl TcpDevice {
                 .build()
                 .unwrap();
             rt.block_on(async move {
-                let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
-                    .await
-                    .unwrap();
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
                 let server = tokio_modbus::server::tcp::Server::new(listener);
                 let on_connected = |stream, addr| {
                     let device = device.clone();
@@ -270,12 +307,8 @@ impl TcpDevice {
                     .unwrap();
             });
         });
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while TcpStream::connect(("127.0.0.1", port)).is_err() {
-            assert!(Instant::now() < deadline, "the Modbus device did not start");
-            std::thread::sleep(Duration::from_millis(20));
-        }
         TcpDevice {
+            port,
             stop: Some(stop),
             thread: Some(thread),
         }
@@ -303,8 +336,8 @@ impl Setup {
             std::env::temp_dir().join(format!("vajradb-modbus-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let s = Setup {
-            addr: format!("127.0.0.1:{}", free_port()),
+        let mut s = Setup {
+            addr: String::new(),
             map: dir.join("map.tsv"),
             dir,
         };
@@ -318,12 +351,14 @@ impl Setup {
             "--dir",
             data.to_str().unwrap(),
             "--listen",
-            &s.addr,
+            "127.0.0.1:0",
             "--tokens",
             tokens.to_str().unwrap(),
         ];
+        // The server takes a free port itself and says which: no other program can take it
+        // between a test choosing it and the server listening.
         let (server, line) = start(&binaries().1, &args);
-        assert_eq!(line, format!("listening on {}", s.addr));
+        s.addr = line.strip_prefix("listening on ").unwrap().to_string();
         let tags = VALUES.iter().map(|(t, _)| *t).chain(["m/added"]);
         for tag in tags {
             let settings = json!({"tag": tag, "codec": "lossless"}).to_string();
@@ -411,16 +446,18 @@ fn check_values(s: &Setup, t0: i64) {
 #[test]
 fn every_type_and_word_order_is_stored_under_its_tag() {
     let (s, _server) = Setup::new("types");
-    let port = free_port();
     let device = Device::new();
-    let _tcp = TcpDevice::start(port, device.clone());
-    s.write_map(&format!("tcp:127.0.0.1:{port}"), MAP);
+    let tcp = TcpDevice::start(0, device.clone());
+    s.write_map(&format!("tcp:127.0.0.1:{}", tcp.port), MAP);
     let t0 = now_ms();
     let _connector = s.connector("polling 16 tags on 1 devices");
     check_values(&s, t0);
     // Polled every 100 ms: more readings come, and the refused register stays one Bad reading.
-    std::thread::sleep(Duration::from_millis(500));
-    assert!(recorded(&s.addr, "m/u16", t0).len() >= 3);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while recorded(&s.addr, "m/u16", t0).len() < 3 {
+        assert!(Instant::now() < deadline, "fewer than 3 polls in 30 s");
+        std::thread::sleep(Duration::from_millis(50));
+    }
     assert_eq!(recorded(&s.addr, "m/refused", t0).len(), 1);
     assert_eq!(recorded(&s.addr, "m/unknown", t0), []);
     // Neighbouring registers are read together: one read per run, the gaps never read.
@@ -436,7 +473,7 @@ fn every_type_and_word_order_is_stored_under_its_tag() {
 /// Listens on `port` and closes each connection unanswered, as a device that is gone would,
 /// until `n` have come; panics if they have not after 30 seconds.
 fn close_unanswered(port: u16, n: usize) {
-    let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+    let listener = listen(port);
     listener.set_nonblocking(true).unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut closed = 0;
@@ -455,8 +492,8 @@ fn close_unanswered(port: u16, n: usize) {
 #[test]
 fn a_stopped_device_turns_bad_once_then_recovers() {
     let (s, _server) = Setup::new("bad");
-    let port = free_port();
-    let tcp = TcpDevice::start(port, Device::new());
+    let tcp = TcpDevice::start(0, Device::new());
+    let port = tcp.port;
     s.write_map(&format!("tcp:127.0.0.1:{port}"), MAP);
     let t0 = now_ms();
     let _connector = s.connector("polling 16 tags on 1 devices");
@@ -493,9 +530,8 @@ fn a_stopped_device_turns_bad_once_then_recovers() {
 #[test]
 fn sighup_rereads_the_map_and_sigterm_stops() {
     let (s, _server) = Setup::new("reload");
-    let port = free_port();
-    let _tcp = TcpDevice::start(port, Device::new());
-    let link = format!("tcp:127.0.0.1:{port}");
+    let tcp = TcpDevice::start(0, Device::new());
+    let link = format!("tcp:127.0.0.1:{}", tcp.port);
     s.write_map(&link, "plc\tinput\t0\tu16\tm/u16\n");
     let t0 = now_ms();
     let mut connector = s.connector("polling 1 tags on 1 devices");
@@ -503,16 +539,22 @@ fn sighup_rereads_the_map_and_sigterm_stops() {
     // A tag added, one removed.
     s.write_map(&link, "plc\tholding\t28\tu16\tm/added\n");
     signal(&connector, "HUP");
+    connector.logs("reloaded");
     let added = s.until("m/added", t0, |_| true);
     assert_eq!((added[0].1, added[0].2), (42.0, GOOD));
-    std::thread::sleep(Duration::from_millis(300));
-    let removed = now_ms();
-    std::thread::sleep(Duration::from_millis(300));
-    assert_eq!(recorded(&s.addr, "m/u16", removed), []);
+    // The old map's polls stop before the new one's start, and its readings are sent first:
+    // three polls of the new map on, none of the old one's is later than the new one's first.
+    let first = added[0].0;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while recorded(&s.addr, "m/added", t0).len() < 3 {
+        assert!(Instant::now() < deadline, "fewer than 3 polls in 30 s");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(recorded(&s.addr, "m/u16", first + 1), []);
     // A map that does not parse is refused; the one before is kept.
     std::fs::write(&s.map, "plc\tholding\t28\tu99\tm/added\n").unwrap();
     signal(&connector, "HUP");
-    std::thread::sleep(Duration::from_millis(300));
+    connector.logs("keeping the map as it was");
     let kept = now_ms();
     s.until("m/added", kept, |_| true);
     // SIGTERM: exits 0 soon.
@@ -667,10 +709,9 @@ fn check_wide_values(s: &Setup, t0: i64) {
 fn bits_byte_swapped_and_64_bit_values_are_stored_under_their_tags() {
     let (s, _server) = Setup::new("wide");
     define_wide_tags(&s);
-    let port = free_port();
     let device = wide_device();
-    let _tcp = TcpDevice::start(port, device.clone());
-    s.write_map(&format!("tcp:127.0.0.1:{port}"), WIDE_MAP);
+    let tcp = TcpDevice::start(0, device.clone());
+    s.write_map(&format!("tcp:127.0.0.1:{}", tcp.port), WIDE_MAP);
     let t0 = now_ms();
     let _connector = s.connector("polling 17 tags on 1 devices");
     check_wide_values(&s, t0);
@@ -722,8 +763,8 @@ fn rtu_over_tcp() {
 #[test]
 fn the_connector_writes_its_health_tags() {
     let (s, _server) = Setup::new("health");
-    let port = free_port();
-    let tcp = TcpDevice::start(port, Device::new());
+    let tcp = TcpDevice::start(0, Device::new());
+    let port = tcp.port;
     s.write_map(&format!("tcp:127.0.0.1:{port}"), MAP);
     let t0 = now_ms();
     let server = format!("http://{}", s.addr);

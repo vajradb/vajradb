@@ -11,11 +11,11 @@
 
 #[path = "../../../tests/first_lines.rs"]
 mod first_lines;
-use first_lines::first_lines;
+use first_lines::{drain_stderr, try_first_lines};
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -37,21 +37,32 @@ impl Drop for Process {
 }
 
 /// Starts `program` and returns it with the first line it prints. The rest of its output is
-/// read and dropped, so it can keep printing.
+/// read on threads (stderr printed with the test's output), so it can keep printing.
 fn start(program: PathBuf, args: &[&str]) -> (Process, String) {
     start_env(program, args, &[])
 }
 
 /// [`start`] with these environment variables.
 fn start_env(program: PathBuf, args: &[&str], env: &[(&str, &str)]) -> (Process, String) {
-    let mut child = Command::new(&program)
+    try_start(&program, args, env).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// [`start_env`], returning [`try_first_lines`]'s error rather than panicking with it.
+fn try_start(
+    program: &Path,
+    args: &[&str],
+    env: &[(&str, &str)],
+) -> Result<(Process, String), String> {
+    let mut child = Command::new(program)
         .args(args)
         .envs(env.iter().copied())
         .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
         .unwrap_or_else(|e| panic!("{}: {e}", program.display()));
-    let line = first_lines(&mut child, 1).remove(0);
-    (Process(child), line)
+    let line = try_first_lines(&mut child, 1)?.remove(0);
+    let _ = drain_stderr(&mut child, &program.file_name().unwrap().to_string_lossy());
+    Ok((Process(child), line))
 }
 
 /// Sends an HTTP request and returns the status and the body.
@@ -91,9 +102,13 @@ fn recorded(addr: &str, tag: &str) -> Vec<(i64, f64, u32)> {
 }
 
 /// Starts an embedded broker with `config(port)` on a free port, and returns the port once it
-/// accepts connections. A port found free can be taken by another test before the broker
-/// binds it, and the broker's thread then dies without a word, so this retries on a new port
-/// rather than leave a test waiting for a broker that is not there.
+/// accepts connections. rumqttd binds the port it is given and cannot be handed a listener or
+/// say what port it bound, so the port is found free first, and another program can take it
+/// before the broker binds it: the broker's listener thread then ends (logging the error),
+/// and `start` returns. So this retries on a new port, and takes a port as the broker's only
+/// once it accepts connections and the broker is still running a second later (the broker
+/// binds at once, so a bind that failed has ended it by then), rather than leave a test
+/// talking to another program.
 fn start_broker(config: impl Fn(u16) -> serde_json::Value) -> u16 {
     for _ in 0..10 {
         let port = free_port();
@@ -106,7 +121,10 @@ fn start_broker(config: impl Fn(u16) -> serde_json::Value) -> u16 {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !thread.is_finished() && Instant::now() < deadline {
             if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-                return port;
+                std::thread::sleep(Duration::from_secs(1));
+                if !thread.is_finished() {
+                    return port;
+                }
             }
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -319,13 +337,14 @@ fn binaries() -> (PathBuf, PathBuf) {
     (bin, server)
 }
 
+/// A port no program listens on now: for the broker only (see [`start_broker`]).
 fn free_port() -> u16 {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     l.local_addr().unwrap().port()
 }
 
-/// A broker, a server on a fixed address (so it can be restarted there) with one lossless
-/// tag, and the paths for a connector, in fresh directories named after `name`.
+/// A broker, a server (on a port it chose, kept so it can be restarted there) with one
+/// lossless tag, and the paths for a connector, in fresh directories named after `name`.
 struct Setup {
     broker: String,
     addr: String,
@@ -341,23 +360,42 @@ impl Setup {
         let buffer = dir.with_extension("buffer");
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&buffer);
-        let s = Setup {
+        let mut s = Setup {
             broker: format!("127.0.0.1:{}", broker()),
-            addr: format!("127.0.0.1:{}", free_port()),
+            addr: "127.0.0.1:0".to_string(),
             dir,
             buffer,
             name: name.to_string(),
             tag: format!("plant/{name}/FI-1"),
         };
-        let server = s.server();
+        // The server takes a free port itself and says which: no other program can take it
+        // between a test choosing it and the server listening.
+        let (server, line) = start(
+            binaries().1,
+            &["--dir", s.dir.to_str().unwrap(), "--listen", &s.addr],
+        );
+        s.addr = line.strip_prefix("listening on ").unwrap().to_string();
         let settings = json!({"tag": s.tag, "codec": "lossless"}).to_string();
         assert_eq!(http(&s.addr, "PUT", "/tags", &settings).0, 204);
         (s, server)
     }
 
+    /// Restarts the server on its address. The port is free again when the server is killed,
+    /// so another program can listen on it in between, if only for a moment: a start that
+    /// finds it in use is tried again for up to 10 seconds.
     fn server(&self) -> Process {
         let dir = self.dir.to_str().unwrap();
-        let (p, line) = start(binaries().1, &["--dir", dir, "--listen", &self.addr]);
+        let args = ["--dir", dir, "--listen", &self.addr];
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let (p, line) = loop {
+            match try_start(&binaries().1, &args, &[]) {
+                Ok(started) => break started,
+                Err(e) if e.contains("Address already in use") && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                Err(e) => panic!("{e}"),
+            }
+        };
         assert_eq!(line, format!("listening on {}", self.addr));
         p
     }
@@ -857,4 +895,23 @@ fn the_connector_writes_its_health_tags_through_outages() {
     until("buffer/oldest_age_seconds", &|p| during(p) && p.1 > 0.5);
     until("readings/received", &|p| p.1 == 40.0);
     s.clean();
+}
+
+#[test]
+fn a_start_that_fails_says_how_the_program_ended_and_what_it_logged() {
+    let script = [
+        "-c",
+        "echo started; echo 'Address already in use' >&2; exit 3",
+    ];
+    // Asked for two lines it prints one, then stdout ends.
+    let mut child = Command::new("/bin/sh")
+        .args(script)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let e = try_first_lines(&mut child, 2).unwrap_err();
+    assert!(e.contains(r#"read ["started"]"#), "{e}");
+    assert!(e.contains("exit status: 3"), "{e}");
+    assert!(e.contains("Address already in use"), "{e}");
 }

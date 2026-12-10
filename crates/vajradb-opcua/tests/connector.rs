@@ -11,13 +11,14 @@
 
 #[path = "../../../tests/first_lines.rs"]
 mod first_lines;
-use first_lines::first_lines;
+use first_lines::{drain_stderr, first_lines};
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -34,8 +35,9 @@ use opcua::sync::RwLock;
 use opcua::types::{DataValue, DateTime, NodeId, StatusCode, TimestampsToReturn, Variant};
 use serde_json::{Value, json};
 
-/// A child process, killed when dropped so a failed test leaves none behind.
-struct Process(Child);
+/// A child process and the lines it writes to stderr, killed when dropped so a failed test
+/// leaves none behind.
+struct Process(Child, Receiver<String>);
 
 impl Drop for Process {
     fn drop(&mut self) {
@@ -44,16 +46,54 @@ impl Drop for Process {
     }
 }
 
+impl Process {
+    /// Waits until the process writes a line containing `text` to stderr, at most 30 seconds.
+    fn logs(&self, text: &str) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.1.recv_timeout(left) {
+                Ok(line) if line.contains(text) => return,
+                Ok(_) => {}
+                Err(e) => panic!("waiting for {text:?} on stderr: {e}"),
+            }
+        }
+    }
+}
+
 /// Starts `program` and returns it with the first line it prints. The rest of its output is
-/// read and dropped, so it can keep printing.
+/// read on threads (stderr printed with the test's output), so it can keep printing.
 fn start(program: &Path, args: &[&str]) -> (Process, String) {
     let mut child = Command::new(program)
         .args(args)
         .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
         .unwrap_or_else(|e| panic!("{}: {e}", program.display()));
     let line = first_lines(&mut child, 1).remove(0);
-    (Process(child), line)
+    let name = program.file_name().unwrap().to_string_lossy();
+    let stderr = drain_stderr(&mut child, &name);
+    (Process(child, stderr), line)
+}
+
+/// A listener on `127.0.0.1:port` (any free port for 0). std sets `SO_REUSEADDR`, so a port
+/// an OPC UA server just closed can be listened on again at once. A port in use is tried again for
+/// up to 10 seconds: once a test has a port, only another program listening on it in the
+/// moment it is closed and opened again can take it.
+fn listen(port: u16) -> TcpListener {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match TcpListener::bind(("127.0.0.1", port)) {
+            Ok(l) => {
+                l.set_nonblocking(true).unwrap();
+                return l;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => panic!("listening on port {port}: {e}"),
+        }
+    }
 }
 
 /// The API token the test server accepts (as admin), and the connector sends.
@@ -101,11 +141,6 @@ fn recorded(addr: &str, tag: &str, t0: i64) -> Vec<(i64, f64, u32)> {
             (t, p["v"].as_f64().unwrap(), p["q"].as_u64().unwrap() as u32)
         })
         .collect()
-}
-
-fn free_port() -> u16 {
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
 }
 
 fn now_ms() -> i64 {
@@ -195,9 +230,11 @@ impl InMemoryNodeManagerImpl for Refusing {
 
 type Nodes = InMemoryNodeManager<Refusing>;
 
-/// An OPC UA server, anonymous with security None, on `127.0.0.1:port`, with the
-/// [`VARIABLES`] in namespace [`NAMESPACE`], managed by [`Refusing`]; stopped when dropped.
+/// An OPC UA server, anonymous with security None, on `127.0.0.1:port` (any free port for 0),
+/// with the [`VARIABLES`] in namespace [`NAMESPACE`], managed by [`Refusing`]; stopped when
+/// dropped.
 struct UaServer {
+    port: u16,
     handle: ServerHandle,
     nodes: Arc<Nodes>,
     ns: u16,
@@ -206,6 +243,9 @@ struct UaServer {
 
 impl UaServer {
     fn start(port: u16, pki: &Path) -> UaServer {
+        // Listening before the thread starts, so connections wait in the backlog meanwhile.
+        let listener = listen(port);
+        let port = listener.local_addr().unwrap().port();
         let (tx, rx) = std::sync::mpsc::channel();
         let pki = pki.to_path_buf();
         let thread = std::thread::spawn(move || {
@@ -282,17 +322,13 @@ impl UaServer {
                     }
                 }
                 tx.send((handle.clone(), nodes, ns)).unwrap();
-                server.run().await.unwrap();
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                server.run_with(listener).await.unwrap();
             });
         });
         let (handle, nodes, ns) = rx.recv().unwrap();
-        // Wait until it listens.
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while TcpStream::connect(("127.0.0.1", port)).is_err() {
-            assert!(Instant::now() < deadline, "the OPC UA server did not start");
-            std::thread::sleep(Duration::from_millis(20));
-        }
         UaServer {
+            port,
             handle,
             nodes,
             ns,
@@ -360,15 +396,16 @@ impl Setup {
         let dir = std::env::temp_dir().join(format!("vajradb-opcua-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let s = Setup {
-            ua_port: free_port(),
-            addr: format!("127.0.0.1:{}", free_port()),
+        let pki = dir.join("ua-pki");
+        let ua = UaServer::start(0, &pki);
+        let mut s = Setup {
+            ua_port: ua.port,
+            addr: String::new(),
             buffer: dir.join("buffer"),
             nodes: dir.join("nodes.tsv"),
-            pki: dir.join("ua-pki"),
+            pki,
             dir,
         };
-        let ua = UaServer::start(s.ua_port, &s.pki);
         let mut list = "# node id\ttag\n".to_string();
         for (name, tag) in VARIABLES {
             list += &format!("ns={};s={name}\t{tag}\n", ua.ns);
@@ -385,15 +422,17 @@ impl Setup {
             "--dir",
             data.to_str().unwrap(),
             "--listen",
-            &s.addr,
+            "127.0.0.1:0",
             "--tokens",
             tokens.to_str().unwrap(),
         ];
         if let Some(unit) = unit {
             args.extend(["--unit", unit]);
         }
+        // The server takes a free port itself and says which: no other program can take it
+        // between a test choosing it and the server listening.
         let (server, line) = start(&binaries().1, &args);
-        assert_eq!(line, format!("listening on {}", s.addr));
+        s.addr = line.strip_prefix("listening on ").unwrap().to_string();
         assert_eq!(http_as(None, &s.addr, "GET", "/tags", "").0, 401);
         for (_, tag) in &VARIABLES[..4] {
             let settings = json!({"tag": tag, "codec": "lossless"}).to_string();
@@ -681,7 +720,7 @@ fn sighup_rereads_the_node_list() {
     // A bad list is refused, and the old one kept.
     std::fs::write(&s.nodes, "ns=2;s=Temp plant/TI-101\n").unwrap();
     signal(&connector, "HUP");
-    std::thread::sleep(Duration::from_millis(500));
+    connector.logs("keeping the node list as it was");
     ua.set("Count", Some(2i32.into()), StatusCode::Good, t(2));
     assert_eq!(s.expect("plant/count", t0, 2).len(), 2);
 
@@ -718,9 +757,8 @@ fn sighup_rereads_the_node_list() {
 #[test]
 fn browse_lists_numeric_variables_as_a_node_list() {
     let dir = std::env::temp_dir().join(format!("vajradb-opcua-browse-{}", std::process::id()));
-    let port = free_port();
-    let ua = UaServer::start(port, &dir.join("pki"));
-    let endpoint = format!("opc.tcp://127.0.0.1:{port}/");
+    let ua = UaServer::start(0, &dir.join("pki"));
+    let endpoint = format!("opc.tcp://127.0.0.1:{}/", ua.port);
     let browse = |args: &[&str]| {
         let out = Command::new(binaries().0)
             .args(["browse", "--endpoint", &endpoint])
