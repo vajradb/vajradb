@@ -12,7 +12,9 @@ permissions:
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    # Not ubuntu-latest: the images run these binaries on Debian 13 (glibc 2.41), so the
+    # runner's glibc must be no newer than that.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
