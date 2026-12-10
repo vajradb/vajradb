@@ -14,7 +14,7 @@ The server speaks the [Model Context Protocol](https://modelcontextprotocol.io) 
 | `snapshot` | `tags`: a list of tag names | Each tag's current value (`tag`, `t`, `v`, `q`), and the tags without one in `missing` |
 | `recorded` | `tag`, `start`, `end`, `limit` | The stored points in the range, at most `limit` (default 1,000, at most 10,000), and `next` |
 | `interpolated` | `tag`, `start`, `end`, `interval`, `limit` | The value at `start`, `start + interval`, ... up to `end`, at most `limit`, and `next` |
-| `plot` | `tag`, `start`, `end`, `intervals` (1 to 2,500) | Per interval, the first, last, smallest and largest point |
+| `plot` | `tag`, `start`, `end`, and `intervals` (a count, 1 to 2,500) or `interval` (a width in the directory's unit, as HTTP's `/plot` takes it, making at most 2,500) | Per interval, the first, last, smallest and largest point |
 | `time_weighted` | `tag`, `start`, `end` | `average`, `integral` (value × time unit), `duration` |
 | `sql` | `query`, `limit` | The query's `rows` as objects, at most `limit`, and `truncated`, true if there were more |
 | `write_readings` (`write`) | `readings`: a list of `tag`, `t`, `v`, `q` (default 0, Good) | `written`, how many |

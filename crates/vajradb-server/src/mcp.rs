@@ -400,18 +400,25 @@ impl Historian {
                 "plot",
                 format!(
                     "A tag's shape from `start` to `end` in few points: the range cut into \
-                     `intervals` equal parts, and in each the first, last, smallest and \
-                     largest point (at most 4 × `intervals` points, so `intervals` is at most \
-                     {}). The way to look at a long range. {times} {values}",
+                     `intervals` equal parts, or into the fewest parts no wider than \
+                     `interval` (give one of the two), and in each the first, last, smallest \
+                     and largest point (at most 4 points a part, so at most {} parts). The way \
+                     to look at a long range. {times} {values}",
                     MAX_LIMIT / 4
                 ),
-                range(
-                    Some((
-                        "intervals",
-                        json!({"type": "integer", "minimum": 1, "maximum": MAX_LIMIT / 4}),
-                    )),
-                    false,
-                ),
+                {
+                    let mut s = range(None, false);
+                    let p = s["properties"].as_object_mut().expect("properties");
+                    p.insert(
+                        "intervals".into(),
+                        json!({"type": "integer", "minimum": 1, "maximum": MAX_LIMIT / 4, "description": "How many equal parts."}),
+                    );
+                    p.insert(
+                        "interval".into(),
+                        json!({"type": "integer", "minimum": 1, "description": "Most width of a part, in the data directory's unit."}),
+                    );
+                    s
+                },
             ),
             tool(
                 "time_weighted",
@@ -772,11 +779,16 @@ fn range(
             Ok(json!({"points": points, "next": next}))
         }
         "plot" => {
-            let intervals = a
-                .intervals
-                .filter(|i| (1..=(MAX_LIMIT / 4) as i64).contains(i))
-                .ok_or_else(|| bad(format!("intervals must be from 1 to {}", MAX_LIMIT / 4)))?;
-            let points = api::plot_of(db, &a.tag, start, end, intervals as usize)?;
+            // As HTTP's /plot, then held to what an answer may hold.
+            let intervals =
+                api::plot_intervals(start, end, a.intervals, a.interval).map_err(bad)?;
+            if intervals > MAX_LIMIT / 4 {
+                return Err(bad(format!(
+                    "at most {} intervals: give fewer, or a wider interval",
+                    MAX_LIMIT / 4
+                )));
+            }
+            let points = api::plot_of(db, &a.tag, start, end, intervals)?;
             let points: Vec<Value> = points.into_iter().map(point).collect();
             Ok(json!({"points": points}))
         }

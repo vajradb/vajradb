@@ -361,6 +361,17 @@ fn mcp_answers_as_the_http_api() {
             &format!("/plot?tag={tag}&start=0&end=1199&intervals=20"),
         ));
         assert_eq!(plot["points"], want);
+        // By width, as /plot: 1200 / 70 rounds up to 18 intervals.
+        let plot = call(
+            &base,
+            "plot",
+            json!({"tag": tag, "start": 0, "end": 1199, "interval": 70}),
+        );
+        let want = nulled(get(
+            &base,
+            &format!("/plot?tag={tag}&start=0&end=1199&interval=70"),
+        ));
+        assert_eq!(plot["points"], want);
 
         let tw = call(
             &base,
@@ -440,6 +451,13 @@ fn mcp_answers_as_the_http_api() {
     assert!(
         fails(&base, "plot", json!({"tag": "exact", "start": 0, "end": 1})).contains("intervals")
     );
+    for args in [
+        json!({"tag": "exact", "start": 0, "end": 1, "intervals": 1, "interval": 1}),
+        json!({"tag": "exact", "start": 0, "end": 1, "interval": 0}),
+        json!({"tag": "exact", "start": 0, "end": 100_000, "interval": 1}),
+    ] {
+        assert!(fails(&base, "plot", args).contains("interval"));
+    }
     let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "write", "arguments": {}}});
     let (_, answer) = post(&base, None, &[("MCP-Protocol-Version", VERSION)], body);
     assert_eq!(answer["error"]["code"], -32602);
