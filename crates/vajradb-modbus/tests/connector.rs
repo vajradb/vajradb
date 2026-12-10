@@ -433,6 +433,25 @@ fn every_type_and_word_order_is_stored_under_its_tag() {
     let _ = std::fs::remove_dir_all(&s.dir);
 }
 
+/// Listens on `port` and closes each connection unanswered, as a device that is gone would,
+/// until `n` have come; panics if they have not after 30 seconds.
+fn close_unanswered(port: u16, n: usize) {
+    let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut closed = 0;
+    while closed < n {
+        match listener.accept() {
+            Ok(_) => closed += 1,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(Instant::now() < deadline, "{closed} connections of {n}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+}
+
 #[test]
 fn a_stopped_device_turns_bad_once_then_recovers() {
     let (s, _server) = Setup::new("bad");
@@ -443,25 +462,30 @@ fn a_stopped_device_turns_bad_once_then_recovers() {
     let _connector = s.connector("polling 16 tags on 1 devices");
     s.until("m/f32", t0, |p| p.2 == GOOD);
     drop(tcp);
-    let stopped = now_ms();
+    // A reading carries its poll's start time, so the Bad one can predate the drop: the checks
+    // below go by the order of the readings, not by the clock.
     for (tag, _) in VALUES {
-        let points = s.until(tag, t0, |p| p.2 == BAD_NO_ANSWER);
-        assert_eq!(points.last().unwrap().1, 0.0, "{tag}");
+        s.until(tag, t0, |p| p.2 == BAD_NO_ANSWER);
     }
-    // A second of polls with no answer: still one Bad reading each.
-    std::thread::sleep(Duration::from_secs(1));
+    // Five more polls with no answer, its port closing every connection: each tag's readings
+    // still end in one Bad reading, not one per poll.
+    close_unanswered(port, 5);
+    let mut bad_at = std::collections::HashMap::new();
     for (tag, _) in VALUES {
-        let points = recorded(&s.addr, tag, stopped);
-        let bad: Vec<_> = points.iter().filter(|p| p.2 == BAD_NO_ANSWER).collect();
-        assert_eq!(bad.len(), 1, "{tag}: {points:?}");
+        let points = recorded(&s.addr, tag, t0);
+        let bad = points.iter().rev().take_while(|p| p.2 == BAD_NO_ANSWER);
+        assert_eq!(bad.count(), 1, "{tag}: {points:?}");
+        let (t, v, _) = *points.last().unwrap();
+        assert_eq!(v, 0.0, "{tag}");
+        bad_at.insert(tag, t);
     }
     // Back on the same port: Good again, after the Bad reading.
     let _tcp = TcpDevice::start(port, Device::new());
-    let points = s.until("m/f32", stopped, |p| p.2 == GOOD);
+    let points = s.until("m/f32", bad_at["m/f32"], |p| p.2 == GOOD);
+    assert_eq!(points.first().unwrap().2, BAD_NO_ANSWER, "{points:?}");
     assert_eq!(points.last().unwrap().1, 21.5);
-    assert!(points.iter().any(|p| p.2 == BAD_NO_ANSWER));
     // The refused register goes on being refused: Bad (an exception), not Good.
-    let refused = s.until("m/refused", stopped, |p| p.2 == BAD_EXCEPTION);
+    let refused = s.until("m/refused", bad_at["m/refused"], |p| p.2 == BAD_EXCEPTION);
     assert_eq!(refused.len(), 2, "{refused:?}");
     let _ = std::fs::remove_dir_all(&s.dir);
 }
