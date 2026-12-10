@@ -26,7 +26,7 @@ All times are shown in the browser's time zone. The server's [time unit](server.
 
 ## Recorded values
 
-Below the trend, the recorded values in the range are listed 200 at a time (**More** for the next 200; [`/recorded`](server.md#queries) in pages), each with its local time, its time `t` as stored, in the server's unit, its value and its quality, Uncertain and Bad rows coloured. `t` is exact even in nanoseconds, which a browser's numbers cannot hold: the page keeps it as the text the server sent.
+Below the trend, the recorded values in the range are listed 200 at a time (**More** for the next 200; [`/recorded`](server.md#queries) in pages), each with its local time, its time `t` as stored, in the server's unit, its value (none for a Bad one) and its quality, Uncertain and Bad rows coloured. `t` is exact even in nanoseconds, which a browser's numbers cannot hold: the page keeps it as the text the server sent.
 
 **Download CSV** downloads every recorded value in the range, in the format [`vajradb-cli export`](cli.md#export) writes: `tag,t_ms,value,quality` (the unit in the time column's name), times exact. `vajradb-cli import` reads it back.
 

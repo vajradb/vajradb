@@ -19,7 +19,7 @@ use vajradb::archive::{self, Archive};
 use vajradb::catalog::{Catalog, Codec, Metadata, Settings, Unit};
 use vajradb::codec::Point;
 use vajradb::query::{self, Series};
-use vajradb::snapshot::{Quality, Snapshot};
+use vajradb::snapshot::{Quality, Snapshot, is_bad};
 
 use crate::Db;
 use crate::auth::Tags;
@@ -567,8 +567,8 @@ pub(crate) fn write_points(db: &Db, tags: &Tags, points: &[(&str, Point, Quality
     Ok(())
 }
 
-/// A point in an answer. `v` is null where there is no value: in a Bad interval, or
-/// outside the stored points (where `q` is null too).
+/// A point in an answer. `v` is null where there is no value: in a Bad interval, outside
+/// the stored points (where `q` is null too), or with `bad=null`, at a Bad stored point.
 #[derive(Serialize)]
 struct Out {
     t: i64,
@@ -577,18 +577,37 @@ struct Out {
 }
 
 impl Out {
-    fn stored(((t, v), q): (Point, Quality)) -> Out {
-        Out {
+    /// A stored point; its value null if it is Bad and `null_bad`.
+    fn stored(null_bad: bool) -> impl Fn((Point, Quality)) -> Out {
+        move |((t, v), q)| Out {
             t,
-            v: Some(v),
+            v: (!(null_bad && is_bad(q))).then_some(v),
             q: Some(q),
         }
+    }
+}
+
+/// Whether a `bad` parameter asks for a Bad stored point's value as null (`null`) rather
+/// than as stored (`stored`, the default); 400 for any other value.
+fn null_bad(bad: Option<&str>) -> Answer<bool> {
+    match bad {
+        None | Some("stored") => Ok(false),
+        Some("null") => Ok(true),
+        Some(other) => Err(bad_request(format!(
+            "bad must be null or stored, not {other:?}"
+        ))),
     }
 }
 
 #[derive(Deserialize)]
 struct TagQuery {
     tag: String,
+}
+
+#[derive(Deserialize)]
+struct SnapshotQuery {
+    tag: String,
+    bad: Option<String>,
 }
 
 /// Most tags one query may name.
@@ -604,6 +623,8 @@ struct RangeQuery {
     interval: Option<i64>,
     intervals: Option<i64>,
     limit: Option<i64>,
+    /// `bad=null`: a Bad stored point's value as null.
+    null_bad: bool,
 }
 
 /// A time as a whole number in `unit`: a whole number as it is, or an RFC 3339 timestamp
@@ -651,6 +672,7 @@ impl RangeQuery {
                 "interval" => q.interval = number(&value)?,
                 "intervals" => q.intervals = number(&value)?,
                 "limit" => q.limit = number(&value)?,
+                "bad" => q.null_bad = null_bad(Some(&value))?,
                 _ => {}
             }
         }
@@ -717,12 +739,13 @@ fn read<T>(
         .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
-async fn current(State(db): State<Arc<Db>>, Query(q): Query<TagQuery>) -> Answer<Json<Out>> {
+async fn current(State(db): State<Arc<Db>>, Query(q): Query<SnapshotQuery>) -> Answer<Json<Out>> {
+    let null_bad = null_bad(q.bad.as_deref())?;
     blocking(db, move |db| {
         let current = db.store.lock().unwrap().snapshot.current(&q.tag);
         let current = current
             .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("no value for {:?}", q.tag)))?;
-        Ok(Json(Out::stored(current)))
+        Ok(Json(Out::stored(null_bad)(current)))
     })
     .await
 }
@@ -768,13 +791,16 @@ async fn recorded(State(db): State<Arc<Db>>, Query(pairs): Pairs) -> Answer<Resp
         let Some(limit) = limit else {
             return per_tag(&q.tags, |tag| {
                 let s = series(db, tag, start, end)?;
-                let points = s.recorded(start, end).into_iter().map(Out::stored);
+                let points = s
+                    .recorded(start, end)
+                    .into_iter()
+                    .map(Out::stored(q.null_bad));
                 Ok(points.collect::<Vec<_>>())
             });
         };
         per_tag(&q.tags, |tag| {
             let (points, next) = page(db, tag, start, end, limit)?;
-            let points = points.into_iter().map(Out::stored).collect();
+            let points = points.into_iter().map(Out::stored(q.null_bad)).collect();
             Ok(Page { points, next })
         })
     })
@@ -848,7 +874,10 @@ async fn plot(State(db): State<Arc<Db>>, Query(pairs): Pairs) -> Answer<Response
         }
         per_tag(&q.tags, |tag| {
             let plot = plot_of(db, tag, start, end, intervals)?;
-            Ok(plot.into_iter().map(Out::stored).collect::<Vec<_>>())
+            Ok(plot
+                .into_iter()
+                .map(Out::stored(q.null_bad))
+                .collect::<Vec<_>>())
         })
     })
     .await

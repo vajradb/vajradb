@@ -268,3 +268,84 @@ fn several_tags_in_one_query() {
         assert!(message.contains(why), "{q}: {message}");
     }
 }
+
+#[test]
+fn bad_values_as_null() {
+    let base = start("bad", Unit::Milliseconds);
+    const BAD: u32 = 0x8000_0000;
+    for tag in ["lossless", "door"] {
+        let def = match tag {
+            "door" => json!({"tag": tag, "codec": "swinging_door", "dev": 0.5}),
+            _ => json!({"tag": tag, "codec": "lossless"}),
+        };
+        assert_eq!(http(&base, "PUT", "/tags", &def.to_string()).0, 204);
+        // Bad from 40 to 59, and at the last point.
+        let points: Vec<Value> = (0..100)
+            .map(|t| {
+                let q = if (40..60).contains(&t) || t == 99 {
+                    BAD
+                } else {
+                    0
+                };
+                json!({"tag": tag, "t": t, "v": 10.0 + t as f64, "q": q})
+            })
+            .collect();
+        let (status, body) = http(&base, "POST", "/points", &json!(points).to_string());
+        assert_eq!(status, 204, "{body}");
+    }
+    let is_bad = |p: &Value| p["q"].as_u64().unwrap() >= BAD as u64;
+    // A Bad point's value is null with bad=null, as stored without; nothing else changes.
+    let check = |stored: &Value, null: &Value| {
+        let (stored, null) = (stored.as_array().unwrap(), null.as_array().unwrap());
+        assert_eq!(stored.len(), null.len());
+        assert!(stored.iter().any(is_bad));
+        for (s, n) in stored.iter().zip(null) {
+            assert_eq!((&s["t"], &s["q"]), (&n["t"], &n["q"]));
+            if is_bad(s) {
+                assert!(s["v"].is_number() && n["v"].is_null(), "{s} {n}");
+            } else {
+                assert_eq!(s["v"], n["v"]);
+            }
+        }
+    };
+    for tag in ["lossless", "door"] {
+        for q in [
+            format!("recorded?tag={tag}&start=0&end=99"),
+            format!("plot?tag={tag}&start=0&end=99&intervals=10"),
+        ] {
+            let stored = get(&base, &format!("/{q}"));
+            assert_eq!(stored, get(&base, &format!("/{q}&bad=stored")));
+            check(&stored, &get(&base, &format!("/{q}&bad=null")));
+        }
+        let q = format!("recorded?tag={tag}&start=0&end=99&limit=50&bad=null");
+        let page = get(&base, &format!("/{q}"));
+        check(
+            &get(
+                &base,
+                &format!("/recorded?tag={tag}&start=0&end=99&limit=50"),
+            )["points"],
+            &page["points"],
+        );
+        let s = get(&base, &format!("/snapshot?tag={tag}"));
+        assert_eq!(s["v"], json!(109.0));
+        let s = get(&base, &format!("/snapshot?tag={tag}&bad=null"));
+        assert_eq!(
+            (&s["t"], &s["v"], &s["q"]),
+            (&json!(99), &Value::Null, &json!(BAD))
+        );
+    }
+    // With several tags, and refused if neither null nor stored.
+    let both = get(
+        &base,
+        "/recorded?tag=lossless&tag=door&start=0&end=99&bad=null",
+    );
+    check(
+        &get(&base, "/recorded?tag=door&start=0&end=99"),
+        &both["door"],
+    );
+    for q in ["recorded?tag=door&start=0&end=99", "snapshot?tag=door"] {
+        let (status, message) = refused(&base, &format!("/{q}&bad=zero"));
+        assert_eq!(status, 400, "{q}");
+        assert!(message.contains("null or stored"), "{message}");
+    }
+}

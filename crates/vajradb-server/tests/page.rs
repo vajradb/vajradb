@@ -171,7 +171,7 @@ fn requests_answer(base: &str, token: Option<&str>, unit: &str, t0: i64) {
     assert_eq!(found["tags"][0]["tag"], TAG);
 
     // The current value, and none for a tag without one.
-    let now = request("snapshot?tag=plant%2Farea1%2FTI-101").json();
+    let now = request("snapshot?bad=null&tag=plant%2Farea1%2FTI-101").json();
     assert_eq!(
         (now["v"].as_f64(), now["q"].as_u64()),
         (Some(29.0), Some(0))
@@ -180,12 +180,17 @@ fn requests_answer(base: &str, token: Option<&str>, unit: &str, t0: i64) {
 
     // The trend: Bad and Uncertain points carry their quality.
     let range = format!("tag=plant%2Farea1%2FTI-101&start={t0}&end={}", t0 + 9);
-    let plot = request(&format!("plot?{range}&intervals=600")).json();
+    let plot = request(&format!("plot?{range}&intervals=600&bad=null")).json();
     let qualities: Vec<u64> = (plot.as_array().unwrap().iter())
         .map(|p| p["q"].as_u64().unwrap())
         .collect();
     assert!(qualities.contains(&0x8000_0000), "{plot}");
     assert!(qualities.contains(&0x4000_0000), "{plot}");
+    // A Bad value is null, every other a number.
+    for p in plot.as_array().unwrap() {
+        let bad = p["q"].as_u64().unwrap() >= 0x8000_0000;
+        assert_eq!(p["v"].is_null(), bad, "{p}");
+    }
 
     // Recorded values in pages: the times and `next` are exact in the body, as the script
     // reads them, and the pages together are every reading.
@@ -193,7 +198,7 @@ fn requests_answer(base: &str, token: Option<&str>, unit: &str, t0: i64) {
     let mut times = vec![];
     loop {
         let a = request(&format!(
-            "recorded?tag=plant%2Farea1%2FTI-101&start={start}&end={}&limit=4",
+            "recorded?tag=plant%2Farea1%2FTI-101&start={start}&end={}&limit=4&bad=null",
             t0 + 9
         ));
         let page = a.json();

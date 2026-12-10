@@ -25,7 +25,7 @@ The server speaks the [Model Context Protocol](https://modelcontextprotocol.io) 
 The first eleven are the [HTTP queries](server.md#queries) and [SQL](sql.md) (the same read-only session as Flight SQL, whether or not `--flight` is on), with these differences, which the tools' descriptions also tell the agent:
 
 - **Times** in answers are whole numbers in the data directory's [time unit](server.md#time-unit), milliseconds since the Unix epoch unless the directory was created otherwise; in `sql` answers, `t` columns are timestamps. `start` and `end` may be those numbers or RFC 3339 timestamps (`"2026-01-31T08:00:00Z"`), both included; a start finer than the unit rounds up and an end down. `interval` is a whole number in the unit.
-- **Values** are within each tag's `dev` of what was recorded (see [Tags and compression](tags.md)). `q` is the [quality code](quality.md): 0 is Good; a Bad value is `null`, as in SQL (the HTTP API gives a Bad stored point's value as stored).
+- **Values** are within each tag's `dev` of what was recorded (see [Tags and compression](tags.md)). `q` is the [quality code](quality.md): 0 is Good; a Bad value is `null`, as in SQL (the HTTP API gives a Bad stored point's value as stored, unless asked for `bad=null`).
 - **Answers are bounded**, since an agent's context is small. `recorded` and `interpolated` answer at most `limit` points; when `next` is not `null`, more follow, from `start` = `next`. `plot` answers at most four points per interval and `time_weighted` one row, so for a long range the descriptions steer the agent to those.
 - **Mistakes** (an unknown tag, a bad time, an SQL error) come back as tool errors the agent reads and can correct.
 

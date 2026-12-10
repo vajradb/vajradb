@@ -263,6 +263,7 @@ How values are read:
 - **Between stored points** a value is interpolated linearly, or held from the earlier point for a `deadband` tag. Every value read this way is within the tag's `dev` of the reading at that time, except in the newest stretch, from the last point the codec has fixed to the current value, which is still open until the next seal.
 - **Quality.** A value read between two points has the worse of their qualities (for a held value, the earlier point's). Where that is Bad, `v` is `null` and the time counts in no average. Outside the stored points both `v` and `q` are `null`.
 - **Recorded and plot** return points as stored: for a Bad stretch of a tag that is not lossless, that is the stretch's first point with value 0.
+- **Bad values as null.** With `bad=null`, `/recorded`, `/plot` and `/snapshot` give a Bad stored point's `v` as `null`, as SQL and MCP do, so a chart breaks its line there instead of drawing it to 0; `t` and `q` are unchanged. `bad=stored`, the default, gives the value as stored. Any other value is refused with `400`.
 - **Late readings** read back exactly. For a tag that is not lossless, each also brings two points one time unit either side, holding the values read there before it arrived, so that no other reading moves.
 - **Snapshot** is the last reading received. After a restart, for a tag whose readings have all been sealed, it is the last point as stored: within `dev` of the reading.
 - A query returns at most 1,000,000 values.

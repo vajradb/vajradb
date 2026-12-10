@@ -5,9 +5,9 @@
 - **SQL over Flight SQL**, through Grafana's built-in **InfluxDB** data source in its SQL mode, which speaks Arrow Flight SQL. The historian queries are [table functions](sql.md#tables-and-functions), and Grafana's time range goes into them as arguments. Nothing to install.
 - **The HTTP API**, through the **Infinity** data source plugin (`yesoreyeram-infinity-datasource`, maintained by Grafana Labs), which reads JSON from a URL. Grafana's time range goes into the [query](server.md#queries) parameters.
 
-Both work with a `read` token and TLS. SQL is the more flexible of the two (several tags in a query, joins with the `tags` table, aggregates); the HTTP API needs no `--flight`. This page sets up both, from provisioning files you can copy, and a dashboard with a trend and a table from each.
+Both work with a `read` token and TLS. SQL is the more flexible of the two (joins with the `tags` table, aggregates); the HTTP API needs no `--flight`. This page sets up both, from provisioning files you can copy, and a dashboard with a trend and a table from each.
 
-Tried with Grafana OSS 13.4.0 (the `grafana/grafana` image), its InfluxDB data source 13.2.0, Infinity 4.1.9 and VajraDB 0.1.2.
+Tried with Grafana OSS 13.4.0 (the `grafana/grafana` image), its InfluxDB data source 13.2.0, Infinity 4.1.9 and VajraDB 0.1.2; the queries by interval width, with RFC 3339 times, several tags and `bad=null` with the release after it.
 
 ## 1. The server
 
@@ -101,7 +101,7 @@ providers:
       path: /var/lib/grafana/dashboards
 ```
 
-`dashboards/vajradb.json` is the dashboard below, with five panels: a trend and a table over SQL, a trend and a table over HTTP, and an interpolated trend at Grafana's `$__interval`.
+`dashboards/vajradb.json` is the dashboard below, with five panels: a trend and a table over SQL, a trend and a table over HTTP, and two tags interpolated at Grafana's interval in one HTTP query.
 
 <details>
 <summary><code>dashboards/vajradb.json</code></summary>
@@ -120,12 +120,12 @@ providers:
         {
           "refId": "A", "datasource": { "type": "influxdb", "uid": "vajradb-sql" },
           "format": "time_series", "rawMode": true,
-          "rawSql": "SELECT CAST(t AS TIMESTAMP) AS time, value AS \"TI-101\"\nFROM plot('plant/area1/TI-101', $__timeFrom, $__timeTo,\n  (to_unixtime($__timeTo) - to_unixtime($__timeFrom)) * 1000 / $__interval_ms)"
+          "rawSql": "SELECT CAST(t AS TIMESTAMP) AS time, value AS \"TI-101\"\nFROM plot('plant/area1/TI-101', $__timeFrom, $__timeTo, interval '$__interval_ms milliseconds')"
         },
         {
           "refId": "B", "datasource": { "type": "influxdb", "uid": "vajradb-sql" },
           "format": "time_series", "rawMode": true,
-          "rawSql": "SELECT CAST(t AS TIMESTAMP) AS time, value AS \"TI-102\"\nFROM plot('plant/area1/TI-102', $__timeFrom, $__timeTo,\n  (to_unixtime($__timeTo) - to_unixtime($__timeFrom)) * 1000 / $__interval_ms)"
+          "rawSql": "SELECT CAST(t AS TIMESTAMP) AS time, value AS \"TI-102\"\nFROM plot('plant/area1/TI-102', $__timeFrom, $__timeTo, interval '$__interval_ms milliseconds')"
         }
       ]
     },
@@ -152,11 +152,11 @@ providers:
           "url": "https://historian:8650/plot",
           "url_options": { "method": "GET", "params": [
             { "key": "tag", "value": "plant/area1/TI-101" },
-            { "key": "start", "value": "${__from}" },
-            { "key": "end", "value": "${__to}" },
-            { "key": "intervals", "value": "1000" }
+            { "key": "start", "value": "${__from:date:iso}" },
+            { "key": "end", "value": "${__to:date:iso}" },
+            { "key": "interval", "value": "${__interval_ms}" },
+            { "key": "bad", "value": "null" }
           ] },
-          "root_selector": "$map($, function($p){ {\"t\": $p.t, \"v\": $p.q >= 2147483648 ? null : $p.v} })",
           "columns": [
             { "selector": "t", "text": "time", "type": "timestamp_epoch" },
             { "selector": "v", "text": "TI-101", "type": "number" }
@@ -175,9 +175,10 @@ providers:
           "url": "https://historian:8650/recorded",
           "url_options": { "method": "GET", "params": [
             { "key": "tag", "value": "plant/area1/TI-101" },
-            { "key": "start", "value": "${__from}" },
-            { "key": "end", "value": "${__to}" },
-            { "key": "limit", "value": "10000" }
+            { "key": "start", "value": "${__from:date:iso}" },
+            { "key": "end", "value": "${__to:date:iso}" },
+            { "key": "limit", "value": "10000" },
+            { "key": "bad", "value": "null" }
           ] },
           "root_selector": "points",
           "columns": [
@@ -189,8 +190,9 @@ providers:
       ]
     },
     {
-      "id": 5, "type": "timeseries", "title": "Interpolated at $__interval (HTTP)",
+      "id": 5, "type": "timeseries", "title": "Two tags in one query (HTTP)",
       "gridPos": { "x": 0, "y": 18, "w": 24, "h": 8 },
+      "transformations": [ { "id": "prepareTimeSeries", "options": { "format": "multi" } } ],
       "datasource": { "type": "yesoreyeram-infinity-datasource", "uid": "vajradb-http" },
       "targets": [
         {
@@ -199,13 +201,16 @@ providers:
           "url": "https://historian:8650/interpolated",
           "url_options": { "method": "GET", "params": [
             { "key": "tag", "value": "plant/area1/TI-101" },
-            { "key": "start", "value": "${__from}" },
-            { "key": "end", "value": "${__to}" },
+            { "key": "tag", "value": "plant/area1/TI-102" },
+            { "key": "start", "value": "${__from:date:iso}" },
+            { "key": "end", "value": "${__to:date:iso}" },
             { "key": "interval", "value": "${__interval_ms}" }
           ] },
+          "root_selector": "$reduce($each($, function($v, $k){ $v.{\"tag\": $k, \"t\": t, \"v\": v} }), $append)",
           "columns": [
             { "selector": "t", "text": "time", "type": "timestamp_epoch" },
-            { "selector": "v", "text": "TI-101", "type": "number" }
+            { "selector": "tag", "text": "tag", "type": "string" },
+            { "selector": "v", "text": "value", "type": "number" }
           ]
         }
       ]
@@ -225,15 +230,14 @@ In a panel on the **VajraDB SQL** data source, switch the editor to code and wri
 | Macro | Becomes | Use |
 |---|---|---|
 | `$__timeFrom`, `$__timeTo` | The dashboard's time range, as `cast('2026-12-09T23:11:41Z' as timestamp)` | `start` and `end` of any table function |
-| `$__interval_ms` | The time between points that fits the panel's width, in milliseconds (`30000`) | `interpolated`'s interval, or `plot`'s number of intervals (below) |
+| `$__interval_ms` | The time between points that fits the panel's width, in milliseconds (`30000`) | `interpolated`'s interval, or `plot`'s interval as `interval '$__interval_ms milliseconds'` (below) |
 | `$__interval` | The same as an SQL interval, in whole seconds (`interval '30 second'`) | Not below one second: `interval '0 second'` is refused, so prefer `$__interval_ms` |
 
-A **trend** uses `plot`, which keeps each interval's first, last, smallest and largest point, so no spike is lost however long the range. Its last argument is a number of intervals; the range divided by `$__interval_ms` gives about one per pixel:
+A **trend** uses `plot`, which keeps each interval's first, last, smallest and largest point, so no spike is lost however long the range. Its last argument is an interval, Grafana's, about one per pixel. Grafana replaces macros inside quotes too, so `$__interval_ms` makes an SQL interval (DataFusion cannot multiply `interval '1 millisecond'` by a number):
 
 ```sql
 SELECT CAST(t AS TIMESTAMP) AS time, value AS "TI-101"
-FROM plot('plant/area1/TI-101', $__timeFrom, $__timeTo,
-  (to_unixtime($__timeTo) - to_unixtime($__timeFrom)) * 1000 / $__interval_ms)
+FROM plot('plant/area1/TI-101', $__timeFrom, $__timeTo, interval '$__interval_ms milliseconds')
 ```
 
 Evenly spaced values, one per `$__interval`, come from `interpolated`:
@@ -264,40 +268,45 @@ In a panel on the **VajraDB HTTP** data source, choose *Type* JSON, *Parser* Bac
 
 | Variable | Becomes |
 |---|---|
-| `${__from}`, `${__to}` | The dashboard's time range, in milliseconds since the Unix epoch |
+| `${__from:date:iso}`, `${__to:date:iso}` | The dashboard's time range as RFC 3339 timestamps (`2026-12-09T07:01:39.993Z`), which the server takes in any [time unit](server.md#time-unit) |
+| `${__from}`, `${__to}` | The same in milliseconds since the Unix epoch |
 | `${__interval_ms}` | The time between points that fits the panel's width, in milliseconds |
 
 Then list the columns: `t` as *Timestamp (epoch)* named `time`, `v` as *Number*, and `q` too in a table. For a trend, choose the *Time Series* format.
 
 | Panel | URL | Parameters | Rows (*Root*) |
 |---|---|---|---|
-| Trend | `https://historian:8650/plot` | `tag`, `start=${__from}`, `end=${__to}`, `intervals=1000` | the answer |
-| Interpolated | `https://historian:8650/interpolated` | `tag`, `start=${__from}`, `end=${__to}`, `interval=${__interval_ms}` | the answer |
-| Table | `https://historian:8650/recorded` | `tag`, `start=${__from}`, `end=${__to}`, `limit=10000` | `points` |
+| Trend | `https://historian:8650/plot` | `tag`, `start=${__from:date:iso}`, `end=${__to:date:iso}`, `interval=${__interval_ms}`, `bad=null` | the answer |
+| Interpolated | `https://historian:8650/interpolated` | the same, without `bad` | the answer |
+| Table | `https://historian:8650/recorded` | `tag`, `start`, `end` as above, `limit=10000`, `bad=null` | `points` |
 
-- `/plot` takes a number of intervals, and Grafana has no variable for the panel's width in pixels, so the trend asks for a fixed 1000.
+- `interval` on `/plot` is the width of an interval, so the trend gets about one per pixel, as over SQL.
+- `bad=null` gives a Bad point's value as `null`, so the line breaks there (see [Bad quality](#bad-quality)).
 - With `limit`, `/recorded` answers a page; the table shows the first `limit` points of the range. Without it, the answer is the plain list (and *Root* stays empty).
-- Infinity reads one tag per query; add a query per tag.
+
+**Several tags in one query.** Repeat `tag` under *URL options* (up to 100). The answer is then an object of each tag's points by tag, which this *Root* turns into rows of `tag`, `t` and `v`:
+
+```text
+$reduce($each($, function($v, $k){ $v.{"tag": $k, "t": t, "v": v} }), $append)
+```
+
+List `tag` as a *String* column too. Infinity returns one table with a `tag` column; the *Prepare time series* transformation (*Multi-frame time series*) makes a series per tag, as panel 5 of the dashboard does.
 
 ## Bad quality
 
 A [Bad](quality.md) stretch should show as a gap in a trend, not as a line to 0.
 
 - **Over SQL** this needs nothing: `value` is null where the quality is Bad, and Grafana breaks the line at a null (*Connect null values: Never*, the default). A table shows the `quality` column; `WHERE value IS NULL` lists the Bad points.
-- **Over HTTP**, `/interpolated` gives `null` where the quality is Bad, but `/recorded` and `/plot` give the Bad point as stored, with value 0. The trend's *Root* turns it into a null with a JSONata expression (a Bad code is 2147483648, `0x80000000`, or more):
-
-  ```text
-  $map($, function($p){ {"t": $p.t, "v": $p.q >= 2147483648 ? null : $p.v} })
-  ```
+- **Over HTTP**, `/interpolated` gives `null` where the quality is Bad, and `/recorded`, `/plot` and `/snapshot` do too with `bad=null`; without it they give the Bad point as stored, with value 0.
 
 In a table, a value mapping or a threshold on `quality` (2147483648 and up) colours Bad rows.
 
 ## Other time units
 
-The queries above take times in milliseconds. In a data directory in another [unit](server.md#time-unit) (not tried yet):
+The intervals above are in milliseconds. In a data directory in another [unit](server.md#time-unit) (not tried yet):
 
-- **SQL**: `$__timeFrom` and `$__timeTo` work in any unit. Give `interpolated` an interval (`$__interval`, if it is a second or more) instead of `$__interval_ms`, and in `plot`'s count keep `* 1000 / $__interval_ms`: it counts in milliseconds whatever the unit.
-- **HTTP**: in seconds, `${__from:date:seconds}` and `${__to:date:seconds}`; in microseconds or nanoseconds, append zeros (`${__from}000`, `${__from}000000`). Scale `interval` the same way.
+- **SQL**: `$__timeFrom` and `$__timeTo` work in any unit, and so does `interval '$__interval_ms milliseconds'` in microseconds or nanoseconds. In seconds, an interval must be whole seconds: give `interpolated` and `plot` `$__interval` instead (`interval '30 second'`), which is refused below one second.
+- **HTTP**: `${__from:date:iso}` and `${__to:date:iso}` work in any unit (a millisecond time in a directory in seconds is rounded inwards). `interval` is in the directory's unit: in microseconds or nanoseconds, append zeros (`${__interval_ms}000`, `${__interval_ms}000000`); in seconds, Grafana has no variable for it, so give `/plot` a count instead (`intervals=1000`).
 
 ## The FlightSQL plugin
 

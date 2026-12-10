@@ -215,11 +215,14 @@ async function loadCurrent() {
   const tag = state.tag.tag;
   const out = $("current");
   try {
-    const p = await (await api("snapshot?tag=" + enc(tag))).json();
+    // A Bad value is null: there is no value to show.
+    const p = await (await api("snapshot?bad=null&tag=" + enc(tag))).json();
     if (state.tag.tag !== tag) return;
     const s = severity(p.q);
+    const unitText = state.tag.unit ? " " + state.tag.unit : "";
+    const value = p.v === null ? "No value" : String(p.v) + unitText;
     out.replaceChildren(
-      el("span", String(p.v) + (state.tag.unit ? " " + state.tag.unit : ""), "value " + s),
+      el("span", value, "value " + s),
       " ", el("span", qualityText(p.q), s),
       " at " + timeText(toMs(p.t)),
     );
@@ -281,7 +284,7 @@ async function loadPlot() {
   const range = state.range;
   // One interval per pixel: /plot gives at most four points each.
   const width = Math.max(1, Math.round($("chart").clientWidth - MARGIN.left - MARGIN.right));
-  const r = await api("plot?" + rangeQuery() + "&intervals=" + width);
+  const r = await api("plot?" + rangeQuery() + "&intervals=" + width + "&bad=null");
   const points = await r.json();
   if (state.tag.tag !== tag || state.range !== range) return;
   state.points = points.map((p) => ({ t: toMs(p.t), v: p.v, q: p.q })).sort((a, b) => a.t - b.t);
@@ -341,7 +344,7 @@ function draw() {
   const { from, to } = state.range;
   const pts = state.points;
 
-  const values = pts.filter((p) => !isBad(p.q)).map((p) => p.v);
+  const values = pts.filter((p) => p.v !== null).map((p) => p.v);
   let lo = values.length ? Math.min(...values) : 0;
   let hi = values.length ? Math.max(...values) : 1;
   if (lo === hi) {
@@ -487,10 +490,11 @@ const PAGE = 200;
 
 // A page of /recorded: the points, each with its time `t` as the exact whole number the server
 // sent (a JavaScript number keeps only 53 bits, too few for nanoseconds), and `next`, exact too.
-async function recordedPage(start, limit) {
+// With `bad`, a Bad point's value as `bad=` says: `null`, or `stored` (what an import reads).
+async function recordedPage(start, limit, bad) {
   const { to } = state.range;
   const q = "tag=" + enc(state.tag.tag) + "&start=" + start + "&end=" + toUnit(to);
-  const text = await (await api("recorded?" + q + "&limit=" + limit)).text();
+  const text = await (await api("recorded?" + q + "&limit=" + limit + "&bad=" + bad)).text();
   const page = JSON.parse(text);
   const times = text.match(/"t":-?\d+/g) || [];
   page.points.forEach((p, i) => (p.t = times[i].slice(4)));
@@ -504,7 +508,7 @@ async function loadRecorded(first) {
   const range = state.range;
   const body = $("recorded").tBodies[0];
   const start = first ? toUnit(range.from) : state.next;
-  const page = await recordedPage(start, PAGE);
+  const page = await recordedPage(start, PAGE, "null");
   if (state.tag.tag !== tag || state.range !== range) return;
   if (first) body.replaceChildren();
   for (const p of page.points) {
@@ -513,7 +517,7 @@ async function loadRecorded(first) {
     tr.append(
       el("td", timeText(toMs(p.t))),
       el("td", p.t, "num"),
-      el("td", String(p.v), "num"),
+      el("td", p.v === null ? "" : String(p.v), "num"),
       el("td", qualityText(p.q)),
     );
     body.append(tr);
@@ -542,7 +546,7 @@ $("csv").onclick = async () => {
   try {
     while (start !== null) {
       say("Downloading… " + (lines.length - 1) + " values");
-      const page = await recordedPage(start, 100000);
+      const page = await recordedPage(start, 100000, "stored");
       for (const p of page.points) lines.push(quoted + "," + p.t + "," + p.v + "," + p.q + "\n");
       start = page.next;
     }
