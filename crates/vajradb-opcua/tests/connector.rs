@@ -852,6 +852,29 @@ fn browse_lists_numeric_variables_as_a_node_list() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The times of `tag`'s readings in the connector's buffer at `dir` not yet taken by the
+/// server, read from a copy of its files, since the running connector holds the buffer's lock.
+fn buffered(dir: &Path, tag: &str) -> Vec<i64> {
+    let copy = dir.with_extension("copy");
+    let _ = std::fs::remove_dir_all(&copy);
+    std::fs::create_dir_all(&copy).unwrap();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap();
+        if path.extension().is_some_and(|e| e == "seg") || name == "read" {
+            std::fs::copy(&path, copy.join(name)).unwrap();
+        }
+    }
+    // A record being appended as it was copied is cut off on open, as after a crash.
+    let mut buffer = vajradb_connect::Buffer::open(&copy, u64::MAX).unwrap();
+    let (readings, _) = buffer.peek(usize::MAX).unwrap();
+    readings
+        .into_iter()
+        .filter(|r| r.tag == tag)
+        .map(|r| r.t)
+        .collect()
+}
+
 #[test]
 fn a_stopped_connector_exits_0_and_loses_nothing() {
     // The server is in seconds: the connector reads its unit and converts.
@@ -869,7 +892,16 @@ fn a_stopped_connector_exits_0_and_loses_nothing() {
             t(i as i64),
         );
     }
-    std::thread::sleep(Duration::from_millis(500));
+    // OPC UA does not send a change again: stop only once the buffer holds all five.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let held = buffered(&s.buffer, "plant/count");
+        if held.iter().filter(|&&t| t >= t0).count() == 5 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "buffered: {held:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
     let pid = connector.0.id().to_string();
     assert!(
         Command::new("kill")
