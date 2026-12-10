@@ -40,6 +40,19 @@ jobs:
             docker run --rm "vajradb-$target" --help
           done
 
+  # The Python client (python/) against the server binary, built here: the check job's is
+  # in another runner, and a debug server is gigabytes to hand over.
+  python:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build -p vajradb-server
+      - uses: astral-sh/setup-uv@v6
+      - run: uv run --python 3.12 pytest
+        working-directory: python
+
   # The images from source (the Dockerfile's default path), only when what that build takes
   # in has changed: the Dockerfile (its Rust image too), .dockerignore or Cargo.lock. Any
   # other change is compiled by the check job; compiling it here too would double CI's time.

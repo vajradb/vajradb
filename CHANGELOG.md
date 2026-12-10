@@ -4,6 +4,10 @@ Every notable change to VajraDB is listed here. The format follows [Keep a Chang
 
 ## [Unreleased]
 
+### Added
+
+- **A Python client**, `pip install vajradb`: the historian queries (several tags per call, `recorded` without the 1,000,000-value bound) and SQL over Flight SQL as Arrow tables (to pandas or Polars), times as timestamps in the directory's unit; writing readings from lists of dicts or tables, defining tags; tokens and TLS. Released with the server, the same version (docs/user/python.md).
+
 ## [0.2.0] - 2026-12-10
 
 A web page for browsing tags and their trends, Prometheus metrics, connector health as tags, tags that stopped updating, purging through a running server, several tags and RFC 3339 times in HTTP queries, and compaction and purging that no longer hold up writes and queries.

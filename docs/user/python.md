@@ -1,0 +1,90 @@
+# Python
+
+The `vajradb` package is the Python client: the historian queries over the [HTTP API](server.md#queries) and [SQL](sql.md) over Arrow Flight SQL, answered as [Arrow](https://arrow.apache.org/docs/python/) tables, and writing readings and defining tags. It is pure Python, needing only `pyarrow`, and Python 3.9 or later.
+
+```sh
+pip install vajradb
+```
+
+A table goes to pandas with `.to_pandas()` (`pip install pandas`) and to Polars with `polars.from_arrow(table)`.
+
+## Connect
+
+```python
+import vajradb
+
+db = vajradb.Client("http://127.0.0.1:8650")
+```
+
+With [tokens and TLS](server.md#authentication-and-tls), give the token (its text) and the server's certificate (or its CA's) as a PEM file; leave `ca` out for a certificate the system trusts:
+
+```python
+token = open("analyst.token").read().strip()
+db = vajradb.Client("https://historian:8650", token=token, ca="/etc/vajradb/cert.pem")
+```
+
+The token's [role](server.md#authentication-and-tls) decides what the client may do: `read` for queries and SQL, `write` to write readings, `admin` to define tags. A request the server refuses raises `vajradb.Error`, with the HTTP status as `status` and the server's message (`404: no tag "plant/area1/TI-999"`).
+
+## Queries
+
+Each query takes one tag or a list of up to 100, and a range `start` to `end`, both included. A time is a whole number in the data directory's [time unit](server.md#time-unit), an RFC 3339 string (`"2026-01-01T00:00:00Z"`) or a `datetime` (one without a zone is UTC); as over HTTP, one finer than the unit is rounded inwards. A width (`interval`) is a whole number in the unit or a `timedelta`.
+
+| Method | Answer |
+|---|---|
+| `recorded(tags, start, end)` | The stored points in the range, every one: it reads in pages, so the server's 1,000,000-value bound does not apply |
+| `interpolated(tags, start, end, interval)` | The value at `start`, `start + interval`, ... up to `end` |
+| `plot(tags, start, end, intervals=N)` or `interval=W` | Per part of the range, the first, last, smallest and largest point |
+| `time_weighted(tags, start, end)` | One row per tag: `average`, `integral` (value × time unit), `duration` |
+| `snapshot(tags)` | Each tag's current value |
+
+The points come as a table of `tag`, `t` (a UTC timestamp in the directory's unit), `v` (a double) and `q` (the [quality code](quality.md)); `v` is null where the quality is Bad, as in SQL. See [How values are read](server.md#queries) for what each query answers.
+
+```python
+from datetime import datetime, timedelta, timezone
+
+start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+table = db.interpolated(["plant/area1/TI-101", "plant/area1/TI-102"],
+                        start, start + timedelta(hours=1), timedelta(minutes=1))
+wide = table.to_pandas().pivot(index="t", columns="tag", values="v")
+```
+
+The catalog:
+
+| Method | Answer |
+|---|---|
+| `tags()` | Every tag: `tag`, `codec`, `dev`, `step`, `max_gap`, `description`, `unit`, `labels` (a map), `stale_after` |
+| `find_tags(search, path=None, limit=None)` | The tags whose name, description, unit or labels contain `search`, ignoring case, under `path`; at most `limit` (default 100), with a warning if more match. With `stale=True`, only [stale tags](server.md#finding-stale-tags) (or, with `stale_after=AGE`, those not updated within `AGE`), with `last`, their current value's time |
+| `browse(path=None)` | What is directly beneath `path`: a dict of `paths` (a table of `path` and the number of `tags` under it), `tags` (a table as `tags()` gives) and `truncated` |
+
+## SQL
+
+`sql(query)` runs a query over [Flight SQL](sql.md) and returns its answer as a table, with the same token and certificate as the HTTP API. The server must be started with `--flight`; the client asks it for its Flight SQL port and connects to it on the URL's host. To give the address yourself (behind a proxy, say), pass `flight="HOST:PORT"` to `Client`.
+
+```python
+hourly = db.sql("""
+    SELECT date_trunc('hour', t) AS hour, avg(value) AS average
+    FROM interpolated('plant/area1/TI-101', now() - interval '1 day', now(), interval '1 minute')
+    GROUP BY 1 ORDER BY 1
+""").to_pandas()
+```
+
+## Writing
+
+`write(readings)` writes readings (role `write`): a list of dicts with `tag`, `t`, `v` and optionally `q` (0, Good, if left out), or a table with those columns: a `pyarrow.Table`, or a pandas or Polars DataFrame. `t` is a whole number in the time unit, a `datetime`, an RFC 3339 string or a timestamp column; one finer than the unit raises `ValueError` rather than being rounded. The tags must be defined first.
+
+```python
+db.write([
+    {"tag": "plant/area1/TI-101", "t": 1767225600000, "v": 21.37},
+    {"tag": "plant/area1/TI-101", "t": 1767225601000, "v": 21.40, "q": 1073741824},
+])
+db.write(df)  # a DataFrame with columns tag, t, v (and q)
+```
+
+The readings go in requests of 10,000, each stored whole or refused whole, as [`POST /points`](server.md#writing-readings) stores a batch: if one is refused, the requests before it are stored. NaN and infinity cannot be sent.
+
+`define(tag, ...)` defines a tag or changes it (role `admin`), as [`PUT /tags`](server.md#tags) does: with `codec` (and `dev`, `step`, `max_gap` as it needs) its settings, and its metadata, `description`, `unit` (the engineering unit), `labels` (a dict) and `stale_after`; metadata left out stays as it is.
+
+```python
+db.define("plant/area1/TI-101", codec="swinging_door", dev=0.5, step=0.1,
+          description="Boiler 1 outlet temperature", unit="degC", labels={"area": "1"})
+```

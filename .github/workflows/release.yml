@@ -2,7 +2,7 @@ name: Release
 
 # Pushing a tag vX.Y.Z (the workspace version) runs CI's checks, builds the binaries for
 # Linux x86_64 and aarch64, and publishes a GitHub release with them and the CHANGELOG
-# section for that version. See "Cutting a release" in CONTRIBUTING.md.
+# section for that version, then the container images and the Python client on PyPI. See "Cutting a release" in CONTRIBUTING.md.
 
 on:
   push:
@@ -166,3 +166,21 @@ jobs:
           push: true
           tags: ${{ env.TAGS_MODBUS }}
           provenance: false
+
+  # The Python client (python/) on PyPI, by Trusted Publishing: PyPI trusts this workflow
+  # (release.yml) in the environment pypi, so no token is stored. Its version is the
+  # workspace's, which CI's python job checks, so the tag is its version too.
+  pypi:
+    needs: release
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv build
+        working-directory: python
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: python/dist

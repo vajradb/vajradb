@@ -8,6 +8,7 @@
 - [Getting started](user/getting-started.md)
 - [Running the server](user/server.md)
 - [SQL](user/sql.md)
+- [Python](user/python.md)
 - [Grafana](user/grafana.md)
 - [AI agents (MCP)](user/mcp.md)
 - [The web page](user/web.md)

@@ -91,7 +91,7 @@ SELECT tag, last FROM tags WHERE last IS NULL OR last < now() - interval '1 hour
 
 ## Python
 
-With the [ADBC Flight SQL driver](https://arrow.apache.org/adbc/current/driver/flight_sql.html) (`pip install adbc-driver-flightsql pyarrow`, and `pandas` for `fetch_df`):
+The [Python client](python.md) runs SQL with `sql(query)`, and the historian queries over HTTP, as Arrow tables. Any Flight SQL client works too; with the [ADBC Flight SQL driver](https://arrow.apache.org/adbc/current/driver/flight_sql.html) (`pip install adbc-driver-flightsql pyarrow`, and `pandas` for `fetch_df`):
 
 ```python
 import adbc_driver_flightsql.dbapi as flight_sql

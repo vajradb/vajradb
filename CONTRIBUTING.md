@@ -65,9 +65,9 @@ Built on a newer Linux than Debian 13, the binaries need a newer glibc than the 
 
 Maintainers release from `main`; pushing a version tag does the rest (`.github/workflows/release.yml`). Choose the version by the [versioning policy](docs/design.md#versioning): from 0.1, a release that breaks the binaries' options, the HTTP API or the data directory raises the minor version while it is 0.x, any other the patch version. Every change users would notice goes under `## [Unreleased]` in [CHANGELOG.md](CHANGELOG.md) as it lands.
 
-1. Set the new version in the root `Cargo.toml` (`[workspace.package] version`), and run `cargo build` so `Cargo.lock` follows.
+1. Set the new version in the root `Cargo.toml` (`[workspace.package] version`) and in `python/pyproject.toml` (the Python client's; a test checks they agree), and run `cargo build` so `Cargo.lock` follows.
 2. In `CHANGELOG.md`, rename `## [Unreleased]` to `## [X.Y.Z] - YYYY-MM-DD` (today's date) start a new empty `## [Unreleased]` above it, and add the version's link at the bottom (`[X.Y.Z]: https://github.com/vajradb/vajradb/releases/tag/vX.Y.Z`).
-3. Run `make check`, then commit both files: `git commit -s -m "Release X.Y.Z"`, and push `main`.
+3. Run `make check` and `make python`, then commit the files: `git commit -s -m "Release X.Y.Z"`, and push `main`.
 4. Tag that commit and push the tag:
 
    ```sh
@@ -75,7 +75,7 @@ Maintainers release from `main`; pushing a version tag does the rest (`.github/w
    git push origin vX.Y.Z
    ```
 
-The workflow runs CI's checks, refuses a tag that is not the workspace version, builds `vajradb-server`, `vajradb-cli`, `vajradb-mqtt`, `vajradb-opcua` and `vajradb-modbus` for `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu` (on native runners), archives each target's binaries with the LICENSE and README as `vajradb-X.Y.Z-<target>.tar.gz` with a `.sha256` file, and publishes a GitHub release with them, its notes taken from the version's CHANGELOG section, then the server's and the connectors' images from the x86_64 and aarch64 binaries in those archives, pushed to `ghcr.io/vajradb/vajradb`, `ghcr.io/vajradb/vajradb-mqtt`, `ghcr.io/vajradb/vajradb-opcua` and `ghcr.io/vajradb/vajradb-modbus` as the version and `latest`. A version with a suffix, such as `0.1.0-rc.1`, is published as a pre-release, and its images do not move `latest`: cut one first when the workflow has changed. If it fails, fix the cause on `main`, delete the tag (`git push origin :vX.Y.Z`, `git tag -d vX.Y.Z`), and tag again.
+The workflow runs CI's checks, refuses a tag that is not the workspace version, builds `vajradb-server`, `vajradb-cli`, `vajradb-mqtt`, `vajradb-opcua` and `vajradb-modbus` for `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu` (on native runners), archives each target's binaries with the LICENSE and README as `vajradb-X.Y.Z-<target>.tar.gz` with a `.sha256` file, and publishes a GitHub release with them, its notes taken from the version's CHANGELOG section, then the server's and the connectors' images from the x86_64 and aarch64 binaries in those archives, pushed to `ghcr.io/vajradb/vajradb`, `ghcr.io/vajradb/vajradb-mqtt`, `ghcr.io/vajradb/vajradb-opcua` and `ghcr.io/vajradb/vajradb-modbus` as the version and `latest`, and last the Python client to PyPI (`vajradb`), by Trusted Publishing: PyPI trusts the job `pypi` of `release.yml` in this repository, in the GitHub environment `pypi`, so no token is stored. A version with a suffix, such as `0.1.0-rc.1`, is published as a pre-release, and its images do not move `latest`: cut one first when the workflow has changed. If it fails, fix the cause on `main`, delete the tag (`git push origin :vX.Y.Z`, `git tag -d vX.Y.Z`), and tag again.
 
 ## Tracker
 
