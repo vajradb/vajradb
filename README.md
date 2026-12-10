@@ -4,7 +4,7 @@
 
 An open-source time-series historian for industrial data: sensors, PLCs and plant systems.
 
-> **Status**: 0.1, the first release. The compression codecs, the storage engine (catalog, write-ahead log, archive), the historian server with its HTTP query API and SQL over Arrow Flight SQL, and MQTT and OPC UA connectors work and are tested, including crash recovery. It has not yet run in production: try it alongside your existing historian before relying on it, and expect changes between 0.x releases (each says so in the [changelog](CHANGELOG.md)).
+> **Status**: 0.2. The compression codecs, the storage engine (catalog, write-ahead log, archive), the historian server with its HTTP query API, SQL over Arrow Flight SQL, MCP for AI agents and a web page for browsing tags and trends, and the MQTT, OPC UA and Modbus connectors work and are tested, including crash recovery. It has not yet run in production: try it alongside your existing historian before relying on it, and expect changes between 0.x releases (each says so in the [changelog](CHANGELOG.md)).
 
 ## Goals
 
@@ -12,12 +12,12 @@ An open-source time-series historian for industrial data: sensors, PLCs and plan
 - **Tag-centric storage.** One series per tag (timestamp, value, and quality as an OPC UA status code), written to a write-ahead log and sealed into immutable compressed files. Late and out-of-order data are merged in, not dropped.
 - **Queries plant engineers expect.** Recorded and interpolated values, plot values (min, max, first and last per pixel interval), time-weighted averages and totals, and snapshots, served from per-block summaries where possible.
 - **Connectors.** MQTT (Unified Namespace topics and Sparkplug B), OPC UA and Modbus (TCP and RTU), with store-and-forward buffering at the edge.
-- **Open formats.** Data is stored in Vortex or Parquet files that other tools can read, locally or on object storage.
+- **Open formats.** Data is stored in Vortex or Parquet files that other tools can read.
 - **Separate binaries.** A historian server, one connector per protocol and a command-line tool, built on one shared library.
 
 ## Layout
 
-A Cargo workspace with every crate under `crates/`: the `vajradb` core library; `vajradb-server`, the historian server (HTTP ingest and queries, SQL over Arrow Flight SQL, an MCP endpoint for AI agents, a web page for browsing tags and their trends, sealing periodically and on shutdown); `vajradb-connect`, the store-and-forward buffer and the client connectors use to send to the server; `vajradb-mqtt`, the MQTT connector (Unified Namespace topics and Sparkplug B); `vajradb-opcua`, the OPC UA connector; `vajradb-modbus`, the Modbus connector (TCP and RTU); and `vajradb-cli`, the command-line tool (import from CSV or an exported Parquet file, export to plain Parquet or CSV naming its time unit, inspecting files, the compression benchmark, API tokens, a stdio MCP relay to the server). The server can require tokens with roles and serve HTTPS; the connector speaks TLS and logs in to brokers.
+A Cargo workspace with every crate under `crates/`: the `vajradb` core library; `vajradb-server`, the historian server (HTTP ingest and queries, SQL over Arrow Flight SQL, an MCP endpoint for AI agents, a web page for browsing tags and their trends, sealing periodically and on shutdown); `vajradb-connect`, the store-and-forward buffer and the client connectors use to send to the server; `vajradb-mqtt`, the MQTT connector (Unified Namespace topics and Sparkplug B); `vajradb-opcua`, the OPC UA connector; `vajradb-modbus`, the Modbus connector (TCP and RTU); and `vajradb-cli`, the command-line tool (import from CSV or an exported Parquet file, export to plain Parquet or CSV naming its time unit, tag metadata files, compacting, deleting and purging tags in a stopped data directory, inspecting files, the compression benchmark, API tokens, a stdio MCP relay to the server). The server can require tokens with roles and serve HTTPS, and reports its metrics for Prometheus; the connectors speak TLS, log in to brokers, and write their own health as tags.
 
 The library's modules (`crates/vajradb/src`):
 
@@ -25,9 +25,9 @@ The library's modules (`crates/vajradb/src`):
 |---|---|
 | `codec` | Error-bounded compression. Today: swinging door and `pla` (segments that need not connect) for continuous tags and deadband for step tags, all snapping to a per-tag grid, and a benchmark that measures how many points they keep (`cargo run -p vajradb-cli -- bench`) |
 | `file` | Kept points as Arrow record batches, written to and read from Vortex and Parquet files; lossless values come back bit for bit |
-| `catalog` | The tags, their settings (codec, error bound, step) and metadata (description, unit, labels), in a text file that survives restarts |
+| `catalog` | The tags, their settings (codec, error bound, step) and metadata (description, unit, labels, how long a tag may go without a reading), in a text file that survives restarts |
 | `snapshot` | Each tag's current value and unsealed points with their quality, behind a write-ahead log that survives a crash, compressed as they arrive and sealed into blocks for the archive |
-| `archive` | Sealed blocks in immutable Vortex files, one per seal, with per-tag summaries (min, max, first, last, time-weighted integral) for aggregates |
+| `archive` | Sealed blocks in immutable Vortex or Parquet files, one per seal, with per-tag summaries (min, max, first, last, time-weighted integral) for aggregates; late readings in files of their own, folded in by compaction; small files merged as they pile up; deleted tags hidden, then purged from disk in bounded steps |
 | `query` | The historian queries over a tag's sealed and unsealed points: recorded, interpolated, plot values, time-weighted aggregates |
 
 ## Docs
@@ -40,11 +40,13 @@ The docs are an [mdBook](https://rust-lang.github.io/mdBook/) built from `docs/`
 
 ## Install
 
-From 0.1.0, each [release](https://github.com/vajradb/vajradb/releases) has the four binaries for Linux x86_64 and aarch64, with SHA-256 checksums, and the server and connectors as container images. See [Install](docs/user/install.md) for checking a download, running the server and connectors as systemd services, and building from source, then [Getting started](docs/user/getting-started.md) for a first tag and query.
+Each [release](https://github.com/vajradb/vajradb/releases) has the binaries (the server, the three connectors and the command-line tool) for Linux x86_64 and aarch64, with SHA-256 checksums, and the server and connectors as container images. See [Install](docs/user/install.md) for checking a download, running the server and connectors as systemd services, and building from source, then [Getting started](docs/user/getting-started.md) for a first tag and query.
 
 ```sh
 docker run -p 127.0.0.1:8650:8650 -v vajradb-data:/data ghcr.io/vajradb/vajradb
 ```
+
+Then open <http://127.0.0.1:8650/> for the server's web page.
 
 Or build from source, below.
 

@@ -6,7 +6,7 @@ Each tag says how far a stored value may stray from what the sensor reported. Va
 
 ## Status
 
-VajraDB 0.1 is the first release: a Rust library, the historian server built on it, MQTT and OPC UA connectors and a command-line tool.
+VajraDB 0.2 is the current release: a Rust library, the historian server built on it, MQTT, OPC UA and Modbus connectors and a command-line tool.
 
 | Part | State |
 |---|---|
@@ -21,6 +21,8 @@ VajraDB 0.1 is the first release: a Rust library, the historian server built on 
 | Store-and-forward buffering in the connectors | Built |
 | SQL over Arrow Flight SQL, command-line tool | Built |
 | MCP endpoint for AI agents (queries; writes by role) | Built |
+| Web page for browsing tags and their trends | Built |
+| Monitoring: Prometheus metrics, connector health as tags, stale tags | Built |
 
 VajraDB has not yet run in production: try it alongside your existing historian before relying on it, and expect changes between 0.x releases, each listed in the [changelog](https://github.com/vajradb/vajradb/blob/main/CHANGELOG.md). This guide describes what works now and marks what is planned.
 
