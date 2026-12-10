@@ -16,17 +16,18 @@ The server speaks the [Model Context Protocol](https://modelcontextprotocol.io) 
 | `interpolated` | `tag`, `start`, `end`, `interval`, `limit` | The value at `start`, `start + interval`, ... up to `end`, at most `limit`, and `next` |
 | `plot` | `tag`, `start`, `end`, and `intervals` (a count, 1 to 2,500) or `interval` (a width in the directory's unit, as HTTP's `/plot` takes it, making at most 2,500) | Per interval, the first, last, smallest and largest point |
 | `time_weighted` | `tag`, `start`, `end` | `average`, `integral` (value × time unit), `duration` |
+| `stats` | `tag`, `start`, `end`, optional `interval` (a width in the directory's unit, making at most 10,000 rows) | As [`GET /stats`](server.md#statistics-per-interval): one row for the range, or one per interval, of averages, minimum and maximum with their times, count, range, standard deviation and `percent_good`, in `rows`: a range in a few numbers |
 | `sql` | `query`, `limit` | The query's `rows` as objects, at most `limit`, and `truncated`, true if there were more |
 | `write_readings` (`write`) | `readings`: a list of `tag`, `t`, `v`, `q` (default 0, Good) | `written`, how many |
 | `define_tag` (`admin`) | `tag`, `codec`, `dev`, `step`, `max_gap`, `description`, `unit`, `labels`, `stale_after` (without `codec`: the metadata alone, of a tag that exists) | `defined`, the tag |
 | `delete_tag` (`admin`) | `tag` | `deleted`, the tag |
 | `purge` (`admin`) | | `tags`, the deleted tags purged; `files`, archive files removed; `bytes`, bytes freed |
 
-The first eleven are the [HTTP queries](server.md#queries) and [SQL](sql.md) (the same read-only session as Flight SQL, whether or not `--flight` is on), with these differences, which the tools' descriptions also tell the agent:
+The first twelve are the [HTTP queries](server.md#queries) and [SQL](sql.md) (the same read-only session as Flight SQL, whether or not `--flight` is on), with these differences, which the tools' descriptions also tell the agent:
 
 - **Times** in answers are whole numbers in the data directory's [time unit](server.md#time-unit), milliseconds since the Unix epoch unless the directory was created otherwise; in `sql` answers, `t` columns are timestamps. `start` and `end` may be those numbers or RFC 3339 timestamps (`"2026-01-31T08:00:00Z"`), both included; a start finer than the unit rounds up and an end down. `interval` is a whole number in the unit.
 - **Values** are within each tag's `dev` of what was recorded (see [Tags and compression](tags.md)). `q` is the [quality code](quality.md): 0 is Good; a Bad value is `null`, as in SQL (the HTTP API gives a Bad stored point's value as stored, unless asked for `bad=null`).
-- **Answers are bounded**, since an agent's context is small. `recorded` and `interpolated` answer at most `limit` points; when `next` is not `null`, more follow, from `start` = `next`. `plot` answers at most four points per interval and `time_weighted` one row, so for a long range the descriptions steer the agent to those.
+- **Answers are bounded**, since an agent's context is small. `recorded` and `interpolated` answer at most `limit` points; when `next` is not `null`, more follow, from `start` = `next`. `plot` answers at most four points per interval, `time_weighted` one row and `stats` one per interval, so for a long range the descriptions steer the agent to those.
 - **Mistakes** (an unknown tag, a bad time, an SQL error) come back as tool errors the agent reads and can correct.
 
 `write_readings` and `define_tag` are [`POST /points` and `PUT /tags`](server.md#writing-readings) as tools: the same checks, and the same answer once on disk. If any reading in a call is refused (a tag not in the catalog, a value that is not finite, a time finer than the unit), none is written. `t` is a whole number in the unit or an RFC 3339 timestamp. A reading at a time the tag already has replaces it, so writing the same readings twice changes nothing. Their annotations mark them as writes that may replace data, so a client asks before running them.

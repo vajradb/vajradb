@@ -295,6 +295,43 @@ fn sql_answers_as_the_http_api() {
                 b.column(2).as_primitive::<Int64Type>().value(0),
                 tw["duration"].as_i64().unwrap()
             );
+
+            // Statistics per interval and over the whole range, field by field.
+            for (q, path) in [
+                (
+                    format!("SELECT * FROM stats('{tag}', 0, 1100, 100) ORDER BY t"),
+                    format!("{base}/stats?tag={tag}&start=0&end=1100&interval=100"),
+                ),
+                (
+                    format!("SELECT * FROM stats('{tag}', 0, 1100)"),
+                    format!("{base}/stats?tag={tag}&start=0&end=1100"),
+                ),
+            ] {
+                let want: Vec<Value> = serde_json::from_str(&http("GET", &path, "")).unwrap();
+                let got = sql(&mut c, &q, false).await.unwrap();
+                let b = datafusion::arrow::compute::concat_batches(&got[0].schema(), &got).unwrap();
+                assert_eq!(b.num_rows(), want.len(), "{q}");
+                for (field, column) in b.schema().fields().iter().zip(b.columns()) {
+                    let name = field.name();
+                    let got: Vec<Value> = match column.data_type() {
+                        DataType::Float64 => {
+                            let a = column.as_primitive::<Float64Type>();
+                            (0..a.len()).map(|i| a.is_valid(i).then(|| a.value(i)).into()).collect()
+                        }
+                        DataType::Int64 => {
+                            let a = column.as_primitive::<Int64Type>();
+                            (0..a.len()).map(|i| a.value(i).into()).collect()
+                        }
+                        _ => {
+                            let a = cast(column, &DataType::Int64).unwrap();
+                            let a = a.as_primitive::<Int64Type>();
+                            (0..a.len()).map(|i| a.is_valid(i).then(|| a.value(i)).into()).collect()
+                        }
+                    };
+                    let want: Vec<Value> = want.iter().map(|w| w[name].clone()).collect();
+                    assert_eq!(got, want, "{q}: {name}");
+                }
+            }
         }
 
         // Ordinary SQL on top: aggregates skip Bad values, joins line tags up by time.

@@ -236,6 +236,7 @@ fn mcp_answers_as_the_http_api() {
             "interpolated",
             "plot",
             "time_weighted",
+            "stats",
             "sql"
         ]
     );
@@ -382,6 +383,21 @@ fn mcp_answers_as_the_http_api() {
             tw,
             get(&base, &format!("/time-weighted?tag={tag}&start=0&end=1199"))
         );
+        // Over the whole range, and per interval.
+        let whole = call(&base, "stats", json!({"tag": tag, "start": 0, "end": 1199}));
+        let want = get(&base, &format!("/stats?tag={tag}&start=0&end=1199"));
+        assert_eq!(whole["rows"], want);
+        let hourly = call(
+            &base,
+            "stats",
+            json!({"tag": tag, "start": 0, "end": 1199, "interval": 100}),
+        );
+        let want = get(
+            &base,
+            &format!("/stats?tag={tag}&start=0&end=1199&interval=100"),
+        );
+        assert_eq!(hourly["rows"], want);
+        assert_eq!(want.as_array().unwrap().len(), 12);
     }
 
     // Times as RFC 3339 timestamps, a start finer than the unit rounding up.
@@ -775,7 +791,7 @@ fn mcp_tools_follow_the_token_role() {
 
     // Each role sees the tools it may call, and is refused the ones above it.
     let read = names(&rpc(&base, Some(READ), "tools/list", json!({})));
-    assert_eq!(read.len(), 11);
+    assert_eq!(read.len(), 12);
     for n in ["browse", "find_tags", "describe_tag"] {
         assert!(read.iter().any(|r| r == n), "{n}");
     }
@@ -787,7 +803,7 @@ fn mcp_tools_follow_the_token_role() {
     );
     let write = names(&rpc(&base, Some(WRITE), "tools/list", json!({})));
     assert_eq!(write[0], "write_readings");
-    assert_eq!(write.len(), 12);
+    assert_eq!(write.len(), 13);
     assert_eq!(
         names(&rpc(&base, Some(ADMIN), "tools/list", json!({})))[..4],
         ["purge", "delete_tag", "define_tag", "write_readings"]

@@ -349,3 +349,60 @@ fn bad_values_as_null() {
         assert!(message.contains("null or stored"), "{message}");
     }
 }
+
+#[test]
+fn stats_per_interval_and_over_the_range() {
+    let base = start("stats", Unit::Seconds);
+    fill(&base, &["a", "b"], 0..100);
+    // v = t, one point a second: [0, 50) and [50, 99].
+    let halves = get(&base, "/stats?tag=a&start=0&end=99&interval=50");
+    assert_eq!(
+        halves,
+        json!([
+            {"t": 0, "t_end": 50, "count": 50, "event_average": 24.5, "time_average": 25.0,
+             "min": 0.0, "min_t": 0, "max": 49.0, "max_t": 49, "range": 49.0,
+             "std_dev": (2499.0f64 / 12.0).sqrt(), "percent_good": 100.0},
+            {"t": 50, "t_end": 99, "count": 50, "event_average": 74.5, "time_average": 74.5,
+             "min": 50.0, "min_t": 50, "max": 99.0, "max_t": 99, "range": 49.0,
+             "std_dev": (2499.0f64 / 12.0).sqrt(), "percent_good": 100.0},
+        ])
+    );
+    // Without an interval, one row; as RFC 3339; several tags, each as alone.
+    let whole = get(&base, "/stats?tag=a&start=0&end=99");
+    assert_eq!(whole.as_array().unwrap().len(), 1);
+    assert_eq!(whole[0]["count"], 100);
+    assert_eq!(whole[0]["time_average"], 49.5);
+    assert_eq!(
+        get(
+            &base,
+            "/stats?tag=a&start=1970-01-01T00:00:00Z&end=1970-01-01T00:01:39Z"
+        ),
+        whole
+    );
+    let both = get(&base, "/stats?tag=a&tag=b&start=0&end=99&interval=50");
+    assert_eq!(both["a"], halves);
+    assert_eq!(
+        both["b"],
+        get(&base, "/stats?tag=b&start=0&end=99&interval=50")
+    );
+    // Beyond the points: nothing to cover.
+    let after = get(&base, "/stats?tag=a&start=200&end=300");
+    assert_eq!(after[0]["count"], 0);
+    assert_eq!(after[0]["time_average"], Value::Null);
+    assert_eq!(after[0]["percent_good"], 0.0);
+
+    for (q, message) in [
+        ("tag=a&start=10&end=0", "start <= end"),
+        ("tag=a&start=0&end=99&interval=0", "positive"),
+        ("tag=a&start=0&end=1000000&interval=1", "at most"),
+        (
+            "tag=a&tag=b&start=0&end=200000&interval=1",
+            "all tags together",
+        ),
+    ] {
+        let (status, body) = refused(&base, &format!("/stats?{q}"));
+        assert_eq!(status, 400, "{q}");
+        assert!(body.contains(message), "{q}: {body}");
+    }
+    assert_eq!(refused(&base, "/stats?tag=nope&start=0&end=1").0, 404);
+}

@@ -60,7 +60,7 @@ On a loopback address (`127.0.0.1`, the default, or `[::1]`), the server answers
 
 | Role | May |
 |---|---|
-| `read` | Query: `GET /tags`, `/browse`, `/server`, `/metrics`, `/snapshot`, `/recorded`, `/interpolated`, `/plot`, `/time-weighted`, [`/subscribe`](#subscribing-to-new-readings), [SQL](sql.md) and [MCP](mcp.md) (`/mcp`) |
+| `read` | Query: `GET /tags`, `/browse`, `/server`, `/metrics`, `/snapshot`, `/recorded`, `/interpolated`, `/plot`, `/time-weighted`, `/stats`, [`/subscribe`](#subscribing-to-new-readings), [SQL](sql.md) and [MCP](mcp.md) (`/mcp`) |
 | `write` | What `read` may, and write readings (all tags, or [those starting with a prefix](#1-make-tokens)): `POST /points` and MCP's `write_readings`. For connectors and importers |
 | `admin` | What `write` may, and change and delete tags (their metadata too): `PUT /tags`, `DELETE /tags`, `POST /purge` and MCP's `define_tag`, `delete_tag` and `purge` |
 
@@ -242,6 +242,7 @@ Every query takes the tag as `tag`, URL-encoded (`/` is `%2F`), and a time range
 | `GET /interpolated` | `tag`, `start`, `end`, `interval` | The value at `start`, `start + interval`, ... up to `end` |
 | `GET /plot` | `tag`, `start`, `end`, `intervals` or `interval` | The range cut into `intervals` parts (one per pixel, say), or into parts at most `interval` wide; per part, the first and last point and the points with the smallest and largest value |
 | `GET /time-weighted` | `tag`, `start`, `end` | `average`, `integral` (value × time unit) and `duration`: the time covered |
+| `GET /stats` | `tag`, `start`, `end`, optional `interval` | Statistics of the range, or of each interval `interval` wide: averages, minimum and maximum with their times, count, range, standard deviation and the percentage Good ([below](#statistics-per-interval)) |
 
 ```sh
 curl 'localhost:8650/interpolated?tag=plant%2Farea1%2FTI-101&start=1000&end=2000&interval=60'
@@ -251,14 +252,14 @@ curl 'localhost:8650/interpolated?tag=plant%2Farea1%2FTI-101&start=1000&end=2000
 curl 'localhost:8650/recorded?tag=plant%2Farea1%2FTI-101&start=2026-01-01T00:00:00Z&end=2026-01-01T01:00:00Z'
 ```
 
-**Several tags in one query.** `/recorded`, `/interpolated`, `/plot` and `/time-weighted` take up to 100 tags, `tag` repeated (`tag=a&tag=b`). With one tag the answer is as above; with several it is an object of those answers by tag, each exactly what the tag alone would answer:
+**Several tags in one query.** `/recorded`, `/interpolated`, `/plot`, `/time-weighted` and `/stats` take up to 100 tags, `tag` repeated (`tag=a&tag=b`). With one tag the answer is as above; with several it is an object of those answers by tag, each exactly what the tag alone would answer:
 
 ```sh
 curl 'localhost:8650/plot?tag=plant%2Farea1%2FTI-101&tag=plant%2Farea1%2FTI-102&start=1000&end=2000&intervals=100'
 # {"plant/area1/TI-101": [{"t": 1000, "v": 21.37, "q": 0}, ...], "plant/area1/TI-102": [...]}
 ```
 
-A tag given twice is refused with `400`, and a tag not in the catalog with `404`, for the whole query. The bounds below count all the tags together: `/interpolated`'s values and `/plot`'s intervals are summed over the tags, and `/recorded`'s `limit` times the number of tags is at most 1,000,000.
+A tag given twice is refused with `400`, and a tag not in the catalog with `404`, for the whole query. The bounds below count all the tags together: `/interpolated`'s values and `/plot`'s and `/stats`' intervals are summed over the tags, and `/recorded`'s `limit` times the number of tags is at most 1,000,000.
 
 How values are read:
 
@@ -275,6 +276,24 @@ How values are read:
 ```sh
 curl 'localhost:8650/recorded?tag=plant%2Farea1%2FTI-101&start=0&end=9223372036854775807&limit=100000'
 ```
+
+### Statistics per interval
+
+`/stats` answers what an operator report needs, such as each hour's average, minimum and maximum over a week, in one query. Without `interval` it answers one row for the whole range; with it, the range is cut into intervals `interval` wide (a whole number in the time unit) from `start`, the last ending at `end` and narrower if the range does not divide evenly. An interval holds the stored points from its start up to, not including, its end; the last also holds the point at `end`. The intervals, all tags together, are at most 250,000; `start` after `end` is refused with `400`.
+
+```sh
+curl 'localhost:8650/stats?tag=plant%2Farea1%2FTI-101&start=2026-01-01T00:00:00Z&end=2026-01-08T00:00:00Z&interval=3600000'
+# [{"t": 1767225600000, "t_end": 1767229200000, "count": 412, "event_average": 21.4, "time_average": 21.38,
+#   "min": 20.9, "min_t": 1767226012000, "max": 22.1, "max_t": 1767228801000, "range": 1.2,
+#   "std_dev": 0.31, "percent_good": 100.0}, ...]
+```
+
+Each row is one interval, `t` to `t_end`, and two kinds of statistic, which differ for a compressed tag:
+
+- **Event-weighted, over the stored points** in the interval that are not Bad, each counted once whatever time it stands for. For a tag that is not lossless these are the points the codec kept, not every reading received, so they describe the stored series; each is within `dev` of its reading. `count` is how many there are; `event_average` their mean; `min` and `max` the smallest and largest value, with `min_t` the time of the first point holding the minimum and `max_t` of the last holding the maximum (as `/plot` picks them); `range` is `max - min`; `std_dev` the population standard deviation of their values (the root of the mean squared difference from `event_average`).
+- **Time-weighted, over the line read between stored points** (interpolated, or held for a `deadband` tag, as `/interpolated` reads it), from `t` to `t_end`. `time_average` is `/time-weighted`'s average over the interval: Bad stretches and time outside the stored points are left out. `percent_good` is the share of the interval, in percent, where the line's quality is Good: neither Uncertain nor Bad, and within the stored points.
+
+A statistic with nothing to cover is `null`: everything but `count` and `percent_good` in an interval without a stored point that is not Bad (`time_average` is `null` only if no time is covered), and `percent_good` in an interval of no width (`start` = `end`). The minimum and maximum are of stored points, so in an interval between two points the line's value at the interval's edges is not among them.
 
 The same queries, and ordinary SQL on top of them, are available over [Arrow Flight SQL](sql.md), and to AI agents over [MCP](mcp.md). [Grafana](grafana.md) charts them over either.
 

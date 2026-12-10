@@ -76,6 +76,7 @@ pub fn router(db: Arc<Db>, local: bool) -> Router {
         .route("/interpolated", get(interpolated))
         .route("/plot", get(plot))
         .route("/time-weighted", get(time_weighted))
+        .route("/stats", get(stats))
         .route("/server", get(server))
         .route("/purge", post(purge))
         .route("/metrics", get(crate::metrics::metrics))
@@ -933,6 +934,90 @@ async fn time_weighted(State(db): State<Arc<Db>>, Query(pairs): Pairs) -> Answer
                 duration,
             })
         })
+    })
+    .await
+}
+
+/// [`Series::stats`] of one interval as an answer: `t` to `t_end`, and the times of the
+/// minimum and maximum. HTTP, MCP and SQL give the same fields.
+#[derive(Serialize)]
+pub(crate) struct Stats {
+    pub(crate) t: i64,
+    pub(crate) t_end: i64,
+    pub(crate) count: usize,
+    pub(crate) event_average: Option<f64>,
+    pub(crate) time_average: Option<f64>,
+    pub(crate) min: Option<f64>,
+    pub(crate) min_t: Option<i64>,
+    pub(crate) max: Option<f64>,
+    pub(crate) max_t: Option<i64>,
+    pub(crate) range: Option<f64>,
+    pub(crate) std_dev: Option<f64>,
+    pub(crate) percent_good: Option<f64>,
+}
+
+/// How many intervals `interval` cuts `start..=end` into, as [`Series::stats`] cuts it (one
+/// without `interval`); an error unless `start <= end`, `interval` is positive and the count
+/// times `tags` is at most [`MAX_INTERVALS`].
+pub(crate) fn stats_intervals(
+    start: i64,
+    end: i64,
+    interval: Option<i64>,
+    tags: usize,
+) -> Result<i64, String> {
+    if end < start {
+        return Err("need start <= end".into());
+    }
+    let n = match interval {
+        None => 1,
+        Some(w) if w > 0 => ((end as i128 - start as i128 + w as i128 - 1) / w as i128).max(1),
+        Some(_) => return Err("interval must be a positive number".into()),
+    };
+    if n * tags as i128 > MAX_INTERVALS as i128 {
+        return Err(format!(
+            "at most {MAX_INTERVALS} intervals, all tags together: give a wider interval"
+        ));
+    }
+    Ok(n as i64)
+}
+
+/// [`Series::stats`] of `tag` from `start` to `end` per `interval`, or over the whole range
+/// without one, checked as [`stats_intervals`] checks it for one tag.
+pub(crate) fn stats_of(
+    db: &Db,
+    tag: &str,
+    start: i64,
+    end: i64,
+    interval: Option<i64>,
+) -> Answer<Vec<Stats>> {
+    stats_intervals(start, end, interval, 1).map_err(bad_request)?;
+    let width = interval.unwrap_or_else(|| end.saturating_sub(start).max(1));
+    let stats = series(db, tag, start, end)?.stats(start, end, width);
+    Ok(stats
+        .into_iter()
+        .map(|s| Stats {
+            t: s.start,
+            t_end: s.end,
+            count: s.count,
+            event_average: s.event_average,
+            time_average: s.time_average,
+            min: s.min.map(|p| p.1),
+            min_t: s.min.map(|p| p.0),
+            max: s.max.map(|p| p.1),
+            max_t: s.max.map(|p| p.0),
+            range: s.range,
+            std_dev: s.std_dev,
+            percent_good: s.percent_good,
+        })
+        .collect())
+}
+
+async fn stats(State(db): State<Arc<Db>>, Query(pairs): Pairs) -> Answer<Response> {
+    let q = RangeQuery::parse(pairs)?;
+    blocking(db, move |db| {
+        let (start, end) = q.times(db)?;
+        stats_intervals(start, end, q.interval, q.tags.len()).map_err(bad_request)?;
+        per_tag(&q.tags, |tag| stats_of(db, tag, start, end, q.interval))
     })
     .await
 }

@@ -10,7 +10,7 @@ An open-source time-series historian for industrial data: sensors, PLCs and plan
 
 - **Small on disk, with a guaranteed error.** Each tag sets how far a stored value may stray from what the sensor reported. Error-bounded compression (swinging door and optimal line segments today, mixed and merged segments next) drops what isn't needed, and an open columnar format packs what's left. Tags that need every reading are stored losslessly, bit for bit.
 - **Tag-centric storage.** One series per tag (timestamp, value, and quality as an OPC UA status code), written to a write-ahead log and sealed into immutable compressed files. Late and out-of-order data are merged in, not dropped.
-- **Queries plant engineers expect.** Recorded and interpolated values, plot values (min, max, first and last per pixel interval), time-weighted averages and totals, and snapshots, served from per-block summaries where possible.
+- **Queries plant engineers expect.** Recorded and interpolated values, plot values (min, max, first and last per pixel interval), time-weighted averages and totals, statistics per interval (averages, minimum, maximum, standard deviation, percentage Good), and snapshots, served from per-block summaries where possible.
 - **Connectors.** MQTT (Unified Namespace topics and Sparkplug B), OPC UA and Modbus (TCP and RTU), with store-and-forward buffering at the edge.
 - **Open formats.** Data is stored in Vortex or Parquet files that other tools can read.
 - **Separate binaries.** A historian server, one connector per protocol and a command-line tool, built on one shared library.
@@ -28,7 +28,7 @@ The library's modules (`crates/vajradb/src`):
 | `catalog` | The tags, their settings (codec, error bound, step) and metadata (description, unit, labels, how long a tag may go without a reading), in a text file that survives restarts |
 | `snapshot` | Each tag's current value and unsealed points with their quality, behind a write-ahead log that survives a crash, compressed as they arrive and sealed into blocks for the archive |
 | `archive` | Sealed blocks in immutable Vortex or Parquet files, one per seal, with per-tag summaries (min, max, first, last, time-weighted integral) for aggregates; late readings in files of their own, folded in by compaction; small files merged as they pile up; deleted tags hidden, then purged from disk in bounded steps |
-| `query` | The historian queries over a tag's sealed and unsealed points: recorded, interpolated, plot values, time-weighted aggregates |
+| `query` | The historian queries over a tag's sealed and unsealed points: recorded, interpolated, plot values, time-weighted aggregates, statistics per interval |
 
 ## Docs
 

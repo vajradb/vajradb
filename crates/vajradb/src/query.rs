@@ -1,5 +1,5 @@
 //! The historian queries over one tag's stored points: recorded values, interpolated values,
-//! plot values and time-weighted aggregates.
+//! plot values, time-weighted aggregates and statistics per interval.
 //!
 //! A [`Series`] is a tag's history as stored: the archive's points, then the snapshot's
 //! unsealed ones. Between two stored points the value is read linearly, or held from the
@@ -330,6 +330,78 @@ impl Series {
         (integral, duration)
     }
 
+    /// Statistics of `start..=end` cut into intervals `interval` wide from `start`, the last
+    /// one ending at `end` and possibly narrower (one interval, `start` to `end`, if the
+    /// range is no wider than `interval`; none if `end < start`). An interval holds the
+    /// stored points from its start up to, not including, its end, but the last includes
+    /// `end`. See [`Stats`] for what each statistic covers.
+    ///
+    /// # Panics
+    /// If `interval` is not positive.
+    pub fn stats(&self, start: i64, end: i64, interval: i64) -> Vec<Stats> {
+        assert!(interval > 0, "interval must be positive");
+        if end < start {
+            return vec![];
+        }
+        let w = interval as i128;
+        let n = ((end as i128 - start as i128 + w - 1) / w).max(1);
+        (0..n)
+            .map(|k| {
+                let lo = (start as i128 + k * w) as i64;
+                let last = k == n - 1;
+                let hi = if last { end } else { lo + interval };
+                let (a, b) = self.range(lo, if last { hi } else { hi - 1 });
+                let good: Vec<usize> = (a..b).filter(|&i| !is_bad(self.quality[i])).collect();
+                let v = |&i: &usize| self.points[i].1;
+                let count = good.len();
+                let mean = (count > 0).then(|| good.iter().map(v).sum::<f64>() / count as f64);
+                let std_dev = mean.map(|m| {
+                    let squares: f64 = good.iter().map(|i| (v(i) - m).powi(2)).sum();
+                    (squares / count as f64).sqrt()
+                });
+                let min = good.iter().min_by(|x, y| v(x).total_cmp(&v(y)));
+                let max = good.iter().max_by(|x, y| v(x).total_cmp(&v(y)));
+                let (min, max) = (min.map(|&i| self.points[i]), max.map(|&i| self.points[i]));
+                let (integral, duration) = self.time_weighted(lo, hi);
+                let width = hi as i128 - lo as i128;
+                Stats {
+                    start: lo,
+                    end: hi,
+                    count,
+                    event_average: mean,
+                    time_average: (duration > 0).then(|| integral / duration as f64),
+                    min,
+                    max,
+                    range: min.zip(max).map(|(a, z)| z.1 - a.1),
+                    std_dev,
+                    percent_good: (width > 0)
+                        .then(|| self.good_time(lo, hi) as f64 * 100.0 / width as f64),
+                }
+            })
+            .collect()
+    }
+
+    /// The time from `start` to `end` covered by stored points with Good quality (the
+    /// severity bits 0: neither Uncertain nor Bad), an interval between two points taking
+    /// the worse of their qualities (with `hold`, the first point's).
+    fn good_time(&self, start: i64, end: i64) -> i64 {
+        let first = self
+            .points
+            .partition_point(|p| p.0 <= start)
+            .saturating_sub(1);
+        let mut time = 0;
+        for i in first..self.points.len().saturating_sub(1) {
+            let (a, z) = (self.points[i].0, self.points[i + 1].0);
+            if a >= end {
+                break;
+            }
+            if self.between(i) >> 30 == 0 {
+                time += (z.min(end) - a.max(start)).max(0);
+            }
+        }
+        time
+    }
+
     /// Indices of the points from `start` to `end`.
     fn range(&self, start: i64, end: i64) -> (usize, usize) {
         let a = self.points.partition_point(|p| p.0 < start);
@@ -345,6 +417,37 @@ impl Series {
             self.quality[i].max(self.quality[i + 1]) // the higher severity bits are the worse
         }
     }
+}
+
+/// The statistics of one interval of a range, from [`Series::stats`]. The event-weighted
+/// ones (`count`, `event_average`, `min`, `max`, `range`, `std_dev`) are over the stored
+/// points in the interval that are not Bad, each counted once whatever time it stands for: for
+/// a compressed tag those are the points the codec kept, not every reading. The time-weighted
+/// ones (`time_average`, `percent_good`) are over the line read between stored points
+/// ([`Series::at`]) from `start` to `end`. A statistic is `None` where it has nothing to cover.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Stats {
+    /// The interval, `start` to `end`.
+    pub start: i64,
+    pub end: i64,
+    /// Stored points in the interval that are not Bad.
+    pub count: usize,
+    /// Their mean.
+    pub event_average: Option<f64>,
+    /// [`Series::time_weighted`]'s average over the interval: Bad and missing stretches
+    /// excluded.
+    pub time_average: Option<f64>,
+    /// The point with the smallest value (the first of several) and with the largest (the
+    /// last of several), as [`Series::plot`] picks them.
+    pub min: Option<Point>,
+    pub max: Option<Point>,
+    /// The largest value less the smallest.
+    pub range: Option<f64>,
+    /// The population standard deviation of their values (dividing by `count`).
+    pub std_dev: Option<f64>,
+    /// The share of the interval, in percent, covered by stored points and Good (not
+    /// Uncertain, not Bad); `None` for an interval of no width.
+    pub percent_good: Option<f64>,
 }
 
 /// [`Series::plot`] of `tag`'s history from `start` to `end` ([`Series::of`]), the same
@@ -564,11 +667,13 @@ mod tests {
     /// Every query a range reads, as text so that values compare bit for bit.
     fn answers(s: &Series, start: i64, end: i64) -> String {
         let interval = ((end as i128 - start as i128) / 50).clamp(1, i64::MAX as i128) as i64;
+        let width = ((end as i128 - start as i128) / 7).clamp(1, i64::MAX as i128) as i64;
         format!(
-            "{:?} {:?} {:?} {:?}",
+            "{:?} {:?} {:?} {:?} {:?}",
             s.recorded(start, end),
             s.plot(start, end, 7),
             s.time_weighted(start, end),
+            s.stats(start, end, width),
             (start <= end).then(|| (s.interpolated(start, end, interval), s.at(start), s.at(end))),
         )
     }
@@ -1195,6 +1300,147 @@ mod tests {
             }
             std::fs::remove_dir_all(&dir).unwrap();
         }
+    }
+
+    #[test]
+    fn stats_per_interval() {
+        let s = series(false);
+        let all = s.stats(0, 40, 100);
+        assert_eq!(all.len(), 1);
+        let a = all[0];
+        assert_eq!((a.start, a.end, a.count), (0, 40, 4)); // the Bad point left out
+        assert_eq!(a.event_average, Some(5.0));
+        assert_eq!(a.time_average, Some(5.0)); // as time_weighted: 100 over 20
+        assert_eq!(
+            (a.min, a.max, a.range),
+            (Some((0, 0.0)), Some((10, 10.0)), Some(10.0))
+        );
+        assert_eq!(a.std_dev, Some(12.5f64.sqrt()));
+        // Good from 30 to 40 only: 0..10 is Uncertain (the worse of its ends), 10..30 Bad.
+        assert_eq!(a.percent_good, Some(25.0));
+        // Intervals [0, 15), [15, 30), [30, 40]: the last includes `end`, and is narrower.
+        let parts = s.stats(0, 40, 15);
+        let ends: Vec<_> = parts.iter().map(|p| (p.start, p.end, p.count)).collect();
+        assert_eq!(ends, [(0, 15, 2), (15, 30, 0), (30, 40, 2)]);
+        assert_eq!(parts[0].time_average, Some(5.0)); // 0..10 then Bad
+        assert_eq!(parts[1].time_average, None);
+        assert_eq!(parts[1].event_average, None);
+        assert_eq!(parts[1].percent_good, Some(0.0));
+        assert_eq!(parts[2].std_dev, Some(0.0));
+        assert_eq!(parts[2].percent_good, Some(100.0));
+        // A range of no width, one beyond the points, and none at all.
+        let empty = s.stats(10, 10, 5)[0];
+        assert_eq!(
+            (empty.count, empty.percent_good, empty.time_average),
+            (1, None, None)
+        );
+        let beyond = s.stats(50, 60, 5);
+        assert_eq!(beyond.len(), 2);
+        assert_eq!(beyond[0].percent_good, Some(0.0));
+        assert_eq!(s.stats(10, 9, 5), []);
+        // Held: 0..10 at 0 is Good, 10..20 at 10 Uncertain, 20..30 Bad, 30..40 at 5 Good.
+        let h = series(true).stats(0, 40, 40)[0];
+        assert_eq!(h.time_average, Some(5.0));
+        assert_eq!(h.percent_good, Some(50.0));
+    }
+
+    /// [`Series::stats`] against a scan of the whole history one time unit at a time, with late
+    /// points, Bad stretches and unsealed points, over intervals whose edges fall on stored
+    /// points, between blocks and inside them.
+    #[test]
+    fn stats_answer_as_a_scan() {
+        let dir = std::env::temp_dir().join(format!("vajradb-query-stats-{}", std::process::id()));
+        let (snapshot, archive) = fill_with_late(&dir, crate::file::Format::Vortex, 12);
+        for tag in RANGE_TAGS {
+            let codec = settings(tag).unwrap().codec;
+            let whole = Series::of(&archive, &snapshot, tag, codec, i64::MIN, i64::MAX).unwrap();
+            for (start, end, interval) in [
+                (-100, 12_400, 1000),
+                (0, 12_299, 333),
+                (3290, 3410, 7),
+                (750, 950, 50),
+                (1123, 1126, 1),
+                (12_000, 12_400, 100),
+                (5000, 5000, 10),
+            ] {
+                let s = Series::of(&archive, &snapshot, tag, codec, start, end).unwrap();
+                let stats = s.stats(start, end, interval);
+                let at = format!("{tag} {start}..={end} by {interval}");
+                assert_eq!(stats.last().unwrap().end, end, "{at}");
+                for x in stats {
+                    let at = format!("{at}: {}..{}", x.start, x.end);
+                    let last = x.end == end;
+                    // Event-weighted: the recorded points not Bad.
+                    let points: Vec<f64> = whole
+                        .recorded(x.start, if last { x.end } else { x.end - 1 })
+                        .into_iter()
+                        .filter(|p| !is_bad(p.1))
+                        .map(|p| p.0.1)
+                        .collect();
+                    let n = points.len();
+                    assert_eq!(x.count, n, "{at}");
+                    let mean = points.iter().sum::<f64>() / n as f64;
+                    let var = points.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / n as f64;
+                    let lo = points.iter().copied().reduce(f64::min);
+                    let hi = points.iter().copied().reduce(f64::max);
+                    assert_eq!(x.event_average, (n > 0).then_some(mean), "{at}");
+                    assert_eq!(x.std_dev, (n > 0).then(|| var.sqrt()), "{at}");
+                    assert_eq!(x.min.map(|p| p.1), lo, "{at}");
+                    assert_eq!(x.max.map(|p| p.1), hi, "{at}");
+                    assert_eq!(x.range, lo.zip(hi).map(|(a, z)| z - a), "{at}");
+                    for p in x.min.into_iter().chain(x.max) {
+                        assert_eq!(
+                            whole.at(p.0),
+                            Some((
+                                Some(p.1),
+                                whole.quality[whole.points.partition_point(|q| q.0 < p.0)]
+                            )),
+                            "{at}"
+                        );
+                    }
+                    // Time-weighted: one time unit at a time (stored times are whole units,
+                    // so the line is straight, or held, over each).
+                    let (mut integral, mut covered, mut good) = (0.0, 0, 0);
+                    for t in x.start..x.end {
+                        let i = whole.points.partition_point(|p| p.0 <= t);
+                        if i == 0 || i == whole.points.len() {
+                            continue;
+                        }
+                        let q = whole.between(i - 1);
+                        if q >> 30 == 0 {
+                            good += 1;
+                        }
+                        if !is_bad(q) {
+                            let pair = &whole.points[i - 1..=i];
+                            integral += if whole.hold {
+                                pair[0].1
+                            } else {
+                                (codec::interpolate(pair, t) + codec::interpolate(pair, t + 1))
+                                    / 2.0
+                            };
+                            covered += 1;
+                        }
+                    }
+                    match x.time_average {
+                        None => assert_eq!(covered, 0, "{at}"),
+                        Some(avg) => {
+                            let want = integral / covered as f64;
+                            assert!(
+                                (avg - want).abs() <= 1e-9 * want.abs().max(1.0),
+                                "{at}: {avg} vs {want}"
+                            );
+                        }
+                    }
+                    let width = x.end - x.start;
+                    assert_eq!(
+                        x.percent_good,
+                        (width > 0).then(|| good as f64 * 100.0 / width as f64),
+                        "{at}"
+                    );
+                }
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

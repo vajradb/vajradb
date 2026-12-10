@@ -14,6 +14,10 @@ Every notable change to VajraDB is listed here. The format follows [Keep a Chang
 - **Breaking: readings too far ahead of the clock are refused.** A batch holding a reading more than `--max-ahead` seconds (default 600, 10 minutes) ahead of the server's clock is answered `400` naming the readings, over HTTP, MCP and from every connector (which logs and drops it), instead of becoming the tag's current value and making every real reading after it late. A writer that stores future times, forecasts say, needs the server started with `--max-ahead 0`. `vajradb-cli import` refuses such a file before writing anything, into a server or offline (`--dir`), unless given `--max-ahead 0` (docs/user/server.md, Writing readings; docs/user/cli.md, import).
 - **Subscribing to new readings**: `GET /subscribe` (role `read`) sends each new reading of the tags named, or of the tags under a path, as it is written, once on disk, as server-sent events, late ones marked; with `after`, a cursor, the stored points after it first, so a client that reconnects gets what it missed. A client 65,536 readings behind is dropped with a message instead of holding up writes (docs/user/server.md, Subscribing to new readings).
 
+### Added
+
+- **Statistics per interval**: `GET /stats`, SQL's `stats(tag, start, end[, interval])` and MCP's `stats` tool give, for a range or for each interval of it, the event-weighted average (over the stored points) and the time-weighted average (over the line read between them), the minimum and maximum with their times, the count, range and standard deviation, and the percentage of the interval with Good quality. Without an interval, one row describes the whole range.
+
 ## [0.2.0] - 2026-12-10
 
 A web page for browsing tags and their trends, Prometheus metrics, connector health as tags, tags that stopped updating, purging through a running server, several tags and RFC 3339 times in HTTP queries, and compaction and purging that no longer hold up writes and queries.

@@ -24,6 +24,7 @@ Times are in the data directory's [time unit](server.md) (`--unit`, milliseconds
 | `interpolated(tag, start, end, interval)` | `interval` > 0 | The value at `start`, `start + interval`, ... up to `end`: `t`, `value`, `quality` |
 | `plot(tag, start, end, intervals)` | 1 to 250,000 `intervals`, or an interval: their width | Per interval, the first, last, smallest and largest point: `t`, `value`, `quality` |
 | `time_weighted(tag, start, end)` | | One row: `average`, `integral` (value × time unit), `duration` (the time covered) |
+| `stats(tag, start, end)`, `stats(tag, start, end, interval)` | `interval` > 0, an interval or a whole number | One row for the range, or one per interval: `t`, `t_end`, `count`, `event_average`, `time_average`, `min`, `min_t`, `max`, `max_t`, `range`, `std_dev`, `percent_good`, as [`/stats`](server.md#statistics-per-interval) defines them |
 | `tags` | | The catalog: `tag`, `codec`, `dev`, `step`, `max_gap`, the [metadata](tags.md#names-paths-and-metadata) `description`, `unit`, `labels` (a JSON object, keys sorted, such as `{"area":"1"}`) and `stale_after`, null where unset; `last`, the time of the tag's current value (null if none), and `stale`, whether it is [stale](tags.md#tags-that-stop-updating) by the server's clock as the query starts (null without `stale_after`) |
 | `snapshot` | | Each tag's current value: `tag`, `t`, `value`, `quality` |
 
@@ -67,6 +68,10 @@ GROUP BY 1 ORDER BY 1;
 -- The time-weighted average over the stored points, exactly.
 SELECT average, duration FROM time_weighted('plant/area1/TI-101',
     TIMESTAMP '2026-01-01T00:00:00', TIMESTAMP '2026-01-02T00:00:00');
+
+-- Each hour's averages, extremes and how much of it was Good.
+SELECT t, time_average, min, max, percent_good FROM stats('plant/area1/TI-101',
+    TIMESTAMP '2026-01-01T00:00:00', TIMESTAMP '2026-01-02T00:00:00', interval '1 hour');
 
 -- Every value outside its limits, and Bad stretches, over the last day.
 SELECT t, value FROM recorded('plant/area1/TI-101',

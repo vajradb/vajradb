@@ -116,8 +116,9 @@ impl Historian {
              {MAX_LIMIT}). If `next` is not null, more points follow: call again with `start` \
              set to `next`."
         );
-        let long = "For a long range, prefer `plot` (shape, with every spike) or \
-             `time_weighted` (averages) over paging through every point.";
+        let long = "For a long range, prefer `plot` (shape, with every spike), `stats` \
+             (averages, extremes and more, over the range or per interval) or `time_weighted` \
+             over paging through every point.";
         let tag = json!({"type": "string", "description": "The tag's name, as `tags` lists it."});
         let time = |what: &str| {
             json!({
@@ -431,14 +432,38 @@ impl Historian {
                 range(None, false),
             ),
             tool(
+                "stats",
+                format!(
+                    "A tag's range from `start` to `end` in a few numbers: without `interval` \
+                     one row for the whole range, with it one per interval that wide from \
+                     `start` (the last ending at `end`; at most {MAX_LIMIT} rows). Each row: \
+                     the interval `t` to `t_end`; over its stored points that are not Bad, \
+                     each counted once (for a compressed tag, the points the codec kept): \
+                     `count`, `event_average`, `min` and `max` with their times `min_t` and \
+                     `max_t`, `range` (max - min) and `std_dev` (population); over the line \
+                     read between stored points: `time_average` (Bad and missing stretches \
+                     excluded) and `percent_good` (the share of the interval with Good \
+                     quality). Null where there is nothing to cover. {times}"
+                ),
+                {
+                    let mut s = range(None, false);
+                    let p = s["properties"].as_object_mut().expect("properties");
+                    p.insert(
+                        "interval".into(),
+                        json!({"type": "integer", "minimum": 1, "description": "Width of each interval, in the data directory's unit; leave out for the whole range."}),
+                    );
+                    s
+                },
+            ),
+            tool(
                 "sql",
                 format!(
                     "Runs one read-only SQL query (DataFusion's dialect). Tables: `tags` (tag, \
                      codec, dev, step, max_gap, description, unit, labels: a JSON object, \
                      null where unset) and `snapshot` (tag, t, value, quality); \
                      table functions `recorded(tag, start, end)`, `interpolated(tag, start, \
-                     end, interval)`, `plot(tag, start, end, intervals)` (or an interval, a width, last) and \
-                     `time_weighted(tag, start, end)`, whose `t` columns are UTC timestamps \
+                     end, interval)`, `plot(tag, start, end, intervals)` (or an interval, a width, last), \
+                     `time_weighted(tag, start, end)` and `stats(tag, start, end[, interval])`, whose `t` columns are UTC timestamps \
                      and which take whole numbers in the unit or timestamps (TIMESTAMP \
                      '2026-01-31T08:00:00Z'). Answers `rows` (objects) and `truncated`, true \
                      if there were more than `limit` rows (default {DEFAULT_LIMIT}, at most \
@@ -551,7 +576,7 @@ impl Historian {
                 }
                 Ok(json!({"values": values, "missing": missing}))
             }
-            "recorded" | "interpolated" | "plot" | "time_weighted" => {
+            "recorded" | "interpolated" | "plot" | "time_weighted" | "stats" => {
                 let a: RangeArgs = parse(args)?;
                 let start = time(&a.start, unit, Round::Up)?;
                 let end = time(&a.end, unit, Round::Down)?;
@@ -792,6 +817,16 @@ fn range(
             let points: Vec<Value> = points.into_iter().map(point).collect();
             Ok(json!({"points": points}))
         }
+        "stats" => {
+            let n = api::stats_intervals(start, end, a.interval, 1).map_err(bad)?;
+            if n > MAX_LIMIT as i64 {
+                return Err(bad(format!(
+                    "at most {MAX_LIMIT} intervals: give a wider interval"
+                )));
+            }
+            let rows = api::stats_of(db, &a.tag, start, end, a.interval)?;
+            Ok(json!({"rows": rows}))
+        }
         _ => {
             let (integral, duration) = api::time_weighted_of(db, &a.tag, start, end)?;
             let average = (duration > 0).then(|| integral / duration as f64);
@@ -828,8 +863,8 @@ impl ServerHandler for Historian {
                  tag's settings and current value. \
                  Times are whole numbers of {} since the Unix epoch, or RFC 3339 timestamps. \
                  Values are within each tag's `dev` of what was recorded. Quality 0 is Good; \
-                 a Bad value is null. Answers are limited in rows: for long ranges use `plot` \
-                 or `time_weighted`. The tools offered are the ones the token's role allows: \
+                 a Bad value is null. Answers are limited in rows: for long ranges use `plot`, \
+                 `stats` or `time_weighted`. The tools offered are the ones the token's role allows: \
                  queries for `read`, `write_readings` for `write`, `define_tag`, `delete_tag` \
                  and `purge` for `admin`.",
                 unit_words(unit)

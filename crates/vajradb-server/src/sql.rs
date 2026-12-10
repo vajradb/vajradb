@@ -168,6 +168,7 @@ impl Sql {
             Kind::Interpolated,
             Kind::Plot,
             Kind::TimeWeighted,
+            Kind::Stats,
         ] {
             let fun = Function {
                 db: self.db.clone(),
@@ -539,6 +540,26 @@ fn time_weighted_schema() -> Schema {
     ])
 }
 
+/// The schema of `stats`: the HTTP API's fields, times as timestamps.
+fn stats_schema(unit: Unit) -> Schema {
+    let float = |name| Field::new(name, DataType::Float64, true);
+    let time = |name, null| Field::new(name, time_type(unit), null);
+    Schema::new(vec![
+        time("t", false),
+        time("t_end", false),
+        Field::new("count", DataType::Int64, false),
+        float("event_average"),
+        float("time_average"),
+        float("min"),
+        time("min_t", true),
+        float("max"),
+        time("max_t", true),
+        float("range"),
+        float("std_dev"),
+        float("percent_good"),
+    ])
+}
+
 /// The type of the `t` columns: timestamps in the data directory's unit, in UTC (stored times
 /// count from the Unix epoch), so they compare with `now()` and timestamp literals.
 fn time_type(unit: Unit) -> DataType {
@@ -716,6 +737,7 @@ enum Kind {
     Interpolated,
     Plot,
     TimeWeighted,
+    Stats,
 }
 
 impl Kind {
@@ -725,6 +747,7 @@ impl Kind {
             Kind::Interpolated => "interpolated",
             Kind::Plot => "plot",
             Kind::TimeWeighted => "time_weighted",
+            Kind::Stats => "stats",
         }
     }
 
@@ -734,6 +757,7 @@ impl Kind {
             Kind::Recorded | Kind::TimeWeighted => "start, end",
             Kind::Interpolated => "start, end, interval",
             Kind::Plot => "start, end, intervals or interval",
+            Kind::Stats => "start, end[, interval]",
         }
     }
 }
@@ -757,7 +781,9 @@ impl TableFunctionImpl for Function {
         let usage = || format!("{}(tag, {})", kind.name(), kind.arguments());
         let args = args.exprs();
         let numbers = kind.arguments().split(", ").count();
-        if args.len() != 1 + numbers {
+        // `stats`' interval is optional.
+        let optional = matches!(kind, Kind::Stats) && args.len() == numbers;
+        if args.len() != 1 + numbers && !optional {
             return plan_err!("expected {}", usage());
         }
         let tag = match &args[0] {
@@ -778,6 +804,9 @@ impl TableFunctionImpl for Function {
             };
         }
         let [start, end, mut x] = n;
+        if optional {
+            x = 0; // the whole range
+        }
         if let Kind::Plot = kind {
             // A count of intervals, or an interval (a width).
             let width = matches!(
@@ -803,7 +832,7 @@ impl TableFunctionImpl for Function {
 
 /// Runs a historian query, with the HTTP API's checks and answers (except that a Bad stored
 /// point's value is null here, where the HTTP API gives it as stored). `x` is `plot`'s count
-/// of intervals (checked) or `interpolated`'s interval.
+/// of intervals (checked), `interpolated`'s interval, or `stats`' (0 for the whole range).
 fn query(
     db: &Db,
     kind: Kind,
@@ -848,6 +877,36 @@ fn query(
                     Arc::new(Int64Array::from_iter(
                         values.iter().map(|v| v.1.map(|a| i64::from(a.1))),
                     )),
+                ],
+            )
+        }
+        Kind::Stats => {
+            let interval = (x != 0).then_some(x);
+            let stats = api::stats_of(db, tag, start, end, interval).map_err(|e| fail(e.1))?;
+            let floats = |f: fn(&api::Stats) -> Option<f64>| -> ArrayRef {
+                Arc::new(Float64Array::from_iter(stats.iter().map(f)))
+            };
+            let at = |f: fn(&api::Stats) -> Option<i64>| -> Result<ArrayRef> {
+                let t = Int64Array::from_iter(stats.iter().map(f));
+                Ok(cast(&t, &time_type(unit))?)
+            };
+            table(
+                stats_schema(unit),
+                vec![
+                    times(unit, stats.iter().map(|s| s.t)),
+                    times(unit, stats.iter().map(|s| s.t_end)),
+                    Arc::new(Int64Array::from_iter_values(
+                        stats.iter().map(|s| s.count as i64),
+                    )),
+                    floats(|s| s.event_average),
+                    floats(|s| s.time_average),
+                    floats(|s| s.min),
+                    at(|s| s.min_t)?,
+                    floats(|s| s.max),
+                    at(|s| s.max_t)?,
+                    floats(|s| s.range),
+                    floats(|s| s.std_dev),
+                    floats(|s| s.percent_good),
                 ],
             )
         }
