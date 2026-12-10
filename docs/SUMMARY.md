@@ -9,6 +9,7 @@
 - [Running the server](user/server.md)
 - [SQL](user/sql.md)
 - [AI agents (MCP)](user/mcp.md)
+- [The web page](user/web.md)
 - [MQTT connector](user/mqtt.md)
 - [OPC UA connector](user/opcua.md)
 - [Modbus connector](user/modbus.md)

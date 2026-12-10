@@ -5,8 +5,8 @@
 //! The server takes points over HTTP, logs them in the snapshot's write-ahead log before
 //! acknowledging them, seals them into the archive periodically and on shutdown, and answers
 //! the historian queries over HTTP/JSON, SQL (Arrow Flight SQL) and MCP (at `/mcp` on the same
-//! listener). The endpoints and how to set up tokens and TLS are described in the user guide
-//! (docs/user/server.md).
+//! listener), and serves a web page for browsing tags and their trends at `/`. The endpoints
+//! and how to set up tokens and TLS are described in the user guide (docs/user/server.md).
 //!
 //! ```no_run
 //! # async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -43,6 +43,7 @@ use vajradb::snapshot::Snapshot;
 mod api;
 mod auth;
 mod mcp;
+mod page;
 mod sql;
 
 pub use auth::{Role, Tags};
@@ -331,8 +332,10 @@ impl Server {
     /// (`Router::layer`, which wraps the routes added before it). The token check stays in
     /// front of all of it: with tokens, a request reaches the caller's routes and middleware
     /// only with a valid token, carrying its [`Role`] and [`Tags`] as extensions, and a
-    /// route not named in the docs needs the `read` role. Panics, as axum does, if a route
-    /// added overlaps one the server serves.
+    /// route not named in the docs needs the `read` role. Only the web page's files (`/` and
+    /// `/ui/`), added after `f` and outside the token check, need no token. Panics, as axum
+    /// does, if a route added overlaps one the server serves; one the page serves (`/`,
+    /// `/ui/app.js`, `/ui/style.css`) only when [`Server::serve`] adds the page.
     pub fn with_router(mut self, f: impl FnOnce(Router) -> Router) -> Server {
         self.app = f(self.app);
         self
@@ -376,6 +379,8 @@ impl Server {
             Some(t) => app.layer(axum::middleware::from_fn_with_state(t.clone(), auth::check)),
             None => app,
         }
+        // After the token check: the page holds no data, and asks for a token itself.
+        .merge(page::router())
         .into_make_service();
         if tokens.is_none() && !addr.ip().is_loopback() {
             eprintln!(

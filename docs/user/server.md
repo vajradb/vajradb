@@ -1,6 +1,6 @@
 # Running the server
 
-`vajradb-server` is the historian: it takes readings over HTTP, makes each batch durable before it answers, seals readings into archive files periodically, and answers the historian queries over HTTP with JSON, and, when turned on, over [SQL](sql.md).
+`vajradb-server` is the historian: it takes readings over HTTP, makes each batch durable before it answers, seals readings into archive files periodically, and answers the historian queries over HTTP with JSON, and, when turned on, over [SQL](sql.md). Opened in a browser, its address shows a [web page](web.md) for browsing tags and their trends.
 
 ## Start it
 
@@ -61,7 +61,7 @@ With `--tokens`, every request needs a bearer token, and each token has a role t
 | `write` | What `read` may, and write readings (all tags, or [those starting with a prefix](#1-make-tokens)): `POST /points` and MCP's `write_readings`. For connectors and importers |
 | `admin` | What `write` may, and change and delete tags (their metadata too): `PUT /tags`, `DELETE /tags` and MCP's `define_tag` and `delete_tag` |
 
-A request without a token, or with one the server does not know, gets `401 Unauthorized`; a known token whose role is too low gets `403 Forbidden`.
+A request without a token, or with one the server does not know, gets `401 Unauthorized`; a known token whose role is too low gets `403 Forbidden`. Only the [web page](web.md)'s own files (`/` and `/ui/`) are served without a token: they hold no data, and the page asks for a token to read any.
 
 ### 1. Make tokens
 

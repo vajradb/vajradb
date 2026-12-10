@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VajraDB</title>
+<link rel="stylesheet" href="ui/style.css">
+<script src="ui/app.js" defer></script>
+</head>
+<body>
+<header>
+  <h1>VajraDB</h1>
+  <p id="status" role="status"></p>
+  <button id="token-button" type="button">Token</button>
+</header>
+
+<form id="token-form" hidden>
+  <label>API token <input id="token" type="password" autocomplete="off" spellcheck="false"></label>
+  <button type="submit">Use</button>
+  <button id="token-forget" type="button">Forget</button>
+  <p>A <code>read</code> token is enough. It is kept in this browser tab only, until the tab closes.</p>
+</form>
+
+<div id="layout">
+  <nav id="side" aria-label="Tags">
+    <input id="search" type="search" placeholder="Search tags" aria-label="Search tags">
+    <ul id="results" class="tags" hidden></ul>
+    <ul id="tree" class="tags"></ul>
+  </nav>
+
+  <main>
+    <p id="empty">Choose a tag on the left, or search for one.</p>
+    <section id="tag" hidden>
+      <h2 id="tag-name"></h2>
+      <p id="tag-description"></p>
+      <p id="current"></p>
+      <dl id="tag-info"></dl>
+
+      <div id="range">
+        <div id="presets">
+          <button type="button" data-ms="3600000">1 h</button>
+          <button type="button" data-ms="28800000">8 h</button>
+          <button type="button" data-ms="86400000">24 h</button>
+          <button type="button" data-ms="604800000">7 d</button>
+          <button type="button" data-ms="2592000000">30 d</button>
+        </div>
+        <form id="range-form">
+          <label>From <input id="from" type="datetime-local" step="1" required></label>
+          <label>To <input id="to" type="datetime-local" step="1" required></label>
+          <button type="submit">Show</button>
+          <button id="back" type="button" disabled>Back</button>
+          <button id="csv" type="button">Download CSV</button>
+        </form>
+      </div>
+
+      <canvas id="chart" aria-label="Trend of the tag over the range"></canvas>
+      <p class="note">Drag across the trend to zoom in. Red bands are Bad quality, orange lines Uncertain. Times are in this browser's time zone.</p>
+
+      <h3>Recorded values</h3>
+      <table id="recorded">
+        <thead><tr><th>Time</th><th id="t-head">t</th><th>Value</th><th>Quality</th></tr></thead>
+        <tbody></tbody>
+      </table>
+      <button id="more" type="button" hidden>More</button>
+    </section>
+  </main>
+</div>
+</body>
+</html>
