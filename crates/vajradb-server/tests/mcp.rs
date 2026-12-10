@@ -962,15 +962,26 @@ fn the_server_answers_with_one_worker_thread() {
     #[cfg(target_os = "linux")]
     {
         // Counted before any request, while no blocking thread runs: those take the workers'
-        // name too. Linux cuts thread names to 15 bytes.
-        let tasks = std::fs::read_dir(format!("/proc/{}/task", server.id())).unwrap();
-        let workers = tasks
-            .filter(|t| {
-                let comm = t.as_ref().unwrap().path().join("comm");
-                std::fs::read_to_string(comm).is_ok_and(|c| c.starts_with("tokio-r"))
-            })
-            .count();
-        assert_eq!(workers, 1);
+        // name too. Linux cuts thread names to 15 bytes. A thread names itself once it runs,
+        // so the worker may not have its name yet: wait for it.
+        let workers = || {
+            let tasks = std::fs::read_dir(format!("/proc/{}/task", server.id())).unwrap();
+            tasks
+                .filter(|t| {
+                    let comm = t.as_ref().unwrap().path().join("comm");
+                    std::fs::read_to_string(comm).is_ok_and(|c| c.starts_with("tokio-r"))
+                })
+                .count()
+        };
+        let mut count = workers();
+        for _ in 0..50 {
+            if count > 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            count = workers();
+        }
+        assert_eq!(count, 1);
     }
     http(
         "PUT",
