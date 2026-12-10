@@ -23,6 +23,9 @@ pub const MAX_BITS: u16 = 2000;
 pub enum Link {
     /// Modbus TCP to `host:port`.
     Tcp(String),
+    /// Modbus RTU frames, CRC and all, over a TCP connection to `host:port`, as
+    /// serial-to-Ethernet converters pass them.
+    RtuTcp(String),
     /// Modbus RTU on a serial line: its path, baud rate, parity (`N`, `E` or `O`) and stop
     /// bits (1 or 2); always 8 data bits.
     Rtu {
@@ -165,8 +168,9 @@ impl Map {
 /// each trimmed; blank lines and lines starting with `#` are skipped.
 ///
 /// - A device: `device`, its name, its link, its unit id (0 to 255) and its poll interval in
-///   milliseconds. The link is `tcp:HOST[:PORT]` (port 502 if left out) or
-///   `rtu:PATH:BAUD[:FRAME]`, the frame `8N1` (the default), `8E1`, `8O1` or `8N2`.
+///   milliseconds. The link is `tcp:HOST[:PORT]` (port 502 if left out),
+///   `rtutcp:HOST:PORT` (RTU frames over TCP) or `rtu:PATH:BAUD[:FRAME]`, the frame `8N1`
+///   (the default), `8E1`, `8O1` or `8N2`.
 /// - A tag: the device's name, the register kind (`coil`, `discrete`, `input`, `holding`), the
 ///   address (0 to 65535), the type, optionally a scale and an offset (the value stored is
 ///   `raw * scale + offset`), and last the tag. The type is `bool`, `bool.N` (bit N, 0 to 15,
@@ -254,9 +258,18 @@ fn parse_link(s: &str) -> Result<Link, String> {
         };
         return Ok(Link::Tcp(addr));
     }
-    let rest = s
-        .strip_prefix("rtu:")
-        .ok_or_else(|| format!("{s:?} is not a link (tcp:HOST[:PORT] or rtu:PATH:BAUD)"))?;
+    if let Some(addr) = s.strip_prefix("rtutcp:") {
+        // No default port: converters have none in common.
+        return match addr.rsplit_once(':') {
+            Some((host, port)) if !host.is_empty() && port.parse::<u16>().is_ok() => {
+                Ok(Link::RtuTcp(addr.to_string()))
+            }
+            _ => Err(format!("{s:?} is not rtutcp:HOST:PORT")),
+        };
+    }
+    let rest = s.strip_prefix("rtu:").ok_or_else(|| {
+        format!("{s:?} is not a link (tcp:HOST[:PORT], rtutcp:HOST:PORT or rtu:PATH:BAUD)")
+    })?;
     let bad = || format!("{s:?} is not rtu:PATH:BAUD[:FRAME]");
     let (head, last) = rest.rsplit_once(':').ok_or_else(bad)?;
     let (path, baud, frame) = match last.parse::<u32>() {
@@ -488,6 +501,11 @@ mod tests {
         for (link, want) in [
             ("tcp:plc1:5020", Link::Tcp("plc1:5020".into())),
             ("tcp:[::1]", Link::Tcp("[::1]:502".into())),
+            ("rtutcp:10.0.0.9:4001", Link::RtuTcp("10.0.0.9:4001".into())),
+            (
+                "rtutcp:[fd00::9]:4001",
+                Link::RtuTcp("[fd00::9]:4001".into()),
+            ),
             (
                 "rtu:COM3:9600",
                 Link::Rtu {
@@ -519,6 +537,14 @@ mod tests {
             (
                 "device\tplc\tudp:h\t1\t100",
                 "line 1: \"udp:h\" is not a link",
+            ),
+            (
+                "device\tplc\trtutcp:h\t1\t100",
+                "line 1: \"rtutcp:h\" is not rtutcp:HOST:PORT",
+            ),
+            (
+                "device\tplc\trtutcp::4001\t1\t100",
+                "line 1: \"rtutcp::4001\" is not rtutcp:HOST:PORT",
             ),
             (
                 "device\tplc\trtu:/dev/x\t1\t100",

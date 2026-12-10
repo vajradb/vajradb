@@ -1,5 +1,5 @@
 //! `vajradb-modbus`: the Modbus connector. It polls the devices in its register map, over
-//! Modbus TCP or Modbus RTU on a serial line, and sends their values to a `vajradb-server` in
+//! Modbus TCP, or Modbus RTU on a serial line or over TCP, and sends their values to a `vajradb-server` in
 //! batches. Readings of tags not in the server's catalog are skipped and reported, never
 //! created.
 //!
@@ -441,6 +441,12 @@ async fn connect(link: &Link) -> io::Result<Context> {
             let stream = tokio::net::TcpStream::connect(addr.as_str()).await?;
             stream.set_nodelay(true)?;
             Ok(tcp::attach(stream))
+        }
+        Link::RtuTcp(addr) => {
+            // tokio-modbus's RTU client frames over any byte stream, a TCP one included.
+            let stream = tokio::net::TcpStream::connect(addr.as_str()).await?;
+            stream.set_nodelay(true)?;
+            Ok(rtu::attach(stream))
         }
         Link::Rtu {
             path,

@@ -1,6 +1,6 @@
 # Modbus connector
 
-`vajradb-modbus` polls Modbus devices, over Modbus TCP or Modbus RTU on a serial line, and sends their values to a [VajraDB server](server.md). Modbus has no quality codes: a value read is Good, and a device that does not answer turns its tags [Bad](quality.md) until it answers again. Run it next to the devices or the VajraDB server, as a service like the server itself.
+`vajradb-modbus` polls Modbus devices, over Modbus TCP, or Modbus RTU on a serial line or through a serial-to-Ethernet converter, and sends their values to a [VajraDB server](server.md). Modbus has no quality codes: a value read is Good, and a device that does not answer turns its tags [Bad](quality.md) until it answers again. Run it next to the devices or the VajraDB server, as a service like the server itself.
 
 ## Start it
 
@@ -37,6 +37,7 @@ The register map is a text file, one device or tag per line, the fields separate
 # device	name	link	unit id	poll every (ms)
 device	boiler	tcp:10.0.0.5	1	1000
 device	meter	rtu:/dev/ttyUSB0:19200:8E1	3	5000
+device	pump	rtutcp:10.0.0.9:4001	7	1000
 
 # device	kind	address	type	[scale	[offset]]	tag
 boiler	holding	0	f32	plant/boiler/TI-101
@@ -52,9 +53,10 @@ meter	holding	100	u32	plant/meter/energy-wh
 | Link | |
 |---|---|
 | `tcp:HOST` or `tcp:HOST:PORT` | Modbus TCP, port 502 if left out; an IPv6 address in brackets (`tcp:[fd00::5]:502`) |
+| `rtutcp:HOST:PORT` | Modbus RTU over TCP: RTU frames, CRC included, sent unchanged over a TCP connection, as a serial-to-Ethernet converter in transparent (raw socket) mode passes them to its RS-485 line; the port is the converter's, so it has no default. A converter that translates to Modbus TCP itself (a Modbus gateway) takes `tcp:` instead |
 | `rtu:PATH:BAUD` or `rtu:PATH:BAUD:FRAME` | Modbus RTU on serial port `PATH` (`/dev/ttyUSB0`, `/dev/ttyS1`, `COM3`) at `BAUD`; the frame is `8N1` (the default), `8E1`, `8O1` or `8N2`: 8 data bits, no, even or odd parity, 1 or 2 stop bits |
 
-Several devices may share a link: unit ids behind one TCP gateway, or several devices on one RS-485 line. A link has one connection, and its devices are polled one at a time.
+Several devices may share a link: unit ids behind one TCP gateway, or several devices on one RS-485 line, local or behind a converter. A link has one connection, and its devices are polled one at a time.
 
 **Tags.** The device's name, the register kind, the address, the type, optionally a scale and an offset, and last the tag.
 
@@ -118,5 +120,5 @@ As for the other connectors:
 
 - Writing to devices.
 - Strings, which wait for the server to store text values.
-- Modbus RTU over TCP (an RTU frame through a serial-to-Ethernet converter) and Modbus ASCII.
+- Modbus ASCII.
 - Running as a Windows service.

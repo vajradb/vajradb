@@ -7,6 +7,7 @@ Every notable change to VajraDB is listed here. The format follows [Keep a Chang
 ### Added
 
 - **More Modbus register types**: one bit of a holding or input register as a Boolean (`bool.N`, bit 0 the least significant), 64-bit integers and floats (`u64`, `i64`, `f64`, the highest word first or, with `-swap`, the lowest), and byte-swapped registers (`-byteswap` on any number type, alone or after `-swap`). A 64-bit integer beyond 2^53 is stored as the nearest float (docs/user/modbus.md, The register map).
+- **Modbus RTU over TCP**: a register map link `rtutcp:HOST:PORT` polls RTU frames over a TCP connection, for serial-to-Ethernet converters that pass them unchanged (docs/user/modbus.md, The register map).
 
 ## [0.1.2] - 2026-12-09
 

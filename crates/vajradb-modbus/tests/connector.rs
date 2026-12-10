@@ -657,3 +657,40 @@ fn bits_byte_swapped_and_64_bit_values_are_stored_under_their_tags() {
     assert_eq!(distinct, want.iter().collect(), "{reads:?}");
     let _ = std::fs::remove_dir_all(&s.dir);
 }
+
+#[test]
+fn rtu_over_tcp() {
+    let (s, _server) = Setup::new("rtutcp");
+    // tokio-modbus's RTU-over-TCP server: RTU frames, CRC and all, on each TCP connection, as
+    // a serial-to-Ethernet converter passes them; a Modbus TCP request would not decode.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let device = Device::new();
+    let serving = device.clone();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            let server = tokio_modbus::server::rtu_over_tcp::Server::new(listener);
+            let on_connected = |stream, addr| {
+                let device = serving.clone();
+                async move {
+                    tokio_modbus::server::rtu_over_tcp::accept_tcp_connection(stream, addr, |_| {
+                        Ok(Some(device.clone()))
+                    })
+                }
+            };
+            server.serve(&on_connected, |_| {}).await
+        })
+    });
+    s.write_map(&format!("rtutcp:127.0.0.1:{port}"), MAP);
+    let t0 = now_ms();
+    let _connector = s.connector("polling 16 tags on 1 devices");
+    check_values(&s, t0);
+    assert!(device.0.lock().unwrap().reads.contains(&(3, 10, 19)));
+    let _ = std::fs::remove_dir_all(&s.dir);
+}

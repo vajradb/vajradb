@@ -15,4 +15,4 @@ vajradb-connect.workspace = true
 [dev-dependencies]
 aws-lc-rs.workspace = true
 serde_json.workspace = true
-tokio-modbus = { workspace = true, features = ["rtu-server", "tcp-server"] }
+tokio-modbus = { workspace = true, features = ["rtu-over-tcp-server", "rtu-server", "tcp-server"] }
