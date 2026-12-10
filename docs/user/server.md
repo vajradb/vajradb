@@ -120,7 +120,7 @@ curl --cacert /etc/vajradb/cert.pem -H "Authorization: Bearer $(cat grafana.toke
   'https://historian:8650/snapshot?tag=plant%2Farea1%2FTI-101'
 ```
 
-Flight SQL clients send the token the same way; see [SQL](sql.md) for Python and JDBC. The [command-line tool](cli.md) takes `--ca` and `--token-file` (or the `VAJRADB_TOKEN` variable), and the [MQTT connector](mqtt.md#tls-and-logins) `--server-ca` and `--token-file`. Tokens and passwords are never taken on a command line, where other users of the machine can see them.
+Flight SQL clients send the token the same way; see [SQL](sql.md) for Python and JDBC, and [Grafana](grafana.md) for dashboards. The [command-line tool](cli.md) takes `--ca` and `--token-file` (or the `VAJRADB_TOKEN` variable), and the [MQTT connector](mqtt.md#tls-and-logins) `--server-ca` and `--token-file`. Tokens and passwords are never taken on a command line, where other users of the machine can see them.
 
 ## Tags
 
@@ -232,7 +232,7 @@ How values are read:
 curl 'localhost:8650/recorded?tag=plant%2Farea1%2FTI-101&start=0&end=9223372036854775807&limit=100000'
 ```
 
-The same queries, and ordinary SQL on top of them, are available over [Arrow Flight SQL](sql.md), and to AI agents over [MCP](mcp.md).
+The same queries, and ordinary SQL on top of them, are available over [Arrow Flight SQL](sql.md), and to AI agents over [MCP](mcp.md). [Grafana](grafana.md) charts them over either.
 
 ## How the server runs
 

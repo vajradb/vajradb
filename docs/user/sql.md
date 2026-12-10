@@ -1,6 +1,6 @@
 # SQL
 
-The server can answer SQL over [Arrow Flight SQL](https://arrow.apache.org/docs/format/FlightSql.html), so Python, BI tools and any JDBC or ODBC client that speaks Flight SQL can query it. The historian queries are table functions, with the same arguments and answers as the [HTTP API](server.md#queries), and ordinary SQL (`WHERE`, `JOIN`, aggregates, ...) works on top. The SQL engine is [DataFusion](https://datafusion.apache.org/); its [SQL reference](https://datafusion.apache.org/user-guide/sql/index.html) lists the functions and syntax available.
+The server can answer SQL over [Arrow Flight SQL](https://arrow.apache.org/docs/format/FlightSql.html), so Python, BI tools, [Grafana](grafana.md) and any JDBC or ODBC client that speaks Flight SQL can query it. The historian queries are table functions, with the same arguments and answers as the [HTTP API](server.md#queries), and ordinary SQL (`WHERE`, `JOIN`, aggregates, ...) works on top. The SQL engine is [DataFusion](https://datafusion.apache.org/); its [SQL reference](https://datafusion.apache.org/user-guide/sql/index.html) lists the functions and syntax available.
 
 SQL only reads: anything but a query (`CREATE`, `INSERT`, `COPY`, `SET`, ...) is refused. Readings are written and tags changed over the [HTTP API](server.md).
 
