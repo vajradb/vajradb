@@ -192,7 +192,8 @@ fn requests_answer(base: &str, token: Option<&str>, unit: &str, t0: i64) {
 
     // The trend: Bad and Uncertain points carry their quality.
     let range = format!("tag=plant%2Farea1%2FTI-101&start={t0}&end={}", t0 + 9);
-    let plot = request(&format!("plot?{range}&intervals=600&bad=null")).json();
+    let answer = request(&format!("plot?{range}&intervals=600&bad=null"));
+    let plot = answer.json();
     let qualities: Vec<u64> = (plot.as_array().unwrap().iter())
         .map(|p| p["q"].as_u64().unwrap())
         .collect();
@@ -203,6 +204,24 @@ fn requests_answer(base: &str, token: Option<&str>, unit: &str, t0: i64) {
         let bad = p["q"].as_u64().unwrap() >= 0x8000_0000;
         assert_eq!(p["v"].is_null(), bad, "{p}");
     }
+    // Ten readings within 9 units: below a millisecond in `ns`, which the trend zooms into.
+    // Their times are exact in the body, as the script reads them, in order.
+    let times: Vec<String> = (plot.as_array().unwrap().iter())
+        .map(|p| format!("\"t\":{}", p["t"]))
+        .collect();
+    assert_eq!(times.len(), 10, "{plot}");
+    let mut rest = answer.body.as_str();
+    for (k, t) in times.iter().enumerate() {
+        assert!(t.ends_with(&(t0 + k as i64).to_string()), "{t}");
+        rest = &rest[rest.find(t.as_str()).expect(t) + t.len()..];
+    }
+
+    // A second tag on the trend: asked for alone, as the first.
+    let held = request(&format!(
+        "plot?tag=zone%2FLT-102&start={t0}&end={}&intervals=600&bad=null",
+        t0 + 20
+    ));
+    assert_eq!(held.json().as_array().unwrap().len(), 2, "{}", held.body);
 
     // The value in force at a trend's start: held between stored points, none after the
     // last one, where the current value, no later, is in force.

@@ -18,9 +18,15 @@ Choosing a tag shows its name, description, current value with its unit, [qualit
 
 ## Trend
 
-The trend shows the last 24 hours at first. The buttons choose the last hour, 8 hours, 24 hours, 7 days or 30 days, and **From** and **To** any range, shown with **Show** (which also refreshes the current value). Dragging across the trend zooms in to the stretch dragged across; **Back** returns to the range before.
+The trend shows the last 24 hours at first. The buttons choose the last hour, 8 hours, 24 hours, 7 days or 30 days, and **From** and **To** any range, shown with **Show**. Dragging across the trend zooms in to the stretch dragged across; **Back** returns to the range before. In a directory in `us` or `ns` it zooms on below a millisecond, down to a single step of the unit, its time labels then in seconds and their fraction to the unit's last digit.
 
-The trend comes from [`/plot`](server.md#queries), one interval per pixel of its width, so it shows every peak and dip at any range without reading every value. It is drawn as the tag is read: straight lines between points, or each value held until the next for a `deadband` tag. It starts at the left edge with the value in force at the range's start ([`/interpolated`](server.md#queries) there, or the current value when the tag's last reading is before the range), so a value held from before the range or a long gap still shows, and a `deadband` tag's last value is held to the right edge (or now). Uncertain stretches are drawn in orange, and Bad ones as a red band with no line, from the Bad point to the next one.
+While the page is open, the current value is read again every 5 seconds, and a range chosen with a button (one that ends now) moves on to now with it. A range from **From** and **To** or a zoom stays where it is.
+
+Pointing at the trend (or tapping it) shows the time there, to the unit's last digit, and each tag's value and [quality](quality.md) there as the trend draws it.
+
+**+** beside a tag in the tree or the search results adds it to the trend, up to six tags, each in its own colour and scaled to its own values; the value axis is the first tag's, and the readout gives each tag's values. **×** beside a tag in the legend takes it off. Choosing a tag starts the trend again with it alone; the current value, the recorded values and the CSV are always the chosen tag's.
+
+The trend comes from [`/plot`](server.md#queries), one interval per pixel of its width, so it shows every peak and dip at any range without reading every value. It is drawn as the tag is read: straight lines between points, or each value held until the next for a `deadband` tag. It starts at the left edge with the value in force at the range's start ([`/interpolated`](server.md#queries) there, or the current value when the tag's last reading is before the range), so a value held from before the range or a long gap still shows, and ends at the right edge (or now) with the value there (interpolated, or for a `deadband` tag its last value held). Uncertain stretches are drawn dashed, and Bad ones as a red band with no line, from the Bad point to the next one.
 
 All times are shown in the browser's time zone. The server's [time unit](server.md#time-unit) is read from its `vajradb-time-unit` header, and times are sent to it in that unit.
 
@@ -33,5 +39,4 @@ Below the trend, the recorded values in the range are listed 200 at a time (**Mo
 ## Limits
 
 - The page reads, it does not write: defining tags, writing readings and deleting are done with the API, the [command-line tool](cli.md) or [MCP](mcp.md).
-- It shows one tag at a time.
-- The trend's time axis is in milliseconds, as a browser's clock is: a range shorter than a millisecond cannot be zoomed into, though the recorded values keep their exact times.
+- The **From** and **To** boxes hold whole seconds, as a browser's date input does: a narrower range comes from zooming.

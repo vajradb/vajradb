@@ -53,8 +53,10 @@
         </form>
       </div>
 
-      <canvas id="chart" aria-label="Trend of the tag over the range"></canvas>
-      <p class="note">Drag across the trend to zoom in. Red bands are Bad quality, orange lines Uncertain. Times are in this browser's time zone.</p>
+      <div id="legend" hidden></div>
+      <canvas id="chart" aria-label="Trend of the tags over the range"></canvas>
+      <p id="readout" aria-live="polite"></p>
+      <p class="note">Point at (or tap) the trend for the values there; drag across it to zoom in. <b>+</b> beside a tag adds it to the trend, each tag scaled to its own values, the axis the first one's. Red bands are Bad quality, dashed lines Uncertain. Times are in this browser's time zone.</p>
 
       <h3>Recorded values</h3>
       <table id="recorded">

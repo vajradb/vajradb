@@ -7,22 +7,38 @@ const TOKEN_KEY = "vajradb-token";
 let token = sessionStorage.getItem(TOKEN_KEY) || "";
 
 // The data directory's time unit (the `vajradb-time-unit` header of `GET /tags`), and how a
-// time in it relates to milliseconds: t = ms * mul / div. Times go to the server as exact
-// whole numbers (BigInt); the times shown are milliseconds, as JavaScript dates are.
+// time in it relates to milliseconds: t = ms * mul / div. Times are kept and sent as exact
+// whole numbers (BigInt), so a range in `us` or `ns` can be narrower than a millisecond;
+// JavaScript dates, which the times shown come from, hold milliseconds.
 let unit = "ms";
 const UNITS = { s: [1n, 1000n], ms: [1n, 1n], us: [1000n, 1n], ns: [1000000n, 1n] };
 const toUnit = (ms) => {
   const [mul, div] = UNITS[unit];
-  return ((BigInt(Math.floor(ms)) * mul) / div).toString();
+  return (BigInt(Math.floor(ms)) * mul) / div;
 };
-const toMs = (t) => {
+// Milliseconds, with a fraction for a finer unit.
+const msOf = (t) => {
   const [mul, div] = UNITS[unit];
-  return (Number(t) * Number(div)) / Number(mul);
+  const n = BigInt(t) * div;
+  return Number(n / mul) + Number(n % mul) / Number(mul);
 };
+// The digits of `t` below a millisecond ("" in `s` and `ms`), shown after the milliseconds.
+const subMs = (t) => {
+  const mul = UNITS[unit][0];
+  if (mul === 1n) return "";
+  return (((BigInt(t) % mul) + mul) % mul).toString().padStart(mul.toString().length - 1, "0");
+};
+const nowUnit = () => toUnit(Date.now());
 
-// What is on screen: the tag, the range (milliseconds) and the ranges before it, the trend's
-// points, where the next page of recorded values starts.
-const state = { tag: null, range: null, back: [], points: [], next: null, drag: null };
+// What is on screen: the selected tag (its details, current value and recorded values), the
+// tags on the trend (the selected one first) and their points, the range (in the directory's
+// unit; `live`, its length, when it ends now and moves on) and the ranges before it, where the
+// next page of recorded values starts, the drag and the time under the cursor.
+const state = {
+  tag: null, trend: [], series: [], range: null, back: [], next: null, drag: null, hover: null,
+  shown: 0, loads: 0, loading: false,
+};
+const MAX_TREND = 6;
 
 // --- Talking to the server ----------------------------------------------------------------
 
@@ -43,6 +59,16 @@ async function api(path) {
   }
   if (!r.ok) throw new HttpError(r.status, await r.text());
   return r;
+}
+
+// An answer's JSON, each `"t"` in it (in order: one per point) and `next` as the exact whole
+// numbers the server sent (a JavaScript number keeps only 53 bits, too few for nanoseconds).
+async function exact(path) {
+  const text = await (await api(path)).text();
+  const value = JSON.parse(text);
+  const times = (text.match(/"t":-?\d+/g) || []).map((m) => BigInt(m.slice(4)));
+  const next = text.match(/"next":(-?\d+)/);
+  return { value, times, next: next ? BigInt(next[1]) : null };
 }
 
 const enc = encodeURIComponent;
@@ -101,12 +127,16 @@ function qualityText(q) {
   return q === 0 ? name : name + " (0x" + q.toString(16).toUpperCase().padStart(8, "0") + ")";
 }
 
-function timeText(ms) {
-  return new Date(ms).toLocaleString(undefined, {
-    year: "numeric", month: "2-digit", day: "2-digit",
-    hour: "2-digit", minute: "2-digit", second: "2-digit", fractionalSecondDigits: 3,
-  });
+// A local time, with `extra` digits after the milliseconds.
+function timeText(ms, extra = "", o = {
+  year: "numeric", month: "2-digit", day: "2-digit",
+  hour: "2-digit", minute: "2-digit", second: "2-digit", fractionalSecondDigits: 3,
+}) {
+  const parts = new Intl.DateTimeFormat(undefined, o).formatToParts(new Date(ms));
+  return parts.map((p) => (p.type === "fractionalSecond" ? p.value + extra : p.value)).join("");
 }
+// A time in the directory's unit, to its last digit.
+const fullTime = (t) => timeText(msOf(t), subMs(t));
 
 // A local time as a datetime-local input takes it.
 function inputTime(ms) {
@@ -117,6 +147,7 @@ function inputTime(ms) {
 
 // --- The tag tree and search ----------------------------------------------------------------
 
+// A tag's entry: its name, which selects it, and + to add it to the trend.
 function tagButton(t, label) {
   const b = el("button", label);
   b.type = "button";
@@ -124,8 +155,13 @@ function tagButton(t, label) {
   b.title = t.tag;
   b.onclick = () => selectTag(t);
   if (state.tag && state.tag.tag === t.tag) b.classList.add("selected");
-  const li = el("li");
-  li.append(b);
+  const add = el("button", "+", "add");
+  add.type = "button";
+  add.title = "Add " + t.tag + " to the trend";
+  add.setAttribute("aria-label", add.title);
+  add.onclick = () => addToTrend(t);
+  const li = el("li", undefined, "tag");
+  li.append(b, add);
   return li;
 }
 
@@ -185,6 +221,7 @@ async function search() {
 
 function selectTag(t) {
   state.tag = t;
+  state.trend = [t];
   history.replaceState(null, "", "#" + enc(t.tag));
   state.back = [];
   $("back").disabled = true;
@@ -204,11 +241,44 @@ function selectTag(t) {
   if (t.codec !== "lossless") row("Step", String(t.step));
   row("Max gap", t.max_gap ? t.max_gap + " " + unit : "none");
   for (const [k, v] of Object.entries(t.labels || {})) row(k, v);
-  if (!state.range) {
-    const now = Date.now();
-    state.range = { from: now - 86400000, to: now };
-  }
+  if (!state.range) state.range = liveRange(86400000);
   show();
+}
+
+// Adds a tag to the trend (or selects it, if none is shown), at most MAX_TREND of them.
+function addToTrend(t) {
+  if (!state.tag) return selectTag(t);
+  if (state.trend.some((s) => s.tag === t.tag)) return;
+  if (state.trend.length >= MAX_TREND) {
+    say("At most " + MAX_TREND + " tags on the trend.", true);
+    return;
+  }
+  state.trend.push(t);
+  legend();
+  loadTrend().catch(fail);
+}
+
+// The trend's tags, each in its colour; any but the selected one can be taken off.
+function legend() {
+  const box = $("legend");
+  box.hidden = state.trend.length < 2;
+  box.replaceChildren(...state.trend.map((t, i) => {
+    const s = el("span", undefined, "key");
+    s.append(el("i", undefined, "s" + i), t.tag);
+    if (i > 0) {
+      const x = el("button", "×");
+      x.type = "button";
+      x.title = "Take " + t.tag + " off the trend";
+      x.setAttribute("aria-label", x.title);
+      x.onclick = () => {
+        state.trend = state.trend.filter((u) => u !== t);
+        legend();
+        loadTrend().catch(fail);
+      };
+      s.append(x);
+    }
+    return s;
+  }));
 }
 
 async function loadCurrent() {
@@ -216,7 +286,7 @@ async function loadCurrent() {
   const out = $("current");
   try {
     // A Bad value is null: there is no value to show.
-    const p = await (await api("snapshot?bad=null&tag=" + enc(tag))).json();
+    const { value: p, times } = await exact("snapshot?bad=null&tag=" + enc(tag));
     if (state.tag.tag !== tag) return;
     const s = severity(p.q);
     const unitText = state.tag.unit ? " " + state.tag.unit : "";
@@ -224,7 +294,7 @@ async function loadCurrent() {
     out.replaceChildren(
       el("span", value, "value " + s),
       " ", el("span", qualityText(p.q), s),
-      " at " + timeText(toMs(p.t)),
+      " at " + fullTime(times[0]),
     );
   } catch (e) {
     if (!(e instanceof HttpError && e.status === 404)) throw e;
@@ -234,34 +304,45 @@ async function loadCurrent() {
 
 // Shows the range: its inputs, the current value, the trend and the first page of values.
 function show() {
-  const { from, to } = state.range;
-  $("from").value = inputTime(from);
-  $("to").value = inputTime(to);
+  showInputs();
   $("t-head").textContent = "t (" + unit + ")";
   say("");
-  Promise.all([loadCurrent(), loadPlot(), loadRecorded(true)]).catch(fail);
+  legend();
+  state.shown++;
+  Promise.all([loadCurrent(), loadTrend(), loadRecorded(true)]).catch(fail);
 }
 
-function setRange(from, to) {
-  if (!(to > from)) {
+function showInputs() {
+  if ([$("from"), $("to")].includes(document.activeElement)) return; // being typed in
+  $("from").value = inputTime(msOf(state.range.from));
+  $("to").value = inputTime(msOf(state.range.to));
+}
+
+// The last `ms` milliseconds, moving on while the page is open.
+function liveRange(ms) {
+  const to = nowUnit();
+  const live = toUnit(ms) || 1n;
+  return { from: to - live, to, live };
+}
+
+function setRange(range) {
+  if (!(range.to > range.from)) {
     say("The range must end after it starts.", true);
     return;
   }
   state.back.push(state.range);
   $("back").disabled = false;
-  state.range = { from, to };
+  state.range = range;
   show();
 }
 
 for (const b of document.querySelectorAll("#presets button")) {
-  b.onclick = () => {
-    const now = Date.now();
-    setRange(now - Number(b.dataset.ms), now);
-  };
+  b.onclick = () => setRange(liveRange(Number(b.dataset.ms)));
 }
 $("range-form").onsubmit = (e) => {
   e.preventDefault();
-  setRange(new Date($("from").value).getTime(), new Date($("to").value).getTime());
+  const ms = (id) => new Date($(id).value).getTime();
+  setRange({ from: toUnit(ms("from")), to: toUnit(ms("to")), live: null });
 };
 $("back").onclick = () => {
   state.range = state.back.pop();
@@ -269,51 +350,72 @@ $("back").onclick = () => {
   show();
 };
 
-// The query string of the range, in the directory's unit.
-function rangeQuery() {
-  const { from, to } = state.range;
-  return "tag=" + enc(state.tag.tag) + "&start=" + toUnit(from) + "&end=" + toUnit(to);
-}
+// Every few seconds while the page is shown: the current value, and a range that ends now
+// moved on to now. A trend still loading is left to finish.
+const REFRESH_MS = 5000;
+setInterval(() => {
+  if (!state.tag || document.hidden || state.drag) return;
+  loadCurrent().catch(fail);
+  const live = state.range.live;
+  if (!live || state.loading) return;
+  const to = nowUnit();
+  state.range = { from: to - live, to, live };
+  showInputs();
+  loadTrend().catch(fail);
+}, REFRESH_MS);
 
 // --- The trend ------------------------------------------------------------------------------
 
 const MARGIN = { left: 64, right: 12, top: 10, bottom: 24 };
 
-async function loadPlot() {
-  const tag = state.tag.tag;
-  const range = state.range;
-  // One interval per pixel: /plot gives at most four points each.
-  const width = Math.max(1, Math.round($("chart").clientWidth - MARGIN.left - MARGIN.right));
-  const [points, first] = await Promise.all([
-    api("plot?" + rangeQuery() + "&intervals=" + width + "&bad=null").then((r) => r.json()),
-    valueAt(tag, toUnit(range.from)),
-  ]);
-  if (state.tag.tag !== tag || state.range !== range) return;
-  points.sort((a, b) => a.t - b.t);
-  // The value in force at the range's start, so the line starts at the left edge.
-  if (first && (!points.length || toMs(points[0].t) > range.from)) points.unshift(first);
-  state.points = points.map((p) => ({ t: toMs(p.t), v: p.v, q: p.q }));
-  // A held value is in force until the next point, after the range: draw it to the right edge.
-  const last = state.points[state.points.length - 1];
-  const edge = Math.min(range.to, Date.now());
-  if (state.tag.codec === "deadband" && last && !isBad(last.q) && last.t < edge) {
-    state.points.push({ ...last, t: edge });
-  }
-  draw();
-}
-
-// The value in force at `t` (in the directory's unit) as a point at `t`, or null if there is
-// none. /interpolated gives it between two stored points; after the last one, the current
-// value is in force if it is no later than `t`.
-async function valueAt(tag, t) {
-  const [p] = await (await api("interpolated?tag=" + enc(tag) + "&start=" + t + "&end=" + t + "&interval=1")).json();
-  if (p.q !== null) return p;
+// The value in force at `t` as a point at `t`, or null if there is none. /interpolated gives
+// it between two stored points; after the last one, with `current`, the current value is in
+// force if it is no later than `t`.
+async function valueAt(tag, t, current) {
+  const at = await exact("interpolated?tag=" + enc(tag) + "&start=" + t + "&end=" + t + "&interval=1");
+  const p = at.value[0];
+  if (p.q !== null) return { t, v: p.v, q: p.q };
+  if (!current) return null;
   try {
-    const now = await (await api("snapshot?bad=null&tag=" + enc(tag))).json();
-    return BigInt(now.t) <= BigInt(t) ? { t, v: now.v, q: now.q } : null;
+    const now = await exact("snapshot?bad=null&tag=" + enc(tag));
+    return now.times[0] <= t ? { t, v: now.value.v, q: now.value.q } : null;
   } catch (e) {
     if (e instanceof HttpError && e.status === 404) return null;
     throw e;
+  }
+}
+
+// A trend tag's points over `range`, their times as numbers counted from its start: the
+// value in force at the start, /plot's points (one interval per pixel: at most four points
+// each) and the value at the right edge (or now): interpolated, or for a held tag the last
+// value, held.
+async function loadSeries(t, range, width) {
+  const q = "tag=" + enc(t.tag) + "&start=" + range.from + "&end=" + range.to;
+  const now = nowUnit();
+  const edge = range.to < now ? range.to : now;
+  const [plot, first, last] = await Promise.all([
+    exact("plot?" + q + "&intervals=" + width + "&bad=null"),
+    valueAt(t.tag, range.from, true),
+    edge > range.from ? valueAt(t.tag, edge, t.codec === "deadband") : null,
+  ]);
+  const pts = plot.value.map((p, i) => ({ t: plot.times[i], v: p.v, q: p.q }));
+  if (first && (!pts.length || pts[0].t > range.from)) pts.unshift(first);
+  if (last && pts.length && pts[pts.length - 1].t < edge) pts.push(last);
+  return { tag: t, pts: pts.map((p) => ({ t: Number(p.t - range.from), v: p.v, q: p.q })) };
+}
+
+async function loadTrend() {
+  const n = ++state.loads;
+  const range = state.range;
+  const width = Math.max(1, Math.round($("chart").clientWidth - MARGIN.left - MARGIN.right));
+  state.loading = true;
+  try {
+    const series = await Promise.all(state.trend.map((t) => loadSeries(t, range, width)));
+    if (n !== state.loads) return;
+    state.series = series;
+    draw();
+  } finally {
+    if (n === state.loads) state.loading = false;
   }
 }
 
@@ -336,24 +438,56 @@ const TIME_STEPS = [
   DAY, 2 * DAY, 7 * DAY, 14 * DAY, 30 * DAY, 90 * DAY, 365 * DAY,
 ];
 
-// Time ticks on round local times, about one per `px` pixels of `width`.
-function timeTicks(from, to, width, px) {
-  const step = TIME_STEPS.find((s) => (to - from) / s <= width / px) || 365 * DAY;
-  // Local midnight, so day and hour ticks fall on round local times.
-  const offset = -new Date(from).getTimezoneOffset() * MINUTE;
+// Time ticks on round local times, about one per `px` pixels of `width`, each as its offset
+// from the range's start (in the directory's unit) and its label.
+function timeTicks(width, px) {
+  const { from, to } = state.range;
+  const span = Number(to - from);
+  const perMs = Number(UNITS[unit][0]) / Number(UNITS[unit][1]);
+  const fromMs = msOf(from), toMs = msOf(to);
   const out = [];
-  for (let t = Math.ceil((from + offset) / step) * step - offset; t <= to; t += step) out.push(t);
-  return { step, ticks: out };
+  if ((toMs - fromMs) / (width / px) < 1 && perMs > 1) {
+    // Below a millisecond (`us`, `ns`): steps of 1, 2, 5 × 10^k in the unit.
+    const raw = span / (width / px);
+    const p = 10 ** Math.floor(Math.log10(raw));
+    const step = BigInt(Math.max(1, [1, 2, 5, 10].map((m) => m * p).find((s) => s >= raw)));
+    const o = { second: "2-digit", fractionalSecondDigits: 3 }; // the minute is on the inputs
+    for (let t = ((from + step - 1n) / step) * step; t <= to; t += step) {
+      out.push({ off: Number(t - from), label: timeText(msOf(t), subMs(t), o) });
+    }
+    return out;
+  }
+  const step = TIME_STEPS.find((s) => (toMs - fromMs) / s <= width / px) || 365 * DAY;
+  // Local midnight, so day and hour ticks fall on round local times.
+  const offset = -new Date(fromMs).getTimezoneOffset() * MINUTE;
+  for (let t = Math.ceil((fromMs + offset) / step) * step - offset; t <= toMs; t += step) {
+    out.push({ off: (t - fromMs) * perMs, label: timeLabel(t, step, toMs - fromMs) });
+  }
+  return out;
 }
 
-function timeLabel(t, step, from, to) {
+function timeLabel(t, step, length) {
   const d = new Date(t);
   if (step >= DAY) return d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
   const o = { hour: "2-digit", minute: "2-digit" };
   if (step < MINUTE) o.second = "2-digit";
   if (step < SECOND) o.fractionalSecondDigits = 3;
-  if (to - from > DAY) Object.assign(o, { month: "2-digit", day: "2-digit" });
+  if (length > DAY) Object.assign(o, { month: "2-digit", day: "2-digit" });
   return d.toLocaleString(undefined, o);
+}
+
+// A series' value at `off` as it is drawn: its point there, else straight between the points
+// either side, or the one before held; with the quality of the stretch. Null where none is.
+function valueOn(pts, off, hold) {
+  let i = -1;
+  while (i + 1 < pts.length && pts[i + 1].t <= off) i++;
+  if (i < 0) return null;
+  const a = pts[i], b = pts[i + 1];
+  if (a.t === off || (hold && b)) return { v: isBad(a.q) ? null : a.v, q: a.q };
+  if (!b) return null;
+  const q = Math.max(a.q, b.q);
+  if (isBad(q) || a.v === null || b.v === null) return { v: null, q };
+  return { v: a.v + ((b.v - a.v) * (off - a.t)) / (b.t - a.t), q };
 }
 
 function draw() {
@@ -365,48 +499,59 @@ function draw() {
   g.scale(dpr, dpr);
   const css = getComputedStyle(document.documentElement);
   const color = (name) => css.getPropertyValue(name).trim();
+  const span = Number(state.range.to - state.range.from);
+  const several = state.series.length > 1;
+  const H0 = H - MARGIN.top - MARGIN.bottom;
+
+  // Each series scaled to its own values; the axis is the first one's.
+  const scales = state.series.map(({ pts }) => {
+    const values = pts.filter((p) => p.v !== null).map((p) => p.v);
+    let lo = values.length ? Math.min(...values) : 0;
+    let hi = values.length ? Math.max(...values) : 1;
+    if (lo === hi) {
+      const d = Math.abs(lo) * 0.05 || 1;
+      lo -= d;
+      hi += d;
+    }
+    const pad = (hi - lo) * 0.05;
+    lo -= pad;
+    hi += pad;
+    return { lo, hi, y: (v) => MARGIN.top + ((hi - v) / (hi - lo)) * H0 };
+  });
+
+  // The value axis' labels, and a left margin wide enough for them.
+  g.font = "12px system-ui, sans-serif";
+  const labels = scales.length ? ticks(scales[0].lo, scales[0].hi, Math.max(2, H0 / 50)) : [];
+  MARGIN.left = Math.max(64, ...labels.map((v) => g.measureText(String(v)).width + 12));
   const { left, right, top, bottom } = MARGIN;
   const pw = W - left - right, ph = H - top - bottom;
-  const { from, to } = state.range;
-  const pts = state.points;
-
-  const values = pts.filter((p) => p.v !== null).map((p) => p.v);
-  let lo = values.length ? Math.min(...values) : 0;
-  let hi = values.length ? Math.max(...values) : 1;
-  if (lo === hi) {
-    const d = Math.abs(lo) * 0.05 || 1;
-    lo -= d;
-    hi += d;
-  }
-  const pad = (hi - lo) * 0.05;
-  lo -= pad;
-  hi += pad;
-  const x = (t) => left + ((t - from) / (to - from)) * pw;
-  const y = (v) => top + ((hi - v) / (hi - lo)) * ph;
+  const x = (off) => left + (off / span) * pw;
 
   // Grid and labels.
-  g.font = "12px system-ui, sans-serif";
-  g.fillStyle = color("--muted");
   g.strokeStyle = color("--grid");
   g.lineWidth = 1;
-  g.textAlign = "right";
-  g.textBaseline = "middle";
-  for (const v of ticks(lo, hi, Math.max(2, ph / 50))) {
-    g.beginPath();
-    g.moveTo(left, Math.round(y(v)) + 0.5);
-    g.lineTo(left + pw, Math.round(y(v)) + 0.5);
-    g.stroke();
-    g.fillText(String(v), left - 6, y(v));
+  if (scales.length) {
+    const { y } = scales[0];
+    g.fillStyle = color(several ? "--s0" : "--muted");
+    g.textAlign = "right";
+    g.textBaseline = "middle";
+    for (const v of labels) {
+      g.beginPath();
+      g.moveTo(left, Math.round(y(v)) + 0.5);
+      g.lineTo(left + pw, Math.round(y(v)) + 0.5);
+      g.stroke();
+      g.fillText(String(v), left - 6, y(v));
+    }
   }
+  g.fillStyle = color("--muted");
   g.textAlign = "center";
   g.textBaseline = "top";
-  const tt = timeTicks(from, to, pw, 110);
-  for (const t of tt.ticks) {
+  for (const { off, label } of timeTicks(pw, 110)) {
     g.beginPath();
-    g.moveTo(Math.round(x(t)) + 0.5, top);
-    g.lineTo(Math.round(x(t)) + 0.5, top + ph);
+    g.moveTo(Math.round(x(off)) + 0.5, top);
+    g.lineTo(Math.round(x(off)) + 0.5, top + ph);
     g.stroke();
-    g.fillText(timeLabel(t, tt.step, from, to), x(t), top + ph + 6);
+    g.fillText(label, x(off), top + ph + 6);
   }
 
   g.save();
@@ -415,49 +560,57 @@ function draw() {
   g.clip();
 
   // Bad stretches: from a Bad point to the next point (or now).
+  const now = Number(nowUnit() - state.range.from);
   g.fillStyle = color("--bad");
-  g.globalAlpha = 0.18;
-  for (let i = 0; i < pts.length; i++) {
-    if (!isBad(pts[i].q)) continue;
-    const end = i + 1 < pts.length ? pts[i + 1].t : Math.min(to, Date.now());
-    const x0 = x(pts[i].t);
-    g.fillRect(x0, top, Math.max(x(end) - x0, 2), ph);
+  g.globalAlpha = several ? 0.1 : 0.18;
+  for (const { pts } of state.series) {
+    for (let i = 0; i < pts.length; i++) {
+      if (!isBad(pts[i].q)) continue;
+      const end = i + 1 < pts.length ? pts[i + 1].t : Math.min(span, now);
+      const x0 = x(pts[i].t);
+      g.fillRect(x0, top, Math.max(x(end) - x0, 2), ph);
+    }
   }
   g.globalAlpha = 1;
 
-  // Lines, as the tag is read: straight between points, or each value held (deadband).
-  // A stretch takes the worse quality of its two ends (a held one its first); none if Bad.
-  const hold = state.tag.codec === "deadband";
-  for (const kind of ["good", "uncertain"]) {
-    g.strokeStyle = color(kind === "good" ? "--line" : "--uncertain");
-    g.fillStyle = g.strokeStyle;
+  // Lines, as each tag is read: straight between points, or each value held (deadband).
+  // A stretch takes the worse quality of its two ends (a held one its first): dashed if
+  // Uncertain, none if Bad.
+  state.series.forEach(({ tag, pts }, s) => {
+    const y = scales[s].y;
+    const hold = tag.codec === "deadband";
+    g.strokeStyle = g.fillStyle = color("--s" + s);
     g.lineWidth = 1.5;
-    g.beginPath();
-    for (let i = 0; i < pts.length; i++) {
-      const a = pts[i], b = pts[i + 1];
-      const joined = (p, n) => n && !isBad(p.q) && !isBad(n.q);
-      if (!joined(a, b)) {
-        // A point joined to neither neighbour is drawn as a dot.
-        if (!isBad(a.q) && !(i > 0 && joined(pts[i - 1], a)) && severity(a.q) === kind) {
-          g.moveTo(x(a.t) + 2, y(a.v));
-          g.arc(x(a.t), y(a.v), 2, 0, 2 * Math.PI);
+    for (const kind of ["good", "uncertain"]) {
+      g.setLineDash(kind === "good" ? [] : [5, 4]);
+      g.beginPath();
+      for (let i = 0; i < pts.length; i++) {
+        const a = pts[i], b = pts[i + 1];
+        const joined = (p, n) => n && !isBad(p.q) && !isBad(n.q);
+        if (!joined(a, b)) {
+          // A point joined to neither neighbour is drawn as a dot.
+          if (!isBad(a.q) && !(i > 0 && joined(pts[i - 1], a)) && severity(a.q) === kind) {
+            g.moveTo(x(a.t) + 2, y(a.v));
+            g.arc(x(a.t), y(a.v), 2, 0, 2 * Math.PI);
+          }
+          continue;
         }
-        continue;
+        const q = hold ? a.q : Math.max(a.q, b.q);
+        if (severity(q) !== kind) continue;
+        g.moveTo(x(a.t), y(a.v));
+        if (hold) {
+          g.lineTo(x(b.t), y(a.v));
+          g.lineTo(x(b.t), y(b.v));
+        } else {
+          g.lineTo(x(b.t), y(b.v));
+        }
       }
-      const q = hold ? a.q : Math.max(a.q, b.q);
-      if (severity(q) !== kind) continue;
-      g.moveTo(x(a.t), y(a.v));
-      if (hold) {
-        g.lineTo(x(b.t), y(a.v));
-        g.lineTo(x(b.t), y(b.v));
-      } else {
-        g.lineTo(x(b.t), y(b.v));
-      }
+      g.stroke();
     }
-    g.stroke();
-  }
+    g.setLineDash([]);
+  });
 
-  if (!pts.length) {
+  if (!state.series.some(({ pts }) => pts.length)) {
     g.fillStyle = color("--muted");
     g.textAlign = "center";
     g.textBaseline = "middle";
@@ -466,15 +619,49 @@ function draw() {
 
   // The stretch being dragged across.
   if (state.drag && state.drag.x1 !== undefined) {
-    g.fillStyle = color("--line");
+    g.fillStyle = color("--s0");
     g.globalAlpha = 0.15;
     const a = Math.min(state.drag.x0, state.drag.x1), b = Math.max(state.drag.x0, state.drag.x1);
     g.fillRect(a, top, b - a, ph);
+    g.globalAlpha = 1;
+  }
+
+  // The time under the cursor, and each tag's value there.
+  const readout = $("readout");
+  readout.replaceChildren();
+  if (state.hover !== null && !state.drag) {
+    const off = Math.round(((state.hover - left) / pw) * span);
+    g.strokeStyle = color("--muted");
+    g.beginPath();
+    g.moveTo(Math.round(x(off)) + 0.5, top);
+    g.lineTo(Math.round(x(off)) + 0.5, top + ph);
+    g.stroke();
+    readout.append(el("span", fullTime(state.range.from + BigInt(off)), "time"));
+    state.series.forEach(({ tag: t, pts }, s) => {
+      const at = valueOn(pts, off, t.codec === "deadband");
+      const item = el("span", undefined, "key");
+      if (several) item.append(el("i", undefined, "s" + s), t.tag + ": ");
+      if (!at) {
+        item.append("no value");
+      } else {
+        const sev = severity(at.q);
+        const value = at.v === null ? "no value" : +at.v.toPrecision(12) + (t.unit ? " " + t.unit : "");
+        item.append(el("span", value, "value " + sev), " ", el("span", qualityText(at.q), sev));
+        if (at.v !== null) {
+          g.fillStyle = color("--s" + s);
+          g.beginPath();
+          g.arc(x(off), scales[s].y(at.v), 3.5, 0, 2 * Math.PI);
+          g.fill();
+        }
+      }
+      readout.append(item);
+    });
   }
   g.restore();
 }
 
-// Drag to zoom: the stretch dragged across becomes the range.
+// Drag to zoom: the stretch dragged across becomes the range. Hovering (or a tap) shows the
+// values under the cursor.
 const chart = $("chart");
 const chartX = (e) => {
   const r = chart.getBoundingClientRect();
@@ -486,22 +673,33 @@ chart.onpointerdown = (e) => {
   state.drag = { x0: chartX(e) };
 };
 chart.onpointermove = (e) => {
-  if (!state.drag) return;
-  state.drag.x1 = chartX(e);
+  if (!state.tag) return;
+  if (state.drag) state.drag.x1 = chartX(e);
+  else if (e.pointerType === "mouse") state.hover = chartX(e);
+  else return;
+  draw();
+};
+chart.onpointerleave = (e) => {
+  if (e.pointerType !== "mouse" || state.drag || state.hover === null) return;
+  state.hover = null;
   draw();
 };
 chart.onpointerup = chart.onpointercancel = (e) => {
   const d = state.drag;
   state.drag = null;
-  if (!d || d.x1 === undefined || Math.abs(d.x1 - d.x0) < 5 || e.type === "pointercancel") {
+  if (!d) return;
+  if (d.x1 === undefined || Math.abs(d.x1 - d.x0) < 5 || e.type === "pointercancel") {
+    if (e.type === "pointerup") state.hover = chartX(e); // a tap shows the values there
     draw();
     return;
   }
   const pw = chart.clientWidth - MARGIN.left - MARGIN.right;
   const { from, to } = state.range;
-  const t = (px) => from + ((px - MARGIN.left) / pw) * (to - from);
-  const a = t(Math.min(d.x0, d.x1)), b = t(Math.max(d.x0, d.x1));
-  setRange(Math.floor(a), Math.ceil(b));
+  const span = Number(to - from);
+  const t = (px) => from + BigInt(Math.round(((px - MARGIN.left) / pw) * span));
+  let a = t(Math.min(d.x0, d.x1)), b = t(Math.max(d.x0, d.x1));
+  if (b <= a) b = a + 1n; // the narrowest range: one step of the unit
+  setRange({ from: a, to: b, live: null });
 };
 
 let resizeTimer;
@@ -514,35 +712,29 @@ window.onresize = () => {
 
 const PAGE = 200;
 
-// A page of /recorded: the points, each with its time `t` as the exact whole number the server
-// sent (a JavaScript number keeps only 53 bits, too few for nanoseconds), and `next`, exact too.
-// With `bad`, a Bad point's value as `bad=` says: `null`, or `stored` (what an import reads).
+// A page of /recorded: the points, each with its exact time `t`, and `next`, exact too. With
+// `bad`, a Bad point's value as `bad=` says: `null`, or `stored` (what an import reads).
 async function recordedPage(start, limit, bad) {
-  const { to } = state.range;
-  const q = "tag=" + enc(state.tag.tag) + "&start=" + start + "&end=" + toUnit(to);
-  const text = await (await api("recorded?" + q + "&limit=" + limit + "&bad=" + bad)).text();
-  const page = JSON.parse(text);
-  const times = text.match(/"t":-?\d+/g) || [];
-  page.points.forEach((p, i) => (p.t = times[i].slice(4)));
-  const next = text.match(/"next":(-?\d+)/);
-  page.next = next ? next[1] : null;
-  return page;
+  const q = "tag=" + enc(state.tag.tag) + "&start=" + start + "&end=" + state.range.to;
+  const page = await exact("recorded?" + q + "&limit=" + limit + "&bad=" + bad);
+  page.value.points.forEach((p, i) => (p.t = page.times[i]));
+  return { points: page.value.points, next: page.next };
 }
 
 async function loadRecorded(first) {
   const tag = state.tag.tag;
-  const range = state.range;
+  const shown = state.shown;
   const body = $("recorded").tBodies[0];
-  const start = first ? toUnit(range.from) : state.next;
+  const start = first ? state.range.from : state.next;
   const page = await recordedPage(start, PAGE, "null");
-  if (state.tag.tag !== tag || state.range !== range) return;
+  if (state.tag.tag !== tag || state.shown !== shown) return;
   if (first) body.replaceChildren();
   for (const p of page.points) {
     const s = severity(p.q);
     const tr = el("tr", undefined, s === "good" ? "" : s);
     tr.append(
-      el("td", timeText(toMs(p.t))),
-      el("td", p.t, "num"),
+      el("td", fullTime(p.t)),
+      el("td", p.t.toString(), "num"),
       el("td", p.v === null ? "" : String(p.v), "num"),
       el("td", qualityText(p.q)),
     );
@@ -561,13 +753,13 @@ async function loadRecorded(first) {
 
 $("more").onclick = () => loadRecorded(false).catch(fail);
 
-// The whole range as CSV, as `vajradb-cli export` writes it (so `vajradb-cli import` reads it
-// back): tag, t in the directory's unit, value, quality.
+// The selected tag's whole range as CSV, as `vajradb-cli export` writes it (so
+// `vajradb-cli import` reads it back): tag, t in the directory's unit, value, quality.
 $("csv").onclick = async () => {
   const tag = state.tag.tag;
   const quoted = /[",\r\n]/.test(tag) ? '"' + tag.replace(/"/g, '""') + '"' : tag;
   const lines = ["tag,t_" + unit + ",value,quality\n"];
-  let start = toUnit(state.range.from);
+  let start = state.range.from;
   $("csv").disabled = true;
   try {
     while (start !== null) {
