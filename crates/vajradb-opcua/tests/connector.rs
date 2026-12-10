@@ -2,8 +2,9 @@
 //! does not have), a `vajradb-server` and the connector,
 //! changes values (Good, Uncertain, Bad, and some that are not numbers) and checks the server
 //! stored them under the right tags with their quality, then restarts the OPC UA server and
-//! checks the connector subscribes again. Also checks that a node refused at first is taken
-//! once the running server gains it, and that a stopped connector exits 0 and keeps what it took.
+//! checks the connector subscribes again and its health tags say so. Also checks that a node
+//! refused at first is taken once the running server gains it, and that a stopped connector
+//! exits 0 and keeps what it took.
 //!
 //! The server binary must be built: `cargo test` at the workspace root builds it; alone, run
 //! `cargo build -p vajradb-server` first.
@@ -443,15 +444,15 @@ impl Setup {
 
     /// Starts the connector and waits until it has subscribed to every node.
     fn connector(&self, batch_ms: &str) -> Process {
-        self.connector_saying(batch_ms, "subscribed to 5 of 5 nodes")
+        self.connector_saying(batch_ms, "subscribed to 5 of 5 nodes", &[])
     }
 
-    /// Starts the connector and waits until it prints `first`.
-    fn connector_saying(&self, batch_ms: &str, first: &str) -> Process {
+    /// Starts the connector with `extra` options and waits until it prints `first`.
+    fn connector_saying(&self, batch_ms: &str, first: &str, extra: &[&str]) -> Process {
         let endpoint = format!("opc.tcp://127.0.0.1:{}/", self.ua_port);
         let server = format!("http://{}", self.addr);
         let token = self.dir.join("token");
-        let args = [
+        let mut args = vec![
             "--token-file",
             token.to_str().unwrap(),
             "--endpoint",
@@ -469,6 +470,7 @@ impl Setup {
             "--batch-ms",
             batch_ms,
         ];
+        args.extend(extra);
         let (p, line) = start(&binaries().0, &args);
         assert_eq!(line, first);
         p
@@ -485,12 +487,37 @@ impl Setup {
             std::thread::sleep(Duration::from_millis(100));
         }
     }
+
+    /// Waits until `tag` has a point from `t0` on that `want` holds for, at most 30 seconds,
+    /// and returns the points up to it.
+    fn until(
+        &self,
+        tag: &str,
+        t0: i64,
+        want: impl Fn(&(i64, f64, u32)) -> bool,
+    ) -> Vec<(i64, f64, u32)> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let got = recorded(&self.addr, tag, t0);
+            if let Some(i) = got.iter().position(&want) {
+                return got[..=i].to_vec();
+            }
+            assert!(Instant::now() < deadline, "{tag}: got {got:?}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
 }
 
 #[test]
 fn readings_are_stored_under_their_tags_with_their_quality() {
     let (s, ua, _server) = Setup::new("store", None);
-    let _connector = s.connector("100");
+    let start = now_ms();
+    let health = ["--name", "opcua-health", "--health-ms", "200"];
+    let _connector = s.connector_saying("100", "subscribed to 5 of 5 nodes", &health);
+    // The server's token is an admin's, so the connector defines its health tags itself.
+    let h = |tag: &str| format!("_vajradb/connector/opcua-health/{tag}");
+    let connected = h("endpoint/connected");
+    s.until(&connected, start, |p| p.1 == 1.0 && p.2 == GOOD);
     // After the variables' first values, so these are the only points in the 10 minutes from
     // T0; a second apart and increasing, as the test server samples by source time.
     let t0 = now_ms() + 60_000;
@@ -534,11 +561,21 @@ fn readings_are_stored_under_their_tags_with_their_quality() {
     // The tag not in the catalog was skipped, not created.
     let (status, _) = http(&s.addr, "GET", "/snapshot?tag=plant%2Funknown", "");
     assert_eq!(status, 404);
+    // The health tags count the numbers received (the first values and the changes above), those
+    // sent, the strings unreadable and the tag not in the catalog skipped.
+    let received = s.until(&h("readings/received"), start, |p| p.1 >= 12.0);
+    let received = received.last().unwrap().1;
+    s.until(&h("readings/sent"), start, |p| p.1 >= 11.0);
+    s.until(&h("readings/unreadable"), start, |p| p.1 >= 2.0);
+    s.until(&h("readings/skipped"), start, |p| p.1 >= 1.0);
 
     // The OPC UA server goes away and comes back (a new server, on the same port): the
-    // connector reconnects and subscribes again.
+    // connector says it is not connected, with a Bad code, then reconnects and subscribes
+    // again.
     drop(ua);
-    std::thread::sleep(Duration::from_secs(2));
+    let bad = |q: u32| StatusCode::from(q).is_bad();
+    let down = s.until(&connected, start, |p| p.1 == 0.0 && bad(p.2));
+    let down_at = down.last().unwrap().0;
     let ua = UaServer::start(s.ua_port, &s.pki);
     let deadline = Instant::now() + Duration::from_secs(60);
     let mut i = 10;
@@ -562,6 +599,8 @@ fn readings_are_stored_under_their_tags_with_their_quality() {
             .all(|&(_, v, q)| q == GOOD && (v == 30.0 || v == 31.0)),
         "{got:?}"
     );
+    s.until(&connected, down_at + 1, |p| p.1 == 1.0 && p.2 == GOOD);
+    s.until(&h("readings/received"), down_at, |p| p.1 > received);
 
     drop(_connector);
     drop(_server);
@@ -603,7 +642,7 @@ fn refused_nodes_are_asked_for_again() {
     let later = format!("ns={};s=Later", ua.ns);
     let list = std::fs::read_to_string(&s.nodes).unwrap() + &format!("{later}\tplant/later\n");
     std::fs::write(&s.nodes, list).unwrap();
-    let _connector = s.connector_saying("100", "subscribed to 5 of 6 nodes");
+    let _connector = s.connector_saying("100", "subscribed to 5 of 6 nodes", &[]);
     assert_eq!(ua.items().get(&later), None);
 
     // The server gains the node while both run (a new PLC program, say): the connector asks
@@ -637,7 +676,7 @@ fn a_reconnect_asks_for_refused_nodes_at_once() {
     let list = std::fs::read_to_string(&s.nodes).unwrap()
         + &format!("ns={};s=Later\tplant/later\n", ua.ns);
     std::fs::write(&s.nodes, list).unwrap();
-    let _connector = s.connector_saying("100", "subscribed to 5 of 6 nodes");
+    let _connector = s.connector_saying("100", "subscribed to 5 of 6 nodes", &[]);
     // Refused at once and after 5 seconds: the next try is 10 seconds later, 15 from the start.
     std::thread::sleep(Duration::from_secs(6));
 
@@ -666,7 +705,7 @@ fn a_reconnect_while_a_sync_is_due_leaves_one_item_per_node() {
     let later = format!("ns={};s=Later", ua.ns);
     let list = std::fs::read_to_string(&s.nodes).unwrap() + &format!("{later}\tplant/later\n");
     std::fs::write(&s.nodes, list).unwrap();
-    let _connector = s.connector_saying("100", "subscribed to 5 of 6 nodes");
+    let _connector = s.connector_saying("100", "subscribed to 5 of 6 nodes", &[]);
 
     // The OPC UA server goes away for longer than the 5 seconds to the next sync, so that sync
     // is due when the connection comes back, as the client stack recreates the subscription on
@@ -709,7 +748,7 @@ fn sighup_rereads_the_node_list() {
         std::fs::write(&s.nodes, lines.collect::<String>()).unwrap();
     };
     list(&["Temp", "Count", "Name", "Unknown"]);
-    let connector = s.connector_saying("100", "subscribed to 4 of 4 nodes");
+    let connector = s.connector_saying("100", "subscribed to 4 of 4 nodes", &[]);
     let t0 = now_ms() + 60_000;
     let t = |i: i64| t0 + i * 1000;
     ua.set("Temp", Some(1.0.into()), StatusCode::Good, t(1));
