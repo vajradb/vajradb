@@ -163,6 +163,34 @@ vajradb-cli bench my-tag.csv  # error bounds from 0.1% to 5% of the series' valu
 
 It also checks that every codec stays within its bound on every reading and that lossless storage gives back every value bit for bit, and fails if not.
 
+## suggest
+
+Suggests a `dev` and `step` for each tag from its own readings: it estimates the noise floor, the standard deviation of the noise, robustly from the readings' second differences, proposes `dev` at three times it rounded up to 1, 2 or 5 times a power of ten (`swinging_door`, with the default step), and prints `bench`'s table at that bound (see [Tags and compression](tags.md#the-error-bound)):
+
+```sh
+vajradb-cli suggest TI-101.csv TI-102.csv              # CSV series, as bench reads them
+vajradb-cli suggest --server http://historian:8650 --out suggested.jsonl
+```
+
+```
+TI-101: 20000 readings, noise 0.0994: swinging_door dev 0.5 step 0.1
+       dev      step      door    B/pt       pla    B/pt  deadband    B/pt  parquet
+  lossless         -     20000   2.567                                        8.850
+    0.5000       0.1       582   0.186       154   0.156       780   0.184    0.196
+```
+
+Each file is a tag, named after the file as `import` names it. Without files it reads from a server: `--tag TAG`, or every lossless tag in its catalog (a compressed tag's readings have lost their noise already, so import a stretch of a tag losslessly first), `--points` readings of each (default 100,000) from `--start` on (a whole number in the server's time unit; default the first reading). Bad readings are left out; the readings should be evenly spaced in time. A series with no noise to measure (a step tag, or values quantised more coarsely than their noise) is suggested lossless.
+
+`--out FILE` writes the suggestions as a `PUT /tags` body per line, to review, edit and load, for example with:
+
+```sh
+while read -r line; do
+  curl -X PUT http://historian:8650/tags -H 'Content-Type: application/json' -d "$line"
+done < suggested.jsonl
+```
+
+A line sets the tag's codec, `dev` and `step`, and `max_gap` to 0: edit it first for a tag with a maximum gap. Readings already stored keep their settings; new settings apply from the next seal.
+
 ## token
 
 Makes an API token for a server that requires them:

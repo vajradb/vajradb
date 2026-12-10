@@ -425,9 +425,73 @@ pub fn synthetic(n: usize, noise: f64) -> Vec<Point> {
         .collect()
 }
 
+/// The noise floor of `points`: the standard deviation of their noise, estimated from second
+/// differences (`v[i+1] - 2 v[i] + v[i-1]`, which cancel a trend that is near straight over
+/// three samples) robustly, by their median absolute value, so steps and spikes barely move it.
+/// Scaled so that for Gaussian white noise of standard deviation σ it gives σ (a second
+/// difference of white noise has variance 6σ²). Assumes even sampling; 0 for fewer than three
+/// finite values, or when most second differences are 0 (a step or coarsely quantised
+/// signal). Never panics.
+pub fn noise(points: &[Point]) -> f64 {
+    let mut d: Vec<f64> = (points.windows(3))
+        .map(|w| (w[2].1 - 2.0 * w[1].1 + w[0].1).abs())
+        .filter(|d| d.is_finite())
+        .collect();
+    if d.is_empty() {
+        return 0.0;
+    }
+    let mid = d.len() / 2;
+    let median = *d.select_nth_unstable_by(mid, f64::total_cmp).1;
+    // 1.4826: the median absolute value of a standard normal is 1 / 1.4826.
+    median * 1.4826 / 6f64.sqrt()
+}
+
+/// An error bound for a signal with noise of standard deviation `noise` (see [`noise`]): three
+/// times it, rounded up to 1, 2 or 5 times a power of ten, so the codec does not store the
+/// noise and the bound reads easily. 0 for no noise (`noise` 0 or not finite).
+pub fn suggest_dev(noise: f64) -> f64 {
+    if !(noise.is_finite() && noise > 0.0) {
+        return 0.0;
+    }
+    let x = 3.0 * noise;
+    let p = 10f64.powi(x.log10().floor() as i32);
+    // ponytail: 1e-9 slack keeps 3σ that is already round from going up a notch.
+    [1.0, 2.0, 5.0, 10.0]
+        .into_iter()
+        .map(|m| m * p)
+        .find(|&v| v >= x * (1.0 - 1e-9))
+        .unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The noise floor of the synthetic signal, whose noise is uniform over `noise` wide
+    /// (standard deviation `noise / √12`), comes out within 15%; its sine alone reads as
+    /// almost none; the suggested bound is 3σ rounded up to 1, 2 or 5.
+    #[test]
+    fn noise_floor_of_the_synthetic_signal() {
+        for width in [0.05, 0.2, 1.0, 4.0] {
+            let sigma = width / 12f64.sqrt();
+            let got = noise(&synthetic(100_000, width));
+            // The scaling is for Gaussian noise; this uniform noise reads about 11% high.
+            assert!(
+                (got / sigma - 1.0).abs() < 0.15,
+                "{width}: {got} vs {sigma}"
+            );
+            let dev = suggest_dev(got);
+            assert!(dev >= 3.0 * got && dev < 7.5 * got, "{width}: {dev}");
+        }
+        assert!(noise(&synthetic(100_000, 0.0)) < 1e-4);
+        assert_eq!(noise(&[(0, 1.0), (1, 2.0)]), 0.0);
+        let steps: Vec<Point> = (0..100).map(|i| (i, (i / 10) as f64)).collect();
+        assert_eq!(noise(&steps), 0.0, "a step signal: no noise");
+        assert_eq!(suggest_dev(0.0), 0.0);
+        assert_eq!(suggest_dev(0.1), 0.5);
+        assert_eq!(suggest_dev(1.0 / 3.0), 1.0);
+        assert_eq!(suggest_dev(0.05), 0.2);
+    }
 
     /// Every stored value is a whole multiple of `step`.
     fn on_grid(kept: &[Point], step: f64) -> bool {

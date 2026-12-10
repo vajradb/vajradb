@@ -35,37 +35,36 @@ pub fn run(path: Option<&str>) -> Result<()> {
             (data, devs.to_vec())
         }
     };
-    let n = data.len() as f64;
-    // Bytes per input point for `kept` in Vortex, after checking every input is within `dev`.
-    let bpp = |kept: &[Point], dev: f64, step: f64, read: fn(&[Point], i64) -> f64| {
-        for &(t, v) in &data {
-            let err = (read(kept, t) - v).abs();
-            if err > dev * (1.0 + 1e-9) {
-                return Err(format!("error {err} > {dev} at t={t}").into());
-            }
-        }
-        Result::Ok(write_vortex(&to_batch(kept, step))?.len() as f64 / n)
-    };
+    println!("{HEADER}");
+    println!("{}", lossless(&data)?);
+    for dev in devs {
+        println!("{}", row(&data, dev, default_step(dev))?);
+    }
+    println!("{FOOTER}");
+    Ok(())
+}
 
-    println!(
-        "{:>10}  {:>8}  {:>8}  {:>6}  {:>8}  {:>6}  {:>8}  {:>6}  {:>7}",
-        "dev", "step", "door", "B/pt", "pla", "B/pt", "deadband", "B/pt", "parquet"
-    );
-    // Lossless: step 0 must give back every value bit for bit.
-    let lossless = write_vortex(&to_batch(&data, 0.0))?;
+/// The table's header line.
+pub const HEADER: &str =
+    "       dev      step      door    B/pt       pla    B/pt  deadband    B/pt  parquet";
+/// What the table's columns mean, after it.
+pub const FOOTER: &str =
+    "\nB/pt: Vortex bytes per input point; parquet: Parquet bytes per input point for door";
+
+/// The table's row for `data` stored lossless; an error unless it reads back bit for bit.
+pub fn lossless(data: &[Point]) -> Result<String> {
+    let n = data.len() as f64;
+    let lossless = write_vortex(&to_batch(data, 0.0))?;
     let back = from_batch(&read_vortex(lossless.clone())?, 0.0)?;
     let exact = back.len() == data.len()
         && back
             .iter()
-            .zip(&data)
+            .zip(data)
             .all(|(b, d)| b.0 == d.0 && b.1.to_bits() == d.1.to_bits());
     if !exact {
         return Err("lossless round trip changed a value".into());
     }
-    let parquet = |kept: &[Point], step| -> Result<f64> {
-        Ok(write_parquet(&to_batch(kept, step))?.len() as f64 / n)
-    };
-    println!(
+    Ok(format!(
         "{:>10}  {:>8}  {:>8}  {:>6.3}  {:>8}  {:>6}  {:>8}  {:>6}  {:>7.3}",
         "lossless",
         "-",
@@ -75,27 +74,36 @@ pub fn run(path: Option<&str>) -> Result<()> {
         "",
         "",
         "",
-        parquet(&data, 0.0)?
-    );
-    for dev in devs {
-        let step = default_step(dev);
-        let door = swinging_door(&data, dev, step);
-        let line = pla(&data, dev, step);
-        let band = deadband(&data, dev, step);
-        println!(
-            "{:>10}  {step:>8}  {:>8}  {:>6.3}  {:>8}  {:>6.3}  {:>8}  {:>6.3}  {:>7.3}",
-            format!("{dev:.4}"),
-            door.len(),
-            bpp(&door, dev, step, interpolate)?,
-            line.len(),
-            bpp(&line, dev, step, interpolate)?,
-            band.len(),
-            bpp(&band, dev, step, hold)?,
-            parquet(&door, step)?,
-        );
-    }
-    println!(
-        "\nB/pt: Vortex bytes per input point; parquet: Parquet bytes per input point for door"
-    );
-    Ok(())
+        write_parquet(&to_batch(data, 0.0))?.len() as f64 / n
+    ))
+}
+
+/// The table's row for `data` at `dev` and `step`: each codec's points kept and bytes per
+/// input point; an error if a codec misses an input by more than `dev`.
+pub fn row(data: &[Point], dev: f64, step: f64) -> Result<String> {
+    let n = data.len() as f64;
+    // Bytes per input point for `kept` in Vortex, after checking every input is within `dev`.
+    let bpp = |kept: &[Point], read: fn(&[Point], i64) -> f64| {
+        for &(t, v) in data {
+            let err = (read(kept, t) - v).abs();
+            if err > dev * (1.0 + 1e-9) {
+                return Err(format!("error {err} > {dev} at t={t}").into());
+            }
+        }
+        Result::Ok(write_vortex(&to_batch(kept, step))?.len() as f64 / n)
+    };
+    let door = swinging_door(data, dev, step);
+    let line = pla(data, dev, step);
+    let band = deadband(data, dev, step);
+    Ok(format!(
+        "{:>10}  {step:>8}  {:>8}  {:>6.3}  {:>8}  {:>6.3}  {:>8}  {:>6.3}  {:>7.3}",
+        format!("{dev:.4}"),
+        door.len(),
+        bpp(&door, interpolate)?,
+        line.len(),
+        bpp(&line, interpolate)?,
+        band.len(),
+        bpp(&band, hold)?,
+        write_parquet(&to_batch(&door, step))?.len() as f64 / n,
+    ))
 }

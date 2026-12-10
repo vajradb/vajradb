@@ -1799,3 +1799,44 @@ fn import_refuses_times_ahead_of_the_clock() {
     server.stop();
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// `suggest` reads a noisy series from a CSV file and from a server's lossless tag, and
+/// proposes the same bound for both, from the noise: the synthetic signal's, uniform 0.2 wide
+/// (σ about 0.058), gives 3σ rounded up, 0.2, with `bench`'s row at it; its lines load back
+/// through `PUT /tags`. A lossy tag is refused.
+#[test]
+fn suggest_proposes_a_bound_from_the_noise() {
+    let dir = temp_dir("suggest");
+    let points = vajradb::codec::synthetic(5000, 0.2);
+    let file = csv(&dir, "TI-9.csv", &points);
+    let text = ok(&["suggest", &file]);
+    assert!(text.contains("TI-9: 5000 readings"), "{text}");
+    assert!(text.contains("swinging_door dev 0.2 step 0.01"), "{text}");
+    assert!(text.contains("    0.2000      0.01  "), "{text}");
+
+    let server = Server::start(&dir.join("data"));
+    let url = server.url();
+    ok(&["import", "--server", &url, "--codec", "lossless", &file]);
+    server.send(
+        "PUT",
+        "/tags",
+        r#"{"tag": "lossy", "codec": "swinging_door", "dev": 1}"#,
+    );
+    let out = dir.join("suggested.jsonl");
+    let text = ok(&["suggest", "--server", &url, "--out", out.to_str().unwrap()]);
+    assert!(
+        text.contains("TI-9: 5000 readings") && !text.contains("lossy:"),
+        "{text}"
+    );
+    let lines = std::fs::read_to_string(&out).unwrap();
+    let line: Value = serde_json::from_str(lines.trim()).unwrap();
+    assert_eq!(
+        line,
+        json!({"tag": "TI-9", "codec": "swinging_door", "dev": 0.2, "step": 0.01, "max_gap": 0})
+    );
+    server.send("PUT", "/tags", lines.trim());
+    let (success, text) = cli(&["suggest", "--server", &url, "--tag", "lossy"]);
+    assert!(!success && text.contains("lossless"), "{text}");
+    server.stop();
+    std::fs::remove_dir_all(&dir).unwrap();
+}

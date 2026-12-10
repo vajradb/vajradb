@@ -20,10 +20,10 @@ use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use serde::{Deserialize, Serialize};
 use vajradb::archive::Archive;
 use vajradb::catalog::{Catalog, Codec, Settings, Unit, check_tag};
-use vajradb::codec::{Point, default_step};
-use vajradb::file::{CSV_EXPECTED, Format, ParquetWriter, Result};
+use vajradb::codec::{Point, default_step, noise, suggest_dev};
+use vajradb::file::{CSV_EXPECTED, Format, ParquetWriter, Result, points_from_csv};
 use vajradb::query::Series;
-use vajradb::snapshot::{Quality, Snapshot};
+use vajradb::snapshot::{Quality, Snapshot, is_bad};
 
 mod bench;
 mod http;
@@ -45,6 +45,10 @@ const USAGE: &str = "usage:
   vajradb-cli purge --dir DIR [--format vortex|parquet]
   vajradb-cli inspect FILE
   vajradb-cli bench [FILE]
+  vajradb-cli suggest [--server URL [--tag TAG] [--start T]] [--points N] [--out FILE] [FILE...]
+                     (a dev and step for each tag from its noise: each CSV FILE as bench
+                     reads it, else the server's lossless tags; --out writes them as
+                     PUT /tags lines)
   vajradb-cli token --role read|write|admin [--name NAME] OUT
   vajradb-cli mcp [--server URL]   (MCP on stdin and stdout, relayed to the server's /mcp)
 
@@ -74,7 +78,11 @@ const USAGE: &str = "usage:
             off, for a deliberate import of future times: give the server --max-ahead 0 too)
   OUT       export: ends in .csv or .parquet; token: the new file the token goes in
   --role    what the token may do: read, write (readings) or admin (tags too)
-  --name    who or what the token is for, kept in the tokens file";
+  --name    who or what the token is for, kept in the tokens file
+  --start   suggest: read the server's readings from this time on, a whole number in its unit
+            (default: the first)
+  --points  suggest: readings to read per tag from the server (default 100000)
+  --out     suggest: the file to write the suggestions to, a PUT /tags JSON body per line";
 
 /// The key of the metadata on an exported Parquet file's `t` column naming the unit of the
 /// data directory it was exported from (`s`, `ms`, `us` or `ns`); a new directory an import of
@@ -144,6 +152,18 @@ fn main() -> ExitCode {
             [file] => bench::run(Some(file)),
             _ => Err(format!("bench takes at most one file\n{USAGE}").into()),
         }),
+        "suggest" => run(
+            &[
+                "--server",
+                "--tag",
+                "--start",
+                "--points",
+                "--out",
+                "--ca",
+                "--token-file",
+            ],
+            suggest,
+        ),
         "-h" | "--help" | "help" => {
             println!("{USAGE}");
             return ExitCode::SUCCESS;
@@ -1077,6 +1097,89 @@ fn token(a: Args) -> Result<()> {
     std::io::Write::write_all(&mut file, format!("{token}\n").as_bytes())?;
     file.sync_all()?;
     println!("{}", format!("{hash} {role} {name}").trim_end());
+    Ok(())
+}
+
+/// Suggests a `dev` and `step` for each tag from its noise floor ([`noise`], [`suggest_dev`]),
+/// printing `bench`'s table at them; with `--out`, writes them to a file, a `PUT /tags` body
+/// per line. The tags: each CSV file given (named after it, as `import` names them), else
+/// the server's `--tag`, or every lossless tag in its catalog (a lossy tag's readings are
+/// already compressed, their noise gone), read from `--start` on, `--points` of them. Bad
+/// readings are left out. A tag with no noise found is suggested lossless.
+fn suggest(a: Args) -> Result<()> {
+    let mut series: Vec<(String, Vec<Point>)> = Vec::new();
+    if a.files.is_empty() {
+        let server = a.server()?;
+        let all: Vec<TagSettings> = serde_json::from_slice(&server.send("GET", "/tags", b"")?)?;
+        let tags: Vec<String> = match a.get("--tag") {
+            Some(tag) => match all.iter().find(|s| s.tag == tag) {
+                Some(s) if s.codec == Codec::Lossless.name() => vec![tag.to_string()],
+                Some(s) => {
+                    return Err(format!("{tag} is {}: suggest reads lossless tags", s.codec).into());
+                }
+                None => return Err(format!("no tag {tag:?}").into()),
+            },
+            None => (all.into_iter())
+                .filter(|s| s.codec == Codec::Lossless.name())
+                .map(|s| s.tag)
+                .collect(),
+        };
+        let (start, points) = (a.num("--start", i64::MIN)?, a.num("--points", 100_000)?);
+        for tag in tags {
+            let (page, _) = Source::server_page(&server, &tag, start, points.max(3))?;
+            let page = page.into_iter().filter(|p| !is_bad(p.1)).map(|p| p.0);
+            series.push((tag, page.collect()));
+        }
+    } else {
+        if a.get("--server").is_some() || a.get("--tag").is_some() {
+            return Err("suggest reads files or a server, not both".into());
+        }
+        for file in &a.files {
+            let text = fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
+            let (points, quality) = points_from_csv(&text).map_err(|e| format!("{file}: {e}"))?;
+            let tag = Path::new(file).file_stem().unwrap_or_default();
+            let good = points.into_iter().zip(quality).filter(|p| !is_bad(p.1));
+            series.push((tag.to_string_lossy().into(), good.map(|p| p.0).collect()));
+        }
+    }
+    let mut lines = String::new();
+    for (tag, points) in &series {
+        let floor = noise(points);
+        let dev = suggest_dev(floor);
+        let (codec, step) = match dev > 0.0 {
+            true => (Codec::SwingingDoor, default_step(dev)),
+            false => (Codec::Lossless, 0.0),
+        };
+        println!(
+            "{tag}: {} readings, noise {floor:.4}: {} dev {dev} step {step}",
+            points.len(),
+            codec.name()
+        );
+        if points.is_empty() {
+            continue;
+        }
+        println!("{}", bench::HEADER);
+        println!("{}", bench::lossless(points)?);
+        if dev > 0.0 {
+            println!("{}", bench::row(points, dev, step)?);
+        }
+        println!();
+        let body = TagSettings {
+            tag: tag.clone(),
+            codec: codec.name().to_string(),
+            dev,
+            step,
+            max_gap: 0,
+        };
+        lines += &(serde_json::to_string(&body)? + "\n");
+    }
+    if let Some(out) = a.get("--out") {
+        fs::write(out, lines).map_err(|e| format!("{out}: {e}"))?;
+        println!(
+            "{out}: {} tags",
+            series.iter().filter(|s| !s.1.is_empty()).count()
+        );
+    }
     Ok(())
 }
 
