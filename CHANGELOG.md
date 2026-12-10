@@ -4,6 +4,10 @@ Every notable change to VajraDB is listed here. The format follows [Keep a Chang
 
 ## [Unreleased]
 
+## [0.3.0-rc.1] - 2026-12-10
+
+A release candidate for 0.3.0, and the first run of the release workflow that publishes the Python client to PyPI.
+
 ### Added
 
 - **A Python client**, `pip install vajradb`: the historian queries (several tags per call, `recorded` without the 1,000,000-value bound) and SQL over Flight SQL as Arrow tables (to pandas or Polars), times as timestamps in the directory's unit; writing readings from lists of dicts or tables, defining tags; tokens and TLS. Released with the server, the same version (docs/user/python.md).
@@ -126,7 +130,8 @@ The first release. Linux x86_64 and aarch64.
 - **Releases**: binaries for Linux x86_64 and aarch64 with SHA-256 checksums, and a container image of the server, `ghcr.io/vajradb/vajradb`.
 - **Docs**: a user guide and the design and compression notes, at <https://vajradb.github.io/vajradb/>.
 
-[Unreleased]: https://github.com/vajradb/vajradb/compare/v0.2.0...main
+[Unreleased]: https://github.com/vajradb/vajradb/compare/v0.3.0-rc.1...main
+[0.3.0-rc.1]: https://github.com/vajradb/vajradb/compare/v0.2.0...v0.3.0-rc.1
 [0.2.0]: https://github.com/vajradb/vajradb/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/vajradb/vajradb/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/vajradb/vajradb/compare/v0.1.0...v0.1.1

@@ -6,7 +6,7 @@ build-backend = "hatchling.build"
 name = "vajradb"
 # The workspace version (the root Cargo.toml), set with it at each release: a tag publishes
 # both, and tests/test_client.py checks the two agree.
-version = "0.2.0"
+version = "0.3.0-rc.1"
 description = "Python client for VajraDB, the time-series historian: queries and SQL as Arrow tables, writes and tag definitions"
 readme = "README.md"
 license = "Apache-2.0"

@@ -67,7 +67,12 @@ def test_version_is_the_workspace_version():
     workspace = re.search(r'\[workspace\.package\]\s*version = "([^"]+)"', cargo)[1]
     pyproject = (ROOT / "python" / "pyproject.toml").read_text()
     assert re.search(r'^version = "([^"]+)"', pyproject, re.M)[1] == workspace
-    assert vajradb.__version__ == workspace
+    # Python spells a pre-release its own way (PEP 440): a built wheel of 0.3.0-rc.1 is
+    # 0.3.0rc1, an editable install keeps it as written; compare both normalised.
+    def pep440(v):
+        return re.sub(r"-?(?:(a)lpha|(b)eta|(rc))\.?(\d+)$", r"\1\2\3\4", v)
+
+    assert pep440(vajradb.__version__) == pep440(workspace)
 
 
 def test_catalog(client):
