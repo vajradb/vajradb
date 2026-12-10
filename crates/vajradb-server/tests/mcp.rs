@@ -954,7 +954,7 @@ fn server_counts_seals_and_files() {
     let mut s = Value::Null;
     for _ in 0..100 {
         s = call(&base, "server", json!({}));
-        if s["data_files"] == 1 {
+        if s["data_files"] == 1 && s["summary_files"] == 1 {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
