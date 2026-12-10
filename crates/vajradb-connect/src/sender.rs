@@ -3,21 +3,22 @@
 //! times from milliseconds to the server's unit and retrying with backoff while the server
 //! cannot be reached.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::io;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
-use crate::{Buffer, Client, Error, Reading, Unit};
+use crate::{Buffer, Client, Error, ROOT, Reading, Unit};
 
 /// Least time between two reads of the server's catalog.
 const CATALOG_EVERY: Duration = Duration::from_secs(10);
 /// Time between two lines of counts in the log.
 const REPORT_EVERY: Duration = Duration::from_secs(60);
 
-/// A connector's counts of readings, for its log line. The connector counts what it
-/// receives, cannot read and drops (buffer full); [`send`] counts the rest.
+/// A connector's counts of readings, for its log line and its [`health`](crate::health) tags.
+/// The connector counts what it receives, cannot read and drops (buffer full), and sets its
+/// sources' state; [`send`] counts the rest.
 #[derive(Default)]
 pub struct Counts {
     pub received: AtomicU64,
@@ -26,11 +27,26 @@ pub struct Counts {
     pub sent: AtomicU64,
     pub not_in_catalog: AtomicU64,
     pub rejected: AtomicU64,
+    /// When the server last took a batch, in milliseconds since the epoch; 0 before then.
+    pub last_sent: AtomicI64,
+    /// Each source's (broker, OPC UA server, device) state, by its name in the health tags:
+    /// 0 while connected, else the OPC UA Bad code saying why not.
+    pub sources: Mutex<BTreeMap<String, u32>>,
+}
+
+impl Counts {
+    /// Sets the state of source `name`: `q` 0 while connected, else an OPC UA Bad code, such
+    /// as [`BAD_NOT_CONNECTED`](crate::BAD_NOT_CONNECTED) when the reason is not known.
+    pub fn source(&self, name: &str, q: u32) {
+        self.sources.lock().unwrap().insert(name.to_string(), q);
+    }
 }
 
 /// Sends the buffer's readings to the server in batches of about `size`, oldest first, until
 /// `stop`, and removes from the buffer each batch the server takes or rejects. Readings of tags
-/// not in the catalog are dropped. Times, milliseconds in the buffer, are sent in the unit the
+/// not in the catalog are dropped, except that a tag under [`ROOT`] (a health tag) is first
+/// defined, lossless, if the server lets the client (an `admin` token, or no tokens); once it
+/// refuses, nothing more is defined until the connector restarts. Times, milliseconds in the buffer, are sent in the unit the
 /// server gives with its catalog (rounded down to a second for seconds); a time that does not
 /// fit in the unit is dropped, counted as rejected. After a batch smaller than `size` it waits `wait` for more,
 /// or until its thread is unparked. Every minute it logs `counts`, naming the unreadable ones
@@ -51,6 +67,7 @@ pub fn send(
         unit: Unit::Milliseconds,
         read_at: None,
         reported: HashSet::new(),
+        may_define: true,
         counts,
         stop,
     };
@@ -96,6 +113,8 @@ struct Sender<'a> {
     read_at: Option<Instant>,
     /// Tags reported as not in the catalog, so each is logged once.
     reported: HashSet<String>,
+    /// Whether to define health tags missing from the catalog: until the server refuses one.
+    may_define: bool,
     counts: &'a Counts,
     stop: &'a AtomicBool,
 }
@@ -107,6 +126,9 @@ impl Sender<'_> {
         let stale = self.read_at.is_none_or(|t| t.elapsed() >= CATALOG_EVERY);
         if stale && batch.iter().any(|r| !self.catalog.contains(&r.tag)) && !self.read_catalog() {
             return false;
+        }
+        if self.may_define {
+            self.define_health(&batch);
         }
         let before = batch.len();
         batch.retain(|r| {
@@ -140,6 +162,7 @@ impl Sender<'_> {
             match self.client.send(&batch) {
                 Ok(()) => {
                     self.counts.sent.fetch_add(batch.len() as u64, Relaxed);
+                    (self.counts.last_sent).store(crate::health::now_ms(), Relaxed);
                     break;
                 }
                 Err(Error::Rejected(e)) => {
@@ -157,6 +180,30 @@ impl Sender<'_> {
             }
         }
         true
+    }
+
+    /// Defines the health tags in `batch` that are not in the catalog, until the server
+    /// refuses one: then logs why, once, and defines no more.
+    fn define_health(&mut self, batch: &[Reading]) {
+        for r in batch {
+            if !r.tag.starts_with(ROOT) || self.catalog.contains(&r.tag) {
+                continue;
+            }
+            match self.client.define(&r.tag) {
+                Ok(()) => {
+                    self.catalog.insert(r.tag.clone());
+                }
+                Err(e) => {
+                    eprintln!(
+                        "defining the health tag {:?} {e}: health tags not in the catalog are \
+                         skipped (define them with an admin token, or give the connector one)",
+                        r.tag
+                    );
+                    self.may_define = false;
+                    return;
+                }
+            }
+        }
     }
 
     /// Reads the catalog, retrying until the server answers. Returns `false` if stopped first.

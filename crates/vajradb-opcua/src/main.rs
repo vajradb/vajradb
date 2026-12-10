@@ -40,7 +40,7 @@ use vajradb_connect::{Buffer, Counts, Reading};
 
 const USAGE: &str = "usage: vajradb-opcua --nodes FILE [--endpoint URL] [--server URL] \
 [--sampling-ms MS] [--publishing-ms MS] [--buffer DIR] [--buffer-mb MB] [--batch-size N] \
-[--batch-ms MS] [--server-ca FILE] [--token-file FILE]
+[--batch-ms MS] [--server-ca FILE] [--token-file FILE] [--name NAME] [--health-ms MS]
   --nodes          node list: one `node id<TAB>tag` per line (required)
   --endpoint       OPC UA server to subscribe to (default: opc.tcp://127.0.0.1:4840/)
   --server         VajraDB server to send to, http:// or https:// (default: http://127.0.0.1:8650)
@@ -53,6 +53,10 @@ const USAGE: &str = "usage: vajradb-opcua --nodes FILE [--endpoint URL] [--serve
   --buffer-mb      largest the buffer grows while the server is unreachable (default: 1024)
   --batch-size     readings per request to the server (default: 1000)
   --batch-ms       longest a reading waits before it is sent, in milliseconds (default: 1000)
+  --name           the connector's name in its health tags, _vajradb/connector/NAME/...
+                   (default: vajradb-opcua@HOST)
+  --health-ms      how often it writes its health tags, in milliseconds; 0 for never (default:
+                   60000)
 On SIGHUP it rereads the node list. To list a server's variables: vajradb-opcua browse --help";
 
 const BROWSE_USAGE: &str = "usage: vajradb-opcua browse [--endpoint URL] [--root NODE] \
@@ -72,6 +76,8 @@ left out.
 const TOKEN_VAR: &str = "VAJRADB_TOKEN";
 /// Longest a stop waits for the OPC UA server to close the session.
 const GOODBYE: Duration = Duration::from_secs(5);
+/// The OPC UA server's name in the health tags: `_vajradb/connector/<name>/endpoint/connected`.
+const ENDPOINT: &str = "endpoint";
 
 struct Config {
     nodes: PathBuf,
@@ -85,6 +91,8 @@ struct Config {
     batch_wait: Duration,
     server_ca: Option<PathBuf>,
     token_file: Option<PathBuf>,
+    name: String,
+    health: Duration,
 }
 
 fn config() -> Result<Config, String> {
@@ -100,6 +108,8 @@ fn config() -> Result<Config, String> {
         batch_wait: Duration::from_secs(1),
         server_ca: None,
         token_file: None,
+        name: vajradb_connect::default_name("vajradb-opcua"),
+        health: Duration::from_secs(60),
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -117,6 +127,8 @@ fn config() -> Result<Config, String> {
             "--batch-ms" => c.batch_wait = Duration::from_millis(number(value()?)?),
             "--server-ca" => c.server_ca = Some(value()?.into()),
             "--token-file" => c.token_file = Some(value()?.into()),
+            "--name" => c.name = value()?,
+            "--health-ms" => c.health = Duration::from_millis(number(value()?)?),
             "-h" | "--help" => {
                 println!("{USAGE}");
                 std::process::exit(0);
@@ -127,6 +139,7 @@ fn config() -> Result<Config, String> {
     if c.nodes.as_os_str().is_empty() {
         return Err(format!("--nodes is required\n{USAGE}"));
     }
+    vajradb_connect::check_name(&c.name).map_err(|e| format!("--name: {e}"))?;
     Ok(c)
 }
 
@@ -165,7 +178,8 @@ fn run() -> Result<(), String> {
         );
     }
     let buffer = Mutex::new(buffer);
-    let counts = Counts::default();
+    let counts = Arc::new(Counts::default());
+    counts.source(ENDPOINT, vajradb_connect::BAD_NOT_CONNECTED);
     let stop = Arc::new(AtomicBool::new(false));
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -177,7 +191,8 @@ fn run() -> Result<(), String> {
     let _guard = rt.enter();
     // ponytail: with security None the client needs no certificate, but the stack still makes
     // its PKI folders; they go in the buffer directory until encryption needs a `--pki` option.
-    let (session, reconnected) = connect(&c.endpoint, &c.buffer.join("pki"))?;
+    let pki = c.buffer.join("pki");
+    let (session, reconnected) = connect(&c.endpoint, &pki, Some(counts.clone()))?;
     let (tx, rx) = std::sync::mpsc::channel();
     // The node list, replaced as a whole when it is reloaded (SIGHUP).
     let tags: Tags = Arc::new(Mutex::new(nodes.into_iter().collect()));
@@ -192,6 +207,15 @@ fn run() -> Result<(), String> {
     ));
 
     let result = std::thread::scope(|s| {
+        if !c.health.is_zero() {
+            s.spawn(|| {
+                let written = vajradb_connect::health(&buffer, &counts, &c.name, c.health, &stop);
+                if let Err(e) = written {
+                    eprintln!("buffer {}: {e}", c.buffer.display());
+                    std::process::exit(1);
+                }
+            });
+        }
         let sender = s.spawn(|| {
             let unreadable = "values not a number or a Boolean";
             let (size, wait) = (c.batch_size, c.batch_wait);
@@ -267,7 +291,7 @@ fn run_browse() -> Result<(), String> {
         .expect("runtime");
     rt.block_on(async {
         let pki = std::env::temp_dir().join("vajradb-opcua-pki");
-        let (session, _) = connect(&endpoint, &pki)?;
+        let (session, _) = connect(&endpoint, &pki, None)?;
         tokio::time::timeout(CONNECT, session.wait_for_connection())
             .await
             .map_err(|_| format!("--endpoint {endpoint}: no connection within {CONNECT:?}"))?;
@@ -314,8 +338,13 @@ const CONNECT: Duration = Duration::from_secs(10);
 /// A session with `endpoint` (security policy None, anonymous), its event loop running on the
 /// current runtime: it connects, and reconnects whenever the connection is lost, forever. The
 /// client stack's certificate folders go in `pki`. The `Notify` is notified each time the
-/// session connects, once the client stack has moved or recreated the subscriptions.
-fn connect(endpoint: &str, pki: &Path) -> Result<(Arc<Session>, Arc<Notify>), String> {
+/// session connects, once the client stack has moved or recreated the subscriptions. The
+/// connection's state goes to `counts`, if given, as the source [`ENDPOINT`].
+fn connect(
+    endpoint: &str,
+    pki: &Path,
+    counts: Option<Arc<Counts>>,
+) -> Result<(Arc<Session>, Arc<Notify>), String> {
     let mut client = ClientBuilder::new()
         .application_name("VajraDB OPC UA connector")
         .application_uri("urn:vajradb-opcua")
@@ -343,27 +372,41 @@ fn connect(endpoint: &str, pki: &Path) -> Result<(Arc<Session>, Arc<Notify>), St
         session.clone(),
         reconnected.clone(),
         endpoint.to_string(),
+        counts,
     );
     tokio::spawn(watching);
     Ok((session, reconnected))
 }
 
-/// Runs the session's event loop, logging when the connection is lost and comes back, and
-/// notifying `reconnected` when it is back.
+/// Runs the session's event loop, logging when the connection is lost and comes back,
+/// notifying `reconnected` when it is back, and setting the source [`ENDPOINT`] in `counts`.
 async fn watch(
     event_loop: SessionEventLoop<TcpConnector>,
     session: Arc<Session>,
     reconnected: Arc<Notify>,
     endpoint: String,
+    counts: Option<Arc<Counts>>,
 ) {
+    let state = |s: StatusCode| {
+        if let Some(counts) = &counts {
+            counts.source(ENDPOINT, s.bits());
+        }
+    };
+    let down = |s: StatusCode| match s.is_bad() {
+        true => s,
+        false => StatusCode::from(vajradb_connect::BAD_NOT_CONNECTED),
+    };
     let events = event_loop.enter();
     futures::pin_mut!(events);
     while let Some(event) = events.next().await {
         match event {
             Ok(SessionPollResult::ConnectionLost(s)) => {
+                state(down(s));
                 eprintln!("OPC UA server {endpoint}: connection lost ({s}); reconnecting");
             }
+            Ok(SessionPollResult::ReconnectFailed(s)) => state(down(s)),
             Ok(SessionPollResult::Reconnected(_)) => {
+                state(StatusCode::Good);
                 eprintln!("OPC UA server {endpoint}: connected");
                 // async-opcua 0.19 starts a reconnected session's publishing loop idle, after
                 // the subscription was transferred or recreated: without a nudge it never asks

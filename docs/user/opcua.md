@@ -16,6 +16,8 @@ cargo run --release -p vajradb-opcua -- --endpoint opc.tcp://plc1:4840/ --nodes 
 | `--server` | `http://127.0.0.1:8650` | VajraDB server to send readings to, `http://` or `https://` |
 | `--server-ca` | the public CAs | PEM file of the CA certificates to trust for an `https://` server |
 | `--token-file` | the `VAJRADB_TOKEN` variable | File holding the server's API token (`write` role), if the server [requires tokens](server.md#authentication-and-tls) |
+| `--name` | `vajradb-opcua@HOST` | The connector's name in its [health tags](#health-tags), `_vajradb/connector/NAME/...`; give each connector on a machine its own, and keep it across restarts |
+| `--health-ms` | `60000` | How often it writes its health tags, in milliseconds; `0` for never |
 | `--sampling-ms` | `1000` | How often the OPC UA server samples each node, in milliseconds; the server may choose a slower rate |
 | `--publishing-ms` | `1000` | How often the OPC UA server sends the changes it has sampled, in milliseconds |
 | `--buffer` | `vajradb-opcua-buffer` | Directory of the on-disk buffer (see [Delivery](#delivery)); give each connector its own |
@@ -91,6 +93,28 @@ The connector never creates tags: a reading is stored only if its tag is in the 
 ## Connection
 
 If the OPC UA server cannot be reached at start, or the connection is lost, the connector retries, waiting from 1 second up to 30 seconds between tries, for as long as it runs. When it is back the subscription is moved to the new session, or created again if the OPC UA server lost it (after a restart, say), and the current value of every node comes again. Should a reconnect leave a second subscription or a node subscribed twice, the connector logs it and deletes the extra one. While disconnected it stores nothing: no Bad readings, and no guessed values. A trend shows a gap in the readings. Values that changed during the outage are recovered only if the OPC UA server kept the subscription and its queue (a short outage); otherwise they are lost, since reading the OPC UA server's own history is not supported yet.
+
+## Health tags
+
+Every minute (`--health-ms`), the connector writes its own state as readings of tags under `_vajradb/connector/NAME/`, where `NAME` is `--name` (by default `vajradb-opcua@HOST`, the machine's host name), so a site can trend and alert on a connector as on any tag. They go through the buffer like readings: health written while the server is down arrives once it is back, at the times it was written.
+
+| Tag under `_vajradb/connector/NAME/` | |
+|---|---|
+| `endpoint/connected` | 1 while connected to the OPC UA server; else 0, Bad with the status code the client stack gave for the lost or failed connection (`BadNotConnected`, `0x808A0000`, before the first connection) |
+| `readings/received` | Readings received and put in the buffer, since the connector started |
+| `readings/sent` | Readings the server has taken, the health readings among them, since the connector started |
+| `readings/dropped` | Readings dropped because the buffer was full, since the connector started |
+| `readings/skipped` | Readings skipped because their tag is not in the server's catalog, since the connector started |
+| `readings/rejected` | Readings the server rejected, since the connector started |
+| `readings/unreadable` | Values that were not a number or a Boolean, since the connector started |
+| `buffer/readings`, `buffer/bytes` | Readings in the buffer the server has not taken yet, and the bytes the buffer holds on disk |
+| `buffer/oldest_age_seconds` | How old the oldest reading in the buffer is, by its time; 0 when the buffer is empty |
+| `last_send_time` | When the server last took a batch, in seconds since the Unix epoch; written once one has been sent |
+| `process/cpu_seconds`, `process/resident_memory_bytes` | The connector's CPU time (user and system) and resident memory, as the server's metrics name them; Linux only |
+
+The counters start again from 0 when the connector restarts. A full buffer drops health readings too, without counting them.
+
+The connector defines its health tags in the server's catalog itself, lossless (every value kept exactly; one point a minute each), when the server lets it: with no tokens, or an `admin` token. With a `write` token it cannot: it logs that once and skips them, like any tag not in the catalog, and the readings go on as before. To keep them anyway, define the tags with an admin token (`PUT /tags` with `"codec": "lossless"`, see [Tags](server.md#tags)); a token limited to a prefix must then cover them too, or the server refuses the connector's batches. `--health-ms 0` turns health tags off.
 
 ## Delivery
 

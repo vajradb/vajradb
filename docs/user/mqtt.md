@@ -25,6 +25,8 @@ cargo run --release -p vajradb-mqtt -- --broker 127.0.0.1:1883 --server http://1
 | `--password-file` | the `VAJRADB_MQTT_PASSWORD` variable | File holding the broker password |
 | `--server-ca` | the public CAs | PEM file of the CA certificates to trust for an `https://` server |
 | `--token-file` | the `VAJRADB_TOKEN` variable | File holding the server's API token (a `write` token) |
+| `--name` | `vajradb-mqtt@HOST` | The connector's name in its [health tags](#health-tags), `_vajradb/connector/NAME/...`; give each connector on a machine its own, and keep it across restarts |
+| `--health-ms` | `60000` | How often it writes its health tags, in milliseconds; `0` for never |
 
 It prints `subscribed on HOST:PORT` each time it has connected and subscribed, and logs to standard error. If the broker goes away it reconnects every second. On SIGTERM or Ctrl-C it stops cleanly and exits 0 (see [Delivery](#delivery)).
 
@@ -91,6 +93,28 @@ Topics under `spBv1.0/` are read as Sparkplug B (protobuf payloads, Sparkplug 3.
 - **Quality.** A metric's `Quality` property is an OPC DA code, mapped onto an OPC UA code by its quality bits: 192 to 255 (Good) is Good (0), 64 to 127 (Uncertain) is Uncertain (`0x40000000`), anything else is Bad (`0x80000000`). Without the property a reading is Good. A metric sent as null is stored as Bad.
 - **Deaths.** When a node dies (`NDEATH`), every metric of the node and of its devices gets a Bad reading (`0x80000000`, value 0) at the time received, so the history shows the gap rather than interpolating across it; a device's death (`DDEATH`) does the same for its metrics. A node's death that carries the `bdSeq` of an earlier connection, not its latest birth, is ignored.
 - **Host state** (`spBv1.0/STATE/...`) and commands (`NCMD`, `DCMD`) are ignored.
+
+## Health tags
+
+Every minute (`--health-ms`), the connector writes its own state as readings of tags under `_vajradb/connector/NAME/`, where `NAME` is `--name` (by default `vajradb-mqtt@HOST`, the machine's host name), so a site can trend and alert on a connector as on any tag. They go through the buffer like readings: health written while the server is down arrives once it is back, at the times it was written.
+
+| Tag under `_vajradb/connector/NAME/` | |
+|---|---|
+| `broker/connected` | 1 while connected to the broker; else 0, Bad: `BadNotConnected` (`0x808A0000`) before the first connection, `BadCommunicationError` (`0x80050000`) once a connection failed |
+| `readings/received` | Readings received and put in the buffer, since the connector started |
+| `readings/sent` | Readings the server has taken, the health readings among them, since the connector started |
+| `readings/dropped` | Readings dropped because the buffer was full, since the connector started |
+| `readings/skipped` | Readings skipped because their tag is not in the server's catalog, since the connector started |
+| `readings/rejected` | Readings the server rejected, since the connector started |
+| `readings/unreadable` | Messages and Sparkplug B metrics that could not be read, since the connector started |
+| `buffer/readings`, `buffer/bytes` | Readings in the buffer the server has not taken yet, and the bytes the buffer holds on disk |
+| `buffer/oldest_age_seconds` | How old the oldest reading in the buffer is, by its time; 0 when the buffer is empty |
+| `last_send_time` | When the server last took a batch, in seconds since the Unix epoch; written once one has been sent |
+| `process/cpu_seconds`, `process/resident_memory_bytes` | The connector's CPU time (user and system) and resident memory, as the server's metrics name them; Linux only |
+
+The counters start again from 0 when the connector restarts. A full buffer drops health readings too, without counting them.
+
+The connector defines its health tags in the server's catalog itself, lossless (every value kept exactly; one point a minute each), when the server lets it: with no tokens, or an `admin` token. With a `write` token it cannot: it logs that once and skips them, like any tag not in the catalog, and the readings go on as before. To keep them anyway, define the tags with an admin token (`PUT /tags` with `"codec": "lossless"`, see [Tags](server.md#tags)); a token limited to a prefix must then cover them too, or the server refuses the connector's batches. `--health-ms 0` turns health tags off.
 
 ## Delivery
 

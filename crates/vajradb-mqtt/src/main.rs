@@ -30,7 +30,7 @@ use vajradb_mqtt::uns;
 const USAGE: &str = "usage: vajradb-mqtt [--broker HOST:PORT] [--server URL] [--topic FILTER]... \
 [--client-id ID] [--buffer DIR] [--buffer-mb MB] [--batch-size N] [--batch-ms MS] \
 [--ca FILE [--cert FILE --key FILE]] [--username NAME [--password-file FILE]] \
-[--server-ca FILE] [--token-file FILE]
+[--server-ca FILE] [--token-file FILE] [--name NAME] [--health-ms MS]
   --broker      MQTT broker to subscribe to (default: 127.0.0.1:1883)
   --ca          connect to the broker over TLS, trusting the CA certificates in this PEM file
   --cert        client certificate (PEM) to present to the broker, with --key
@@ -47,7 +47,10 @@ const USAGE: &str = "usage: vajradb-mqtt [--broker HOST:PORT] [--server URL] [--
   --buffer      directory of the on-disk buffer, one per connector (default: vajradb-mqtt-buffer)
   --buffer-mb   largest the buffer grows while the server is unreachable (default: 1024)
   --batch-size  readings per request to the server (default: 1000)
-  --batch-ms    longest a reading waits before it is sent, in milliseconds (default: 1000)";
+  --batch-ms    longest a reading waits before it is sent, in milliseconds (default: 1000)
+  --name        the connector's name in its health tags, _vajradb/connector/NAME/... (default:
+                vajradb-mqtt@HOST)
+  --health-ms   how often it writes its health tags, in milliseconds; 0 for never (default: 60000)";
 
 /// The environment variables secrets are read from when no file is given.
 const PASSWORD_VAR: &str = "VAJRADB_MQTT_PASSWORD";
@@ -59,6 +62,10 @@ const PENDING: usize = 512;
 const POLL: Duration = Duration::from_millis(100);
 /// Longest a stop waits for the broker to take the acknowledgements and the disconnect.
 const GOODBYE: Duration = Duration::from_secs(5);
+/// The broker's name in the health tags: `_vajradb/connector/<name>/broker/connected`.
+const BROKER: &str = "broker";
+/// OPC UA's `BadCommunicationError`: the broker's connection failed.
+const BAD_COMMUNICATION_ERROR: u32 = 0x8005_0000;
 
 struct Config {
     host: String,
@@ -76,6 +83,8 @@ struct Config {
     password_file: Option<PathBuf>,
     server_ca: Option<PathBuf>,
     token_file: Option<PathBuf>,
+    name: String,
+    health: Duration,
 }
 
 fn config() -> Result<Config, String> {
@@ -94,6 +103,8 @@ fn config() -> Result<Config, String> {
         password_file: None,
         server_ca: None,
         token_file: None,
+        name: vajradb_connect::default_name("vajradb-mqtt"),
+        health: Duration::from_secs(60),
     };
     let (mut ca, mut cert, mut key) = (None, None, None);
     let mut args = std::env::args().skip(1);
@@ -121,6 +132,8 @@ fn config() -> Result<Config, String> {
             "--password-file" => c.password_file = Some(value()?.into()),
             "--server-ca" => c.server_ca = Some(value()?.into()),
             "--token-file" => c.token_file = Some(value()?.into()),
+            "--name" => c.name = value()?,
+            "--health-ms" => c.health = Duration::from_millis(number(value()?)?),
             "-h" | "--help" => {
                 println!("{USAGE}");
                 std::process::exit(0);
@@ -128,6 +141,7 @@ fn config() -> Result<Config, String> {
             _ => return Err(format!("unknown argument {arg:?}\n{USAGE}")),
         }
     }
+    vajradb_connect::check_name(&c.name).map_err(|e| format!("--name: {e}"))?;
     if c.topics.is_empty() {
         c.topics.push("#".into());
     }
@@ -194,9 +208,19 @@ fn main() -> ExitCode {
     }
     let buffer = Mutex::new(buffer);
     let counts = Counts::default();
+    counts.source(BROKER, vajradb_connect::BAD_NOT_CONNECTED);
     let stop = Arc::new(AtomicBool::new(false));
     stop_on_signal(stop.clone());
     let result = std::thread::scope(|s| {
+        if !c.health.is_zero() {
+            s.spawn(|| {
+                let written = vajradb_connect::health(&buffer, &counts, &c.name, c.health, &stop);
+                if let Err(e) = written {
+                    eprintln!("buffer {}: {e}", c.buffer.display());
+                    std::process::exit(1);
+                }
+            });
+        }
         let sender = s.spawn(|| {
             let unreadable = "metrics or payloads unreadable";
             let (size, wait) = (c.batch_size, c.batch_wait);
@@ -294,6 +318,7 @@ fn receive(
         while let Some(event) = next {
             match event {
                 Ok(Event::Incoming(Packet::ConnAck(_))) => {
+                    counts.source(BROKER, 0);
                     let filters = c
                         .topics
                         .iter()
@@ -313,6 +338,7 @@ fn receive(
                 }
                 Ok(_) => {}
                 Err(e) => {
+                    counts.source(BROKER, BAD_COMMUNICATION_ERROR);
                     eprintln!("broker {}:{}: {e}; reconnecting", c.host, c.port);
                     commit(&client, buffer, &mut pending)?;
                     std::thread::sleep(Duration::from_secs(1));

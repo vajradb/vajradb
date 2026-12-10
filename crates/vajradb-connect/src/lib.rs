@@ -9,10 +9,12 @@
 //! is killed, or the server before it answers, is sent again.
 
 mod buffer;
+mod health;
 mod receiver;
 mod sender;
 
 pub use buffer::{Buffer, Mark};
+pub use health::{BAD_NOT_CONNECTED, ROOT, check_name, default_name, health};
 pub use receiver::{append, receive};
 pub use sender::{Counts, send};
 
@@ -170,6 +172,20 @@ impl Client {
                 .ok_or_else(|| Error::Failed(format!("GET /tags: unknown time unit {name:?}")))?,
         };
         Ok((tags.into_iter().map(|t| t.tag).collect(), unit))
+    }
+
+    /// Defines `tag` in the server's catalog with the `lossless` codec, or sets it lossless
+    /// if it is there (`PUT /tags`), which needs an `admin` token if the server has tokens.
+    pub fn define(&self, tag: &str) -> Result<(), Error> {
+        let body = serde_json::json!({ "tag": tag, "codec": "lossless" }).to_string();
+        let mut request = self
+            .agent
+            .put(format!("{}/tags", self.base))
+            .header("Content-Type", "application/json");
+        if let Some(b) = &self.bearer {
+            request = request.header("Authorization", b);
+        }
+        self.answer(request.send(body)).map(drop)
     }
 
     /// Sends `readings` in one request. On `Ok` the server has them on disk; on an error it

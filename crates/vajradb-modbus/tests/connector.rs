@@ -718,3 +718,59 @@ fn rtu_over_tcp() {
     assert!(device.0.lock().unwrap().reads.contains(&(3, 10, 19)));
     let _ = std::fs::remove_dir_all(&s.dir);
 }
+
+#[test]
+fn the_connector_writes_its_health_tags() {
+    let (s, _server) = Setup::new("health");
+    let port = free_port();
+    let tcp = TcpDevice::start(port, Device::new());
+    s.write_map(&format!("tcp:127.0.0.1:{port}"), MAP);
+    let t0 = now_ms();
+    let server = format!("http://{}", s.addr);
+    let (token, buffer) = (s.dir.join("token"), s.dir.join("buffer"));
+    let args = [
+        "--token-file",
+        token.to_str().unwrap(),
+        "--server",
+        &server,
+        "--map",
+        s.map.to_str().unwrap(),
+        "--buffer",
+        buffer.to_str().unwrap(),
+        "--timeout-ms",
+        "200",
+        "--batch-ms",
+        "50",
+        "--name",
+        "modbus-health",
+        "--health-ms",
+        "200",
+    ];
+    let (_connector, line) = start(&binaries().0, &args);
+    assert_eq!(line, "polling 16 tags on 1 devices");
+    // The server's token is an admin's, so the connector defines its health tags itself.
+    let h = |tag: &str| format!("_vajradb/connector/modbus-health/{tag}");
+    let connected = h("device/plc/connected");
+    s.until(&connected, t0, |p| p.1 == 1.0 && p.2 == GOOD);
+    let received = s.until(&h("readings/received"), t0, |p| p.1 >= 16.0);
+    s.until(&h("readings/sent"), t0, |p| p.1 >= 16.0);
+    s.until(&h("last_send_time"), t0, |p| p.1 * 1000.0 >= t0 as f64);
+    s.until(&h("buffer/readings"), t0, |_| true);
+    s.until(&h("buffer/bytes"), t0, |_| true);
+    s.until(&h("buffer/oldest_age_seconds"), t0, |p| p.1 < 60.0);
+    s.until(&h("readings/dropped"), t0, |p| p.1 == 0.0);
+    s.until(&h("readings/unreadable"), t0, |_| true);
+    s.until(&h("process/cpu_seconds"), t0, |_| true);
+    s.until(&h("process/resident_memory_bytes"), t0, |p| p.1 > 1e6);
+    // Polled every 100 ms: the count of readings received goes on growing.
+    let first = received.last().unwrap().1;
+    s.until(&h("readings/received"), t0, |p| p.1 >= first + 32.0);
+
+    // The device stops: not connected, with its Bad code; back, connected again.
+    drop(tcp);
+    let down = s.until(&connected, t0, |p| p.1 == 0.0 && p.2 == BAD_NO_ANSWER);
+    let down_at = down.last().unwrap().0;
+    let _tcp = TcpDevice::start(port, Device::new());
+    s.until(&connected, down_at + 1, |p| p.1 == 1.0 && p.2 == GOOD);
+    let _ = std::fs::remove_dir_all(&s.dir);
+}

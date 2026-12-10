@@ -15,6 +15,8 @@ cargo run --release -p vajradb-modbus -- --map map.tsv \
 | `--server` | `http://127.0.0.1:8650` | VajraDB server to send readings to, `http://` or `https://` |
 | `--server-ca` | the public CAs | PEM file of the CA certificates to trust for an `https://` server |
 | `--token-file` | the `VAJRADB_TOKEN` variable | File holding the server's API token (`write` role), if the server [requires tokens](server.md#authentication-and-tls) |
+| `--name` | `vajradb-modbus@HOST` | The connector's name in its [health tags](#health-tags), `_vajradb/connector/NAME/...`; give each connector on a machine its own, and keep it across restarts |
+| `--health-ms` | `60000` | How often it writes its health tags, in milliseconds; `0` for never |
 | `--timeout-ms` | `1000` | Longest a device may take to accept a connection or answer a read, in milliseconds |
 | `--buffer` | `vajradb-modbus-buffer` | Directory of the on-disk buffer (see [Delivery](#delivery)); give each connector its own |
 | `--buffer-mb` | `1024` | Largest the buffer grows while the VajraDB server is unreachable, in megabytes |
@@ -103,6 +105,28 @@ On SIGHUP (`kill -HUP <pid>`, or `systemctl reload vajradb-modbus`) the connecto
 - **Values.** Every poll stores each tag's value, whether it changed or not; the tag's [codec](tags.md) keeps only what its error bound needs. Booleans are stored as 1 and 0. A float that is not a number (NaN) or infinite is skipped: each such tag is logged once, and the skipped values are counted in the minute log line.
 - **Time.** A reading's time is when its poll started, to the millisecond: every tag of one poll has the same time. Modbus devices send no time of their own. The connector buffers milliseconds and sends them in the server's [time unit](server.md#time-unit).
 - **Quality.** A value read is Good (0). When a device does not answer (it refuses the connection, a read times out after `--timeout-ms`, or the line breaks), each of its tags gets one Bad reading, `BadCommunicationError` (`0x80050000`), at the time of that poll, not one per failed poll; the connector logs it once and tries again at each poll, connecting afresh. When the device answers, its tags are Good again from that poll. When a device answers a read with a Modbus exception (an address it does not have, say), the tags in that read get one Bad reading, `BadDeviceFailure` (`0x808B0000`), and the other tags of the device go on as before. A Bad reading's value is 0.
+
+## Health tags
+
+Every minute (`--health-ms`), the connector writes its own state as readings of tags under `_vajradb/connector/NAME/`, where `NAME` is `--name` (by default `vajradb-modbus@HOST`, the machine's host name), so a site can trend and alert on a connector as on any tag. They go through the buffer like readings: health written while the server is down arrives once it is back, at the times it was written.
+
+| Tag under `_vajradb/connector/NAME/` | |
+|---|---|
+| `device/DEVICE/connected` | For each device in the map: 1 while it answers; else 0, Bad: `BadCommunicationError` (`0x80050000`), as its tags get. A device answering with a Modbus exception still counts as connected |
+| `readings/received` | Readings received and put in the buffer, since the connector started |
+| `readings/sent` | Readings the server has taken, the health readings among them, since the connector started |
+| `readings/dropped` | Readings dropped because the buffer was full, since the connector started |
+| `readings/skipped` | Readings skipped because their tag is not in the server's catalog, since the connector started |
+| `readings/rejected` | Readings the server rejected, since the connector started |
+| `readings/unreadable` | Values that were not finite, since the connector started |
+| `buffer/readings`, `buffer/bytes` | Readings in the buffer the server has not taken yet, and the bytes the buffer holds on disk |
+| `buffer/oldest_age_seconds` | How old the oldest reading in the buffer is, by its time; 0 when the buffer is empty |
+| `last_send_time` | When the server last took a batch, in seconds since the Unix epoch; written once one has been sent |
+| `process/cpu_seconds`, `process/resident_memory_bytes` | The connector's CPU time (user and system) and resident memory, as the server's metrics name them; Linux only |
+
+The counters start again from 0 when the connector restarts. A full buffer drops health readings too, without counting them.
+
+The connector defines its health tags in the server's catalog itself, lossless (every value kept exactly; one point a minute each), when the server lets it: with no tokens, or an `admin` token. With a `write` token it cannot: it logs that once and skips them, like any tag not in the catalog, and the readings go on as before. To keep them anyway, define the tags with an admin token (`PUT /tags` with `"codec": "lossless"`, see [Tags](server.md#tags)); a token limited to a prefix must then cover them too, or the server refuses the connector's batches. `--health-ms 0` turns health tags off.
 
 ## Delivery
 

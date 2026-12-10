@@ -299,7 +299,8 @@ fn readings_in_both_styles_are_stored_under_their_tags() {
     let (status, _) = http(&addr, "GET", "/snapshot?tag=plant%2Farea1%2Funknown", "");
     assert_eq!(status, 404);
     let tags: Vec<Value> = serde_json::from_str(&http(&addr, "GET", "/tags", "").1).unwrap();
-    assert_eq!(tags.len(), 4);
+    let health = |t: &&Value| t["tag"].as_str().unwrap().starts_with("_vajradb/");
+    assert_eq!(tags.iter().filter(|t| !health(t)).count(), 4, "{tags:?}");
 
     drop(_server);
     std::fs::remove_dir_all(&dir).unwrap();
@@ -691,6 +692,15 @@ fn a_tls_broker_with_a_login_and_an_https_server_with_tokens() {
     };
     // T0 + 999 ms is T0 / 1000 s, rounded down.
     assert_eq!(stored, [json!({"t": T0 / 1000, "v": 7.5, "q": 0})]);
+    // A write token may not define the health tags: they are skipped, the readings stored.
+    let tags: Vec<Value> = (https.get(format!("{base}/tags")))
+        .header("Authorization", format!("Bearer {write}"))
+        .call()
+        .unwrap()
+        .body_mut()
+        .read_json()
+        .unwrap();
+    assert_eq!(tags.len(), 1, "{tags:?}");
     drop(_connector);
     drop(_server);
     std::fs::remove_dir_all(&dir).unwrap();
@@ -714,4 +724,137 @@ fn a_second_connector_on_one_buffer_exits_naming_it() {
     );
     drop(held);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A TCP proxy from a free port to `to`, and a switch: while it is off, every connection
+/// through it is closed and new ones are closed as they come, as a broker that is down.
+fn proxy(to: String) -> (u16, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let up = std::sync::Arc::new(AtomicBool::new(true));
+    let on = up.clone();
+    std::thread::spawn(move || {
+        for client in listener.incoming().flatten() {
+            if !on.load(Relaxed) {
+                continue; // Dropped: closed.
+            }
+            let Ok(broker) = TcpStream::connect(&to) else {
+                continue;
+            };
+            let pipes = [
+                (client.try_clone().unwrap(), broker.try_clone().unwrap()),
+                (broker, client),
+            ];
+            for (mut from, mut into) in pipes {
+                let on = on.clone();
+                std::thread::spawn(move || {
+                    from.set_read_timeout(Some(Duration::from_millis(50)))
+                        .unwrap();
+                    let mut buf = [0; 8192];
+                    while on.load(Relaxed) {
+                        match from.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) if into.write_all(&buf[..n]).is_ok() => {}
+                            Ok(_) => break,
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                            Err(_) => break,
+                        }
+                    }
+                    let _ = from.shutdown(std::net::Shutdown::Both);
+                    let _ = into.shutdown(std::net::Shutdown::Both);
+                });
+            }
+        }
+    });
+    (port, up)
+}
+
+#[test]
+fn the_connector_writes_its_health_tags_through_outages() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (s, server) = Setup::new("health");
+    let (port, broker_up) = proxy(s.broker.clone());
+    let broker = format!("127.0.0.1:{port}");
+    let server_url = format!("http://{}", s.addr);
+    let args = [
+        "--broker",
+        &broker,
+        "--server",
+        &server_url,
+        "--buffer",
+        s.buffer.to_str().unwrap(),
+        "--topic",
+        "plant/#",
+        "--client-id",
+        &s.name,
+        "--batch-ms",
+        "50",
+        "--name",
+        "mqtt-health",
+        "--health-ms",
+        "200",
+    ];
+    let (_connector, line) = start(binaries().0, &args);
+    assert!(line.starts_with("subscribed"), "{line}");
+    let h = |tag: &str| format!("_vajradb/connector/mqtt-health/{tag}");
+    // Waits until `tag`'s points include one `want` accepts, at most 30 seconds; returns them.
+    let until = |tag: &str, want: &dyn Fn(&(i64, f64, u32)) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let got = recorded(&s.addr, &h(tag));
+            if got.iter().any(want) {
+                return got;
+            }
+            assert!(Instant::now() < deadline, "{tag}: {got:?}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    let publish = s.publisher();
+    for i in 0..20 {
+        publish(i);
+    }
+    s.expect(20);
+    let t0 = now_ms();
+    until("broker/connected", &|p| p.1 == 1.0 && p.2 == 0);
+    until("readings/received", &|p| p.1 == 20.0);
+    until("readings/sent", &|p| p.1 >= 20.0);
+    until("last_send_time", &|p| p.1 * 1000.0 >= (t0 - 5000) as f64);
+    for tag in [
+        "readings/dropped",
+        "readings/skipped",
+        "readings/rejected",
+        "readings/unreadable",
+        "buffer/bytes",
+        "process/cpu_seconds",
+    ] {
+        until(tag, &|_| true);
+    }
+    until("process/resident_memory_bytes", &|p| p.1 > 1e6);
+
+    // The broker goes: the connector says so, Bad; and when it is back, connected again.
+    broker_up.store(false, Relaxed);
+    let down = until("broker/connected", &|p| p.1 == 0.0 && p.2 == 0x8005_0000);
+    let down_at = down.iter().find(|p| p.1 == 0.0).unwrap().0;
+    broker_up.store(true, Relaxed);
+    until("broker/connected", &|p| {
+        p.0 > down_at && p.1 == 1.0 && p.2 == 0
+    });
+
+    // The server goes: health keeps being written, to the buffer, and arrives once it is back,
+    // showing the readings that waited and how long.
+    drop(server);
+    let cut = now_ms();
+    for i in 20..40 {
+        publish(i);
+    }
+    std::thread::sleep(Duration::from_secs(2));
+    let back = now_ms();
+    let _server = s.server();
+    s.expect(40);
+    let during = |p: &(i64, f64, u32)| p.0 > cut && p.0 < back;
+    until("buffer/readings", &|p| during(p) && p.1 >= 20.0);
+    until("buffer/oldest_age_seconds", &|p| during(p) && p.1 > 0.5);
+    until("readings/received", &|p| p.1 == 40.0);
+    s.clean();
 }

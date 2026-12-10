@@ -31,7 +31,7 @@ use vajradb_modbus::{BAD_EXCEPTION, BAD_NO_ANSWER, Device, Kind, Link, Map, Read
 
 const USAGE: &str = "usage: vajradb-modbus --map FILE [--server URL] [--timeout-ms MS] \
 [--buffer DIR] [--buffer-mb MB] [--batch-size N] [--batch-ms MS] [--server-ca FILE] \
-[--token-file FILE]
+[--token-file FILE] [--name NAME] [--health-ms MS]
   --map          register map: its devices, and one tag per line (required)
   --server       VajraDB server to send to, http:// or https:// (default: http://127.0.0.1:8650)
   --server-ca    PEM file of the CA certificates to trust for an https:// server (default:
@@ -42,6 +42,10 @@ const USAGE: &str = "usage: vajradb-modbus --map FILE [--server URL] [--timeout-
   --buffer-mb    largest the buffer grows while the server is unreachable (default: 1024)
   --batch-size   readings per request to the server (default: 1000)
   --batch-ms     longest a reading waits before it is sent, in milliseconds (default: 1000)
+  --name         the connector's name in its health tags, _vajradb/connector/NAME/... (default:
+                 vajradb-modbus@HOST)
+  --health-ms    how often it writes its health tags, in milliseconds; 0 for never (default:
+                 60000)
 On SIGHUP it rereads the map.";
 
 /// The environment variable the server's token is read from when no file is given.
@@ -57,6 +61,8 @@ struct Config {
     batch_wait: Duration,
     server_ca: Option<PathBuf>,
     token_file: Option<PathBuf>,
+    name: String,
+    health: Duration,
 }
 
 fn config() -> Result<Config, String> {
@@ -70,6 +76,8 @@ fn config() -> Result<Config, String> {
         batch_wait: Duration::from_secs(1),
         server_ca: None,
         token_file: None,
+        name: vajradb_connect::default_name("vajradb-modbus"),
+        health: Duration::from_secs(60),
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -85,6 +93,8 @@ fn config() -> Result<Config, String> {
             "--batch-ms" => c.batch_wait = Duration::from_millis(number(value()?)?),
             "--server-ca" => c.server_ca = Some(value()?.into()),
             "--token-file" => c.token_file = Some(value()?.into()),
+            "--name" => c.name = value()?,
+            "--health-ms" => c.health = Duration::from_millis(number(value()?)?),
             "-h" | "--help" => {
                 println!("{USAGE}");
                 std::process::exit(0);
@@ -95,6 +105,7 @@ fn config() -> Result<Config, String> {
     if c.map.as_os_str().is_empty() {
         return Err(format!("--map is required\n{USAGE}"));
     }
+    vajradb_connect::check_name(&c.name).map_err(|e| format!("--name: {e}"))?;
     Ok(c)
 }
 
@@ -156,6 +167,15 @@ fn run() -> Result<(), String> {
     rt.spawn(supervise(map, c.map.clone(), polling));
 
     let result = std::thread::scope(|s| {
+        if !c.health.is_zero() {
+            s.spawn(|| {
+                let written = vajradb_connect::health(&buffer, &counts, &c.name, c.health, &stop);
+                if let Err(e) = written {
+                    eprintln!("buffer {}: {e}", c.buffer.display());
+                    std::process::exit(1);
+                }
+            });
+        }
         let sender = s.spawn(|| {
             let unreadable = "values not finite";
             let (size, wait) = (c.batch_size, c.batch_wait);
@@ -227,6 +247,8 @@ async fn supervise(map: Map, path: PathBuf, polling: Polling) {
         for t in tasks {
             let _ = t.await;
         }
+        // Devices no longer in the map leave the health tags.
+        polling.counts.sources.lock().unwrap().clear();
         eprintln!(
             "reloaded {}: {} tags on {} devices",
             path.display(),
@@ -313,6 +335,8 @@ async fn poll_link(link: Link, mut devices: Vec<Polled>, p: Polling) {
         }
         due[i] = next;
         let readings = poll(&mut ctx, &link, d, &p).await;
+        let state = if d.down { BAD_NO_ANSWER } else { 0 };
+        p.counts.source(&format!("device/{}", d.device.name), state);
         // Fails only while stopping, when nothing more is taken.
         if !readings.is_empty() && p.tx.send(readings).is_err() {
             return;

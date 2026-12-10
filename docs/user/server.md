@@ -296,6 +296,8 @@ It never gives a path or a secret: not the data directory, nor the tokens file, 
 curl localhost:8650/metrics
 ```
 
+The connectors report their own state as tags, not metrics: see the health tags of the [MQTT](mqtt.md#health-tags), [OPC UA](opcua.md#health-tags) and [Modbus](modbus.md#health-tags) connectors.
+
 ```text
 # HELP vajradb_write_points_total Points in write requests, accepted or refused.
 # TYPE vajradb_write_points_total counter

@@ -12,5 +12,8 @@ serde_json.workspace = true
 twox-hash.workspace = true
 ureq = { workspace = true, features = ["rustls"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix.workspace = true
+
 [dev-dependencies]
 rcgen.workspace = true

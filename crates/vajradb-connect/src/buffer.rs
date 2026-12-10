@@ -31,6 +31,8 @@ const SEGMENT: u64 = 16 << 20;
 pub struct Mark {
     seg: u64,
     offset: u64,
+    /// Readings between the buffer's read position and this mark.
+    readings: u64,
 }
 
 /// Readings on disk, in append order, until [`Buffer::ack`] says the server has them. One
@@ -46,6 +48,8 @@ pub struct Buffer {
     /// The last segment, open for appending.
     file: File,
     read: Mark,
+    /// Readings appended and not yet taken.
+    unread: u64,
 }
 
 impl Buffer {
@@ -107,10 +111,12 @@ impl Buffer {
             Ok(b) if b.len() == 16 => Mark {
                 seg: u64::from_le_bytes(b[..8].try_into().unwrap()),
                 offset: u64::from_le_bytes(b[8..].try_into().unwrap()),
+                readings: 0,
             },
             _ => Mark {
                 seg: first,
                 offset: 0,
+                readings: 0,
             },
         };
         let read = match segments.iter().find(|(n, _)| *n == read.seg) {
@@ -118,14 +124,16 @@ impl Buffer {
             Some(&(seg, len)) => Mark {
                 seg,
                 offset: read.offset.min(len),
+                readings: 0,
             },
             // A crash between deleting a segment and moving past it.
             None => Mark {
                 seg: first,
                 offset: 0,
+                readings: 0,
             },
         };
-        Ok(Buffer {
+        let mut buffer = Buffer {
             dir: dir.to_path_buf(),
             _lock: lock,
             max: max_bytes,
@@ -133,7 +141,12 @@ impl Buffer {
             segments,
             file,
             read,
-        })
+            unread: 0,
+        };
+        // ponytail: counts the unread readings by reading them all, a few seconds for a full
+        // gigabyte; keep a count on disk if starting with a full buffer must be quick.
+        buffer.unread = buffer.walk(usize::MAX, false)?.1.readings;
+        Ok(buffer)
     }
 
     /// Appends `readings` as one record, not yet synced: call [`Buffer::sync`] before telling
@@ -172,6 +185,7 @@ impl Buffer {
         }
         self.file.write_all(&rec)?;
         self.segments.back_mut().unwrap().1 += len;
+        self.unread += readings.len() as u64;
         Ok(true)
     }
 
@@ -185,30 +199,52 @@ impl Buffer {
         self.segments.iter().map(|(_, len)| len).sum()
     }
 
+    /// Readings appended and not yet taken ([`Buffer::ack`]).
+    pub fn unread(&self) -> u64 {
+        self.unread
+    }
+
+    /// The earliest time among the oldest record the server has not taken (the readings
+    /// appended first), or `None` if it has taken everything.
+    pub fn oldest(&mut self) -> io::Result<Option<i64>> {
+        Ok(self.peek(1)?.0.iter().map(|r| r.t).min())
+    }
+
     /// The oldest readings the server has not taken, whole records of them in append order:
     /// records are added until there are at least `n` readings or none are left, so there may
     /// be more than `n`. Also returns where reading stopped, for [`Buffer::ack`]. Reading again
     /// without an ack returns the same readings. A record that fails its checksum, which only
     /// damage to the disk can cause in a segment that is not the last, ends its segment.
     pub fn peek(&mut self, n: usize) -> io::Result<(Vec<Reading>, Mark)> {
+        self.walk(n, true)
+    }
+
+    /// [`Buffer::peek`], keeping the readings only if `keep` (the mark counts them anyway).
+    fn walk(&mut self, n: usize, keep: bool) -> io::Result<(Vec<Reading>, Mark)> {
         let mut readings = vec![];
-        let mut mark = self.read;
+        let mut mark = Mark {
+            readings: 0,
+            ..self.read
+        };
         let (last, _) = *self.segments.back().unwrap();
         loop {
             let len = self.len(mark.seg);
             if mark.offset < len {
                 let mut f = BufReader::new(File::open(segment(&self.dir, mark.seg))?);
                 f.seek(SeekFrom::Start(mark.offset))?;
-                while readings.len() < n && mark.offset < len {
+                while (mark.readings as usize) < n && mark.offset < len {
                     let Some((rec, size)) = next(&mut f)? else {
                         mark.offset = len; // Damaged: skip the rest of the segment.
                         break;
                     };
-                    readings.extend(rec);
+                    mark.readings += rec.len() as u64;
+                    if keep {
+                        readings.extend(rec);
+                    }
                     mark.offset += size;
                 }
             }
-            if readings.len() >= n || mark.seg == last {
+            if mark.readings as usize >= n || mark.seg == last {
                 return Ok((readings, mark));
             }
             let i = self
@@ -219,6 +255,7 @@ impl Buffer {
             mark = Mark {
                 seg: self.segments[i + 1].0,
                 offset: 0,
+                ..mark
             };
         }
     }
@@ -228,6 +265,7 @@ impl Buffer {
     /// written but not synced: after a power loss, up to the last sync of the file system's
     /// own may be read again (sent twice), never skipped.
     pub fn ack(&mut self, mark: Mark) -> io::Result<()> {
+        self.unread = self.unread.saturating_sub(mark.readings);
         self.read = mark;
         while self.segments.len() > 1 {
             let (seg, len) = self.segments[0];
@@ -235,6 +273,7 @@ impl Buffer {
                 self.read = Mark {
                     seg: self.segments[1].0,
                     offset: 0,
+                    readings: 0,
                 };
             } else if seg == self.read.seg {
                 break;
@@ -468,6 +507,26 @@ mod tests {
         let (_, mark) = b.peek(appended as usize / 2).unwrap();
         b.ack(mark).unwrap();
         assert!(b.append(&readings(appended, 10)).unwrap());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn unread_readings_and_the_oldest_time_are_known_across_a_reopen() {
+        let dir = temp_dir("unread");
+        let mut b = Buffer::open(&dir, 40_000).unwrap();
+        assert_eq!((b.unread(), b.oldest().unwrap()), (0, None));
+        for i in 0..8 {
+            b.append(&readings(i * 100, 100)).unwrap();
+        }
+        assert_eq!((b.unread(), b.oldest().unwrap()), (800, Some(0)));
+        let (_, mark) = b.peek(250).unwrap();
+        b.ack(mark).unwrap();
+        assert_eq!((b.unread(), b.oldest().unwrap()), (500, Some(300)));
+        drop(b);
+        let mut b = Buffer::open(&dir, 40_000).unwrap();
+        assert_eq!((b.unread(), b.oldest().unwrap()), (500, Some(300)));
+        drain(&mut b, 150);
+        assert_eq!((b.unread(), b.oldest().unwrap()), (0, None));
         fs::remove_dir_all(&dir).unwrap();
     }
 
