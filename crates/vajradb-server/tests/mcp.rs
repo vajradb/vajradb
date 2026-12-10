@@ -973,7 +973,8 @@ fn server_counts_seals_and_files() {
     );
     for _ in 0..100 {
         s = call(&base, "server", json!({}));
-        if s["late_files"] == 1 {
+        // The late file is listed before its summary is written: wait for both.
+        if s["late_files"] == 1 && s["summary_files"] == 2 {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
