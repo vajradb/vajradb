@@ -10,9 +10,10 @@
 //! `serve` opens the directory as the server does ([`Server::open`]) and browses, searches and
 //! queries it over HTTP. Each child prints `scale <step> <seconds> <rss MB> <peak MB>` lines
 //! (memory from `/proc/self/status`, Linux), which the parent gathers into a table. Tags are
-//! defined one by one only up to `VAJRADB_SCALE_ONE_BY_ONE` tags (default 10000): today's
-//! catalog rewrites its file on every change. Directories go under `VAJRADB_SCALE_DIR`
-//! (default the target directory, on disk rather than a tmpfs) and are removed after.
+//! defined in one batch (`Catalog::define_all`, one transaction), and apart one by one (a
+//! transaction each) up to `VAJRADB_SCALE_ONE_BY_ONE` tags (default 10000). Directories go
+//! under `VAJRADB_SCALE_DIR` (default the target directory, on disk rather than a tmpfs) and
+//! are removed after.
 
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -138,24 +139,21 @@ fn build(n: usize, dir: &Path) {
         report("define_one_by_one", start);
         std::fs::remove_dir_all(&apart).unwrap();
     }
-    // ponytail: no batch definition in today's catalog, so the file is written whole, as one
-    // would be; the "after" run uses the catalog's batch instead.
+    let names: Vec<String> = (0..n).map(tag).collect();
     let start = Instant::now();
-    let mut text = String::new();
-    for i in 0..n {
-        text += &format!("{}\tswinging_door\t0.01\t0.01\t0\n", tag(i));
-    }
-    std::fs::write(dir.join("catalog.tsv"), text).unwrap();
-    report("define_batch_file", start);
+    let mut catalog = Catalog::open(dir).unwrap();
+    let defs = names.iter().map(|t| (t.as_str(), Some(settings()), None));
+    catalog.define_all(defs).unwrap();
+    report("define_batch", start);
+    drop(catalog);
 
     let start = Instant::now();
     let catalog = Arc::new(Catalog::open(dir).unwrap());
     let mut archive = Archive::open(&dir.join("archive"), Format::Vortex).unwrap();
     let lookup = catalog.clone();
     let mut snapshot = Snapshot::open(&dir.join("snapshot"), move |t| lookup.get(t), []).unwrap();
-    report("build_open_empty", start);
+    report("build_open", start);
 
-    let names: Vec<String> = (0..n).map(tag).collect();
     let (mut writes, mut seals) = (0.0, 0.0);
     let mut rounds = SEALS;
     let mut r = 0;
