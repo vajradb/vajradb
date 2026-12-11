@@ -27,6 +27,9 @@ pub struct Counts {
     pub sent: AtomicU64,
     pub not_in_catalog: AtomicU64,
     pub rejected: AtomicU64,
+    /// Readings the server refused one by one (400), found by splitting a refused batch, and
+    /// dropped.
+    pub refused: AtomicU64,
     /// When the server last took a batch, in milliseconds since the epoch; 0 before then.
     pub last_sent: AtomicI64,
     /// Each source's (broker, OPC UA server, device) state, by its name in the health tags:
@@ -46,7 +49,11 @@ impl Counts {
 /// `stop`, and removes from the buffer each batch the server takes or rejects. Readings of tags
 /// not in the catalog are dropped, except that a tag under [`ROOT`] (a health tag) is first
 /// defined, lossless, if the server lets the client (an `admin` token, or no tokens); once it
-/// refuses, nothing more is defined until the connector restarts. Health readings go in requests of their own, after the batch's
+/// refuses, nothing more is defined until the connector restarts. A batch the server rejects (a 4xx other than 401 and 403, such as
+/// a reading too far ahead of its clock) is halved and each half sent, recursing into a
+/// rejected half, so the good readings are stored and each reading rejected alone is logged
+/// with the server's message, counted as refused and dropped: about 2·log2(n) more requests per
+/// bad reading in a batch of n. Health readings go in requests of their own, after the batch's
 /// other readings, and are dropped on 403 (a token that may not write them), logged once
 /// until the server takes them again; the other readings are retried on 401 and 403. Times, milliseconds in the buffer, are sent in the unit the
 /// server gives with its catalog (rounded down to a second for seconds); a time that does not
@@ -89,12 +96,13 @@ pub fn send(
             let n = |a: &AtomicU64| a.load(Relaxed);
             eprintln!(
                 "readings: {} received, {} sent, {} skipped (tag not in the catalog), \
-                 {} rejected by the server, {} dropped (buffer full); {} {unreadable}; \
+                 {} rejected by the server, {} refused one by one, {} dropped (buffer full); {} {unreadable}; \
                  {} bytes buffered",
                 n(&counts.received),
                 n(&counts.sent),
                 n(&counts.not_in_catalog),
                 n(&counts.rejected),
+                n(&counts.refused),
                 n(&counts.dropped),
                 n(&counts.unreadable),
                 buffer.lock().unwrap().bytes(),
@@ -164,23 +172,26 @@ impl Sender<'_> {
         });
         // Health readings go in requests of their own, so a token that may not write them
         // (403) holds up nothing else.
-        let (health, readings) = batch.into_iter().partition(|r| r.tag.starts_with(ROOT));
-        if !self.post(readings, false) {
+        let (health, readings): (Vec<_>, Vec<_>) =
+            batch.into_iter().partition(|r| r.tag.starts_with(ROOT));
+        if !self.post(&readings, false) {
             return false;
         }
         // ponytail: stopped while health retries, the batch is acked: its health readings are
         // lost rather than its readings sent twice.
-        self.post(health, true);
+        self.post(&health, true);
         true
     }
 
-    /// Sends `batch`, retrying until the server takes it or rejects it; health readings
-    /// (`health`) are also dropped on 403, logged once until the server takes them again.
-    /// Returns `false` if stopped first: the server may or may not have it.
-    fn post(&mut self, batch: Vec<Reading>, health: bool) -> bool {
+    /// Sends `batch`, retrying until the server takes it or rejects it; a rejected batch is
+    /// halved and each half sent the same way, until each reading rejected is alone: it is
+    /// logged, counted as refused and dropped. Health readings (`health`) are also dropped on
+    /// 403, logged once until the server takes them again. Returns `false` if stopped first:
+    /// the server may or may not have some of it.
+    fn post(&mut self, batch: &[Reading], health: bool) -> bool {
         let mut backoff = Duration::from_secs(1);
         while !batch.is_empty() {
-            match self.client.send(&batch) {
+            match self.client.send(batch) {
                 Ok(()) => {
                     self.counts.sent.fetch_add(batch.len() as u64, Relaxed);
                     (self.counts.last_sent).store(crate::health::now_ms(), Relaxed);
@@ -190,9 +201,16 @@ impl Sender<'_> {
                     }
                     break;
                 }
+                // ponytail: halving costs about 2·log2(n) requests per bad reading; a 400 is
+                // rare (a broken source), so the server's answer is not parsed for names.
+                Err(Error::Rejected(_)) if batch.len() > 1 => {
+                    let (a, b) = batch.split_at(batch.len() / 2);
+                    return self.post(a, health) && self.post(b, health);
+                }
                 Err(Error::Rejected(e)) => {
-                    eprintln!("server rejected a batch of {} readings: {e}", batch.len());
-                    self.counts.rejected.fetch_add(batch.len() as u64, Relaxed);
+                    let r = &batch[0];
+                    eprintln!("dropping a reading of {:?} at {}: {e}", r.tag, r.t);
+                    self.counts.refused.fetch_add(1, Relaxed);
                     self.read_at = None; // A tag may have gone: read the catalog again.
                     break;
                 }

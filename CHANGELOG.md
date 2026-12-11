@@ -7,6 +7,7 @@ Every notable change to VajraDB is listed here. The format follows [Keep a Chang
 ### Changed
 
 - **OPC UA discovery rules match subtypes, and data types by name**: `type=` and `datatype=` in `vajradb-opcua browse --rules` also match the subtypes of the type named, read from the server's type hierarchy once per run, and `datatype=` takes a standard data type's name (`Double`, `Int32`, `Number`) as well as a node id. A rules file whose `type=` names a type with subtypes now matches more variables (docs/user/opcua.md, Discovery rules).
+- **Connectors keep the good readings of a refused batch**: when the server refuses a batch (`400`, such as one reading more than `--max-ahead` ahead of its clock), the connector splits it in halves until each refused reading is alone, sends the rest on, and logs, counts and drops the refused ones; they show in the new health tag `readings/refused`. Before, the whole batch was dropped and counted in `readings/rejected`, which now counts only health readings refused with 403 and times that do not fit the server's unit.
 
 ## [0.3.0] - 2026-12-10
 

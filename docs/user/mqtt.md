@@ -105,7 +105,8 @@ Every minute (`--health-ms`), the connector writes its own state as readings of 
 | `readings/sent` | Readings the server has taken, the health readings among them, since the connector started |
 | `readings/dropped` | Readings dropped because the buffer was full, since the connector started |
 | `readings/skipped` | Readings skipped because their tag is not in the server's catalog, since the connector started |
-| `readings/rejected` | Readings the server rejected, since the connector started |
+| `readings/rejected` | Readings dropped before or without the server storing them: health readings its token may not write (403), or a time that does not fit the server's unit, since the connector started |
+| `readings/refused` | Readings the server refused one at a time (400, such as one too far ahead of its clock), found by splitting a refused batch, and dropped, since the connector started |
 | `readings/unreadable` | Messages and Sparkplug B metrics that could not be read, since the connector started |
 | `buffer/readings`, `buffer/bytes` | Readings in the buffer the server has not taken yet, and the bytes the buffer holds on disk |
 | `buffer/oldest_age_seconds` | How old the oldest reading in the buffer is, by its time; 0 when the buffer is empty |
@@ -126,6 +127,6 @@ Nothing the connector has acknowledged to the broker is lost, whether the server
 - **When the buffer is full** (`--buffer-mb`), new readings are dropped, not old ones: the connector logs `BUFFER FULL` once, counts what it drops in its minute log line, and logs again when there is room. The messages are still acknowledged, so the broker does not hold them either. Size the buffer for the longest server outage you want to ride out: a reading takes 24 bytes plus its tag's name, and each message 12 more.
 - **A clean stop** (SIGTERM, Ctrl-C) stops reading from the broker, syncs and acknowledges what was accepted, disconnects, and exits 0. Messages the broker sends after that are not acknowledged, so it keeps them for the next session.
 - **At least once.** A batch sent when the connector is killed, or the server fails before answering, is sent again after the restart. A reading at a time that already has one replaces it, so the server keeps one copy.
-- A batch the server rejects is logged, counted and dropped; so are readings of tags not in the catalog (see [Tags](#tags)).
+- **A batch the server refuses** (`400`, such as one reading too far ahead of its clock) is split in halves, and each half sent, until each refused reading is alone: the good readings are stored, and each refused one is logged with the server's message, counted in `readings/refused` and dropped. Readings of tags not in the catalog are skipped (see [Tags](#tags)).
 
 The buffer is a directory of segment files, one small `read` file and a `lock` file; the connector cuts off a record torn by a crash when it opens the buffer. One connector owns a buffer directory: it holds a lock on it while it runs, and a second connector started on the same directory exits at once with an error naming it. The operating system releases the lock when the connector ends, however it ends, so a killed connector never leaves it held.

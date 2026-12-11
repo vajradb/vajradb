@@ -73,7 +73,7 @@ pub fn health(
 
 /// The health readings at time `t` (milliseconds since the epoch) of connector `name`, every
 /// one at `t` and Good unless said otherwise, under `_vajradb/connector/<name>/`:
-/// `readings/received`, `sent`, `dropped`, `skipped`, `rejected` and `unreadable` (running
+/// `readings/received`, `sent`, `dropped`, `skipped`, `rejected`, `refused` and `unreadable` (running
 /// totals since the connector started), `buffer/readings` and `buffer/bytes` (not yet taken by
 /// the server), `buffer/oldest_age_seconds` (`t` less the time of the oldest reading not taken,
 /// 0 if none), `last_send_time` (when the server last took a batch, in seconds since the epoch;
@@ -96,6 +96,7 @@ fn readings(buffer: &mut Buffer, counts: &Counts, name: &str, t: i64) -> io::Res
     add("readings/dropped", n(&counts.dropped), 0);
     add("readings/skipped", n(&counts.not_in_catalog), 0);
     add("readings/rejected", n(&counts.rejected), 0);
+    add("readings/refused", n(&counts.refused), 0);
     add("readings/unreadable", n(&counts.unreadable), 0);
     add("buffer/readings", buffer.unread() as f64, 0);
     add("buffer/bytes", buffer.bytes() as f64, 0);
@@ -168,6 +169,7 @@ mod tests {
         buffer.append(&[r(1_000), r(2_000)]).unwrap();
         let counts = Counts::default();
         counts.received.store(2, Relaxed);
+        counts.refused.store(1, Relaxed);
         counts.source("broker", 0);
         counts.source("device/pump1", 0x8005_0000);
         let all = readings(&mut buffer, &counts, "c1", 61_000).unwrap();
@@ -183,6 +185,7 @@ mod tests {
         assert!(all.iter().all(|r| r.t == 61_000));
         assert_eq!(got["readings/received"], (2.0, 0));
         assert_eq!(got["readings/sent"], (0.0, 0));
+        assert_eq!(got["readings/refused"], (1.0, 0));
         assert_eq!(got["buffer/readings"], (2.0, 0));
         assert_eq!(got["buffer/bytes"], (buffer.bytes() as f64, 0));
         assert_eq!(got["buffer/oldest_age_seconds"], (60.0, 0));

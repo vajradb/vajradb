@@ -226,7 +226,7 @@ curl -X POST localhost:8650/points -H 'Content-Type: application/json' -d '[
 - The answer, `204 No Content`, comes once the batch is on disk.
 - Readings may come in any order. One not later than its tag's last reading is **late**: it is stored exactly (not compressed) and merged in when the tag is read, older than sealed readings or not. A late reading at a time that already has one replaces it; of two at one time, the last written wins.
 - If any reading in a batch is rejected (unknown tag, a value that is not a number), the whole batch is rejected with `400` and a message, and nothing is stored.
-- A reading more than `--max-ahead` (10 minutes by default) ahead of the server's clock is rejected the same way, the message naming it: from a device or connector whose clock is wrong, it would become the tag's current value, make every real reading after it late, and keep the tag from counting as stale. A connector logs the rejected batch and drops it rather than retrying. To store future times on purpose (forecasts, say), start the server with `--max-ahead 0`.
+- A reading more than `--max-ahead` (10 minutes by default) ahead of the server's clock is rejected the same way, the message naming it: from a device or connector whose clock is wrong, it would become the tag's current value, make every real reading after it late, and keep the tag from counting as stale. A connector splits the rejected batch to store its other readings, and logs, counts and drops the readings rejected alone. To store future times on purpose (forecasts, say), start the server with `--max-ahead 0`.
 - JSON cannot express NaN or infinity, so such values cannot be sent over this API.
 
 ## Queries

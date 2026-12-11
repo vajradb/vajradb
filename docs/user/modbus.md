@@ -117,7 +117,8 @@ Every minute (`--health-ms`), the connector writes its own state as readings of 
 | `readings/sent` | Readings the server has taken, the health readings among them, since the connector started |
 | `readings/dropped` | Readings dropped because the buffer was full, since the connector started |
 | `readings/skipped` | Readings skipped because their tag is not in the server's catalog, since the connector started |
-| `readings/rejected` | Readings the server rejected, since the connector started |
+| `readings/rejected` | Readings dropped before or without the server storing them: health readings its token may not write (403), or a time that does not fit the server's unit, since the connector started |
+| `readings/refused` | Readings the server refused one at a time (400, such as one too far ahead of its clock), found by splitting a refused batch, and dropped, since the connector started |
 | `readings/unreadable` | Values that were not finite, since the connector started |
 | `buffer/readings`, `buffer/bytes` | Readings in the buffer the server has not taken yet, and the bytes the buffer holds on disk |
 | `buffer/oldest_age_seconds` | How old the oldest reading in the buffer is, by its time; 0 when the buffer is empty |
@@ -137,6 +138,7 @@ As for the other connectors:
 - **When the buffer is full** (`--buffer-mb`), new readings are dropped, not old ones: the connector logs `BUFFER FULL` once, counts what it drops, and logs again when there is room.
 - **A clean stop** (SIGTERM, Ctrl-C) stops polling, syncs the buffer and exits 0. What the VajraDB server has not taken stays in the buffer for the next start.
 - **At least once** to the VajraDB server: a batch may be sent twice, and the server keeps one copy.
+- **A batch the server refuses** (`400`) is split until each refused reading is alone; the rest are stored, and each refused one is logged, counted in `readings/refused` and dropped, as for the [MQTT connector](mqtt.md#delivery).
 - **One connector per buffer.** The connector holds a lock on its buffer directory while it runs; a second one started on the same directory exits with an error naming it.
 - **While the connector is stopped nothing is read**: Modbus devices keep no history, so the trend shows a gap.
 
