@@ -42,7 +42,7 @@ fn open(dir: &Path) -> (Arc<RwLock<Catalog>>, Archive, Snapshot) {
     let catalog = Arc::new(RwLock::new(Catalog::open(dir).unwrap()));
     let archive = Archive::open(&dir.join("archive"), Format::Vortex).unwrap();
     let sealed: Vec<_> = (catalog.read().unwrap().tags())
-        .filter_map(|(tag, _)| Some((tag.to_string(), archive.summaries(tag).last()?.last)))
+        .filter_map(|(tag, _)| Some((tag.clone(), archive.summaries(&tag).last()?.last)))
         .collect();
     let lookup = catalog.clone();
     let snapshot = Snapshot::open(

@@ -33,6 +33,8 @@ futures = "0.3"
 parquet = { version = "60.2", default-features = false, features = ["arrow", "snap", "zstd"] }
 prost = "0.14"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "crypto", "pem"] }
+# The catalog: one file, ACID, pure Rust, its file format stable; see docs/design.md.
+redb = "5.0.1"
 # MCP for AI agents: the official SDK, its Streamable HTTP server mounted in the HTTP API.
 rmcp = { version = "3.12", default-features = false, features = ["server", "transport-streamable-http-server"] }
 rumqttc = { version = "0.25", default-features = false }

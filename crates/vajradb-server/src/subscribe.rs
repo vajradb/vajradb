@@ -163,19 +163,10 @@ pub(crate) async fn subscribe(
                 return (StatusCode::BAD_REQUEST, format!("after: {e}")).into_response();
             }
             Some(Ok(after)) => {
-                let under = (catalog.tags())
-                    .map(|(t, _)| t)
-                    .filter(|t| {
-                        filter
-                            .path
-                            .as_ref()
-                            .is_some_and(|p| t.starts_with(p.as_str()))
-                    })
-                    .filter(|t| !filter.tags.contains(*t));
-                let tags: Vec<String> = (filter.tags.iter().map(String::as_str))
-                    .chain(under)
-                    .map(String::from)
-                    .collect();
+                let under = (filter.path.iter())
+                    .flat_map(|p| catalog.tags_under(p).map(|t| t.0))
+                    .filter(|t| !filter.tags.contains(t));
+                let tags: Vec<String> = filter.tags.iter().cloned().chain(under).collect();
                 if tags.len() > MAX_TAGS {
                     let message = format!("after: a cursor covers at most {MAX_TAGS} tags");
                     return (StatusCode::BAD_REQUEST, message).into_response();

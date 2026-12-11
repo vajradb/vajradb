@@ -1,17 +1,18 @@
-//! Data directories written by 0.1 open in later releases (the versioning policy in
-//! docs/design.md): `fixtures/data-0.1` is a small data directory written by 0.1, and this test
-//! opens a copy as the server does and reads every reading back within its tag's bound.
+//! Data directories written by 0.4 open in later releases (the versioning policy in
+//! docs/design.md, which 0.4 restarts: it does not open a directory from 0.3 or earlier):
+//! `fixtures/data-0.4` is a small data directory written by 0.4, and this test opens a copy as
+//! the server does and reads every reading back within its tag's bound.
 //!
 //! The fixture holds three tags (swinging door, deadband, lossless), an archive file in each
 //! format, a Bad stretch, late readings sealed and unsealed, and readings left in the
-//! write-ahead log. `write_fixture` writes it; until 0.1.0 is released, regenerate it whenever
-//! the on-disk format changes:
+//! write-ahead log. `write_fixture` writes it; until 0.4.0 is released, regenerate it whenever
+//! the on-disk format changes (moving storage to tag ids will):
 //!
 //! ```sh
 //! cargo test -p vajradb --test compat -- --ignored write_fixture
 //! ```
 //!
-//! Once 0.1.0 is released, the fixture is never regenerated: a release that cannot open it
+//! Once 0.4.0 is released, the fixture is never regenerated: a release that cannot open it
 //! breaks the policy. A later format gets a fixture of its own next to it.
 
 use std::fs;
@@ -93,7 +94,7 @@ fn late(n: usize) -> Vec<Reading> {
 }
 
 fn fixture() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/data-0.1")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/data-0.4")
 }
 
 /// Opens the data directory as the server does: catalog, archive (new files in `format`),
@@ -103,9 +104,9 @@ fn open(dir: &Path, format: Format) -> (Catalog, Archive, Snapshot) {
     let archive = Archive::open(&dir.join("archive"), format).unwrap();
     let sealed: Vec<_> = catalog
         .tags()
-        .filter_map(|(tag, _)| Some((tag.to_string(), archive.summaries(tag).last()?.last)))
+        .filter_map(|(tag, _)| Some((tag.clone(), archive.summaries(&tag).last()?.last)))
         .collect();
-    let settings: Vec<_> = catalog.tags().map(|(t, s)| (t.to_string(), s)).collect();
+    let settings: Vec<_> = catalog.tags().collect();
     let lookup = move |tag: &str| settings.iter().find(|(t, _)| t == tag).map(|(_, s)| *s);
     let snapshot = Snapshot::open(&dir.join("snapshot"), lookup, sealed).unwrap();
     (catalog, archive, snapshot)
@@ -119,7 +120,7 @@ fn write(snapshot: &mut Snapshot, readings: &[Reading]) {
     snapshot.write(&points).unwrap();
 }
 
-/// Writes `fixtures/data-0.1` afresh.
+/// Writes `fixtures/data-0.4` afresh.
 #[test]
 #[ignore = "writes the fixture; see the module docs"]
 fn write_fixture() {
@@ -183,20 +184,18 @@ fn copy_dir(from: &Path, to: &Path) {
 }
 
 #[test]
-fn a_0_1_data_directory_opens() {
+fn a_0_4_data_directory_opens() {
     // Opening writes (a torn log tail is cut, crash leftovers removed): work on a copy.
     let dir = std::env::temp_dir().join(format!("vajradb-compat-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     copy_dir(&fixture(), &dir);
     let _lock = vajradb::lock(&dir).unwrap();
     let (catalog, mut archive, mut snapshot) = open(&dir, Format::Vortex);
-    // The fixture records its unit; a directory from before units opens as milliseconds too.
-    assert!(fixture().join("time_unit").exists());
     assert_eq!(catalog.unit(), Unit::Milliseconds);
-
-    let mut tags: Vec<_> = catalog.tags().map(|(t, s)| (t.to_string(), s)).collect();
-    tags.sort_by(|a, b| a.0.cmp(&b.0));
+    let tags: Vec<_> = catalog.tags().collect();
     assert_eq!(tags, TAGS.map(|(t, s)| (t.to_string(), s)));
+    let ids = TAGS.map(|(t, _)| catalog.id(t));
+    assert_eq!(ids, [Some(0), Some(1), Some(2)]);
 
     let sealed: Vec<_> = [0, 1].into_iter().flat_map(phase).collect();
     let all: Vec<_> = [0, 1, 2].into_iter().flat_map(phase).collect();
@@ -221,7 +220,7 @@ fn a_0_1_data_directory_opens() {
             for (_, t, v, _) in of_tag(&lates) {
                 assert_eq!(series.at(t), Some((Some(v), GOOD)), "{tag}: late at {t}");
             }
-            // Plot and time-weighted from 0.1's summaries (without the times of min and
+            // Plot and time-weighted from the fixture's summaries (without the times of min and
             // max: plot reads those blocks) answer as the points do.
             for (start, end) in [(0, 2490), (5, 1995), (1000, 1990), (i64::MIN, i64::MAX)] {
                 let codec = settings.codec;

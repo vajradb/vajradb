@@ -577,7 +577,7 @@ impl Historian {
                 let t = {
                     let catalog = db.catalog.read().unwrap();
                     let s = catalog.get(&a.tag).ok_or(format!("no tag {:?}", a.tag))?;
-                    api::TagSettings::of(&a.tag, s, catalog.metadata(&a.tag).unwrap())
+                    api::TagSettings::of(&a.tag, s, &catalog.metadata(&a.tag).unwrap())
                 };
                 // The lock may wait on a seal: off the async threads' work.
                 let current = tokio::task::block_in_place(|| {

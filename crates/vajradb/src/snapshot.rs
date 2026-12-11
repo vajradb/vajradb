@@ -820,7 +820,8 @@ mod tests {
         for &p in &raw[250..] {
             s.write(&[("line", p, GOOD), ("step", p, GOOD)]).unwrap();
         }
-        drop(s); // and the unsealed half survives a restart
+        // The unsealed half survives a restart (the catalog's file opens once at a time).
+        drop((s, catalog));
         let (_, mut s) = open();
         s.seal(|b| {
             blocks.extend(b);

@@ -753,7 +753,7 @@ fn metadata(a: &Args, file: &str) -> Result<()> {
 /// Every tag's new metadata is checked ([`vajradb::catalog::Metadata::check`]) before any is written. Returns how
 /// many tags were set, and the tags not in the catalog.
 fn metadata_offline<'a>(dir: &Path, lines: &'a [TagMetadata]) -> Result<(usize, Vec<&'a str>)> {
-    if !dir.join("catalog.tsv").exists() && !dir.join("time_unit").exists() {
+    if !Catalog::exists(dir) {
         return Err(format!("{}: no such data directory", dir.display()).into());
     }
     let _lock = vajradb::lock(dir)?;
@@ -767,7 +767,7 @@ fn metadata_offline<'a>(dir: &Path, lines: &'a [TagMetadata]) -> Result<(usize, 
         if m.description.is_none() && m.unit.is_none() && m.labels.is_none() {
             continue;
         }
-        let mut new = old.clone();
+        let mut new = old;
         if let Some(d) = &m.description {
             new.description = d.clone();
         }
@@ -780,12 +780,8 @@ fn metadata_offline<'a>(dir: &Path, lines: &'a [TagMetadata]) -> Result<(usize, 
         new.check().map_err(|e| format!("{}: {e}", m.tag))?;
         changes.push((m.tag.as_str(), new));
     }
-    // ponytail: the catalog is rewritten once per tag; one rewrite for all if files of many
-    // thousands of tags make this slow.
     let set = changes.len();
-    for (tag, new) in changes {
-        catalog.define(tag, None, Some(new))?;
-    }
+    catalog.define_all(changes.into_iter().map(|(tag, new)| (tag, None, Some(new))))?;
     Ok((set, skipped))
 }
 
@@ -854,7 +850,7 @@ fn settings(a: &Args, file: &str) -> Result<()> {
     let lines = settings_file(&text).map_err(|e| format!("{file}: {e}"))?;
     let new = match a.offline()? {
         Some(dir) => {
-            if !dir.join("catalog.tsv").exists() && !dir.join("time_unit").exists() {
+            if !Catalog::exists(dir) {
                 return Err(format!("{}: no such data directory", dir.display()).into());
             }
             let _lock = vajradb::lock(dir)?;
@@ -867,10 +863,7 @@ fn settings(a: &Args, file: &str) -> Result<()> {
                         .map_err(|e| format!("{}: {e}", t.tag))
                 })
                 .collect::<std::result::Result<Vec<_>, _>>()?;
-            // ponytail: the catalog is rewritten once per tag, as `metadata --dir` does.
-            for (tag, s, _) in &changes {
-                catalog.define(tag, Some(*s), None)?;
-            }
+            catalog.define_all(changes.iter().map(|(tag, s, _)| (*tag, Some(*s), None)))?;
             changes.iter().filter(|c| c.2).count()
         }
         None => {
@@ -1038,12 +1031,8 @@ fn import_offline(
                 return Err(format!("{tag}: not in the catalog; give --codec to define it").into());
             }
         }
-        for tag in &tags {
-            if let Some(s) = tag.settings {
-                catalog.set(&tag.name, s)?;
-            }
-        }
-        Ok(())
+        let defs = (tags.iter()).filter_map(|t| Some((t.name.as_str(), Some(t.settings?), None)));
+        catalog.define_all(defs)
     })?;
     let Dir {
         snapshot, archive, ..
@@ -1088,13 +1077,11 @@ impl Dir {
         prepare: impl FnOnce(&mut Catalog) -> Result<()>,
     ) -> Result<Dir> {
         let lock = vajradb::lock(dir)?;
-        // A directory is new until it has a catalog or a unit (see `Catalog::open_in`).
-        let new = !dir.join("catalog.tsv").exists() && !dir.join("time_unit").exists();
+        let new = !Catalog::exists(dir);
         let mut catalog = Catalog::open_in(dir, unit.filter(|_| new))?;
         prepare(&mut catalog)?;
         let archive = Archive::open(&dir.join("archive"), format)?;
-        let known: HashMap<String, Settings> =
-            catalog.tags().map(|(t, s)| (t.to_string(), s)).collect();
+        let known: HashMap<String, Settings> = catalog.tags().collect();
         let sealed: Vec<_> = known
             .keys()
             .filter_map(|tag| Some((tag.clone(), archive.summaries(tag).last()?.last)))
@@ -1178,7 +1165,7 @@ fn stopped(a: &Args, command: &str) -> Result<Dir> {
     if let Some(f) = a.files.first() {
         return Err(format!("{command} takes no file: {f:?}\n{USAGE}").into());
     }
-    if !dir.join("catalog.tsv").exists() && !dir.join("time_unit").exists() {
+    if !Catalog::exists(dir) {
         return Err(format!("{}: no such data directory", dir.display()).into());
     }
     let format = match a.get("--format") {
@@ -1641,7 +1628,7 @@ impl Source {
                     serde_json::from_slice(&server.send("GET", "/tags", b"")?)?;
                 tags.into_iter().map(|s| s.tag).collect()
             }
-            Source::Dir(d) => d.catalog.tags().map(|(t, _)| t.to_string()).collect(),
+            Source::Dir(d) => d.catalog.tags().map(|(t, _)| t).collect(),
         })
     }
 

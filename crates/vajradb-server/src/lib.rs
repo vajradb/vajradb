@@ -242,7 +242,7 @@ impl Db {
             .read()
             .unwrap()
             .tags()
-            .filter_map(|(tag, _)| Some((tag.to_string(), archive.summaries(tag).last()?.last)))
+            .filter_map(|(tag, _)| Some((tag.clone(), archive.summaries(&tag).last()?.last)))
             .collect();
         let lookup = catalog.clone();
         let snapshot = Snapshot::open(
@@ -401,7 +401,7 @@ impl Db {
     ) -> vajradb::file::Result<Option<Purged>> {
         let copy = self.store.lock().unwrap().archive.clone();
         let codecs: HashMap<String, Codec> = (self.catalog.read().unwrap().tags())
-            .map(|(tag, s)| (tag.to_string(), s.codec))
+            .map(|(tag, s)| (tag, s.codec))
             .collect();
         let change = prepare(&copy, &|tag| codecs.get(tag).copied());
         drop(copy); // a reader of the old files, which the removal would wait for

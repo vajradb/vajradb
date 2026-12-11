@@ -5,8 +5,8 @@ VajraDB keeps recent readings in a write-ahead log and seals them periodically i
 ```text
 data/
   lock                              held by the process that has the directory open
-  catalog.tsv                       tags, their settings and metadata
-  time_unit                         the unit of every timestamp: s, ms, us or ns
+  catalog.redb                      tags, their ids, settings and metadata, and the
+                                      unit of every timestamp: s, ms, us or ns
   snapshot/wal                      recent readings, not yet sealed
   archive/<hash>.vortex             one file per seal, or several merged, all tags
   archive/<hash>.summary.vortex     per-tag summaries of that file
@@ -18,17 +18,21 @@ data/
 
 One process at a time opens a data directory: the server while it runs, or `vajradb-cli import --dir` / `export --dir` while the server is stopped. It holds a lock on the `lock` file, which the operating system releases when the process ends, however it ends; a second process exits with an error naming the directory. Deleting the `lock` file does not unlock it, and it never needs deleting.
 
-A data directory written by VajraDB 0.1 or later opens in every later release as it is, with no migration step. Going back to an older release after a newer one has written to the directory is not supported, so back it up before upgrading if you might (see [Versioning](../design.md#versioning)).
+A data directory written by VajraDB 0.4 or later opens in every later release as it is, with no migration step. A directory written by 0.3 or earlier does not open in 0.4 or later: export it with `vajradb-cli export --dir` of the release that wrote it, then `vajradb-cli import --dir` the export into a new directory with the new release ([The command-line tool](cli.md)). Going back to an older release after a newer one has written to the directory is not supported, so back it up before upgrading if you might (see [Versioning](../design.md#versioning)).
 
 ## Other files in the directory
 
-VajraDB reads, writes and removes only the names listed above, and their temporary files: `catalog.tsv.tmp` and `time_unit.tmp` while those are written, and in `archive/` a name above with `.tmp` added while it is written. `<hash>` and `<seq>` are 16 lowercase hexadecimal digits, and `vortex` may be `parquet`. When the archive opens, it removes the temporary files a crash left behind, and a data or late file whose summary was never written (a crash mid-seal); a compaction or merge removes the files it replaced, and the journal names only files of the archive's own.
+VajraDB reads, writes and removes only the names listed above, and their temporary files: in `archive/` a name above with `.tmp` added while it is written. `<hash>` and `<seq>` are 16 lowercase hexadecimal digits, and `vortex` may be `parquet`. When the archive opens, it removes the temporary files a crash left behind, and a data or late file whose summary was never written (a crash mid-seal); a compaction or merge removes the files it replaced, and the journal names only files of the archive's own.
 
 Any other file or folder, at the top level or in `archive/`, is left alone: VajraDB never reads, moves or removes it, and it does not stop the directory from opening. A backup agent's marker, another tool's notes or exports, or a folder of copies can sit beside VajraDB's files. Keep them out of `snapshot/`, and do not give them names of the shapes above: `archive/notes.vortex` is left alone, but `archive/0123456789abcdef.vortex` is taken for an archive file. Files of other tools count toward the data directory's size in [`GET /server`](server.md), but not among its data, late or summary files.
 
 ## The time unit
 
-`time_unit` holds the unit of every timestamp in the directory, as one word and a newline: `s`, `ms`, `us` or `ns` (whole seconds, milliseconds, microseconds or nanoseconds since the Unix epoch). It is written once, when the directory is created, and never changes. A directory without it, made by a version from before units were recorded, is in milliseconds; the file is added the first time such a directory is opened. Do not edit it: changing it does not convert the stored times, it only misreads them (see [Time unit](server.md#time-unit)).
+The catalog holds the unit of every timestamp in the directory: `s`, `ms`, `us` or `ns` (whole seconds, milliseconds, microseconds or nanoseconds since the Unix epoch). It is set when the directory is created and never changes: storing times in another unit is an export and an import (see [Time unit](server.md#time-unit)).
+
+## The catalog
+
+`catalog.redb` is a [redb](https://www.redb.org) database: each tag's name, its id (a number given when the tag is defined, in order, never given again after the tag is deleted), its settings and its metadata, and the directory's time unit. Every change is on disk before it is acknowledged, and a crash leaves it as it was before or after the change, never between. It is not a text file to edit: tags are defined and changed through the server, or with `vajradb-cli settings --dir` and `metadata --dir` while the server is stopped ([Tags and compression](tags.md)).
 
 ## The write-ahead log
 

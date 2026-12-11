@@ -336,7 +336,7 @@ pub(crate) fn families(db: &Db) -> Vec<Family> {
         m.stale_tags.load(Relaxed) as f64,
     );
 
-    let tags = db.catalog.read().unwrap().tags().count();
+    let tags = db.catalog.read().unwrap().len();
     out.one(
         "vajradb_tags",
         "Tags defined in the catalog.",

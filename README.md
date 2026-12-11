@@ -25,7 +25,7 @@ The library's modules (`crates/vajradb/src`):
 |---|---|
 | `codec` | Error-bounded compression. Today: swinging door and `pla` (segments that need not connect) for continuous tags and deadband for step tags, all snapping to a per-tag grid, and a benchmark that measures how many points they keep (`cargo run -p vajradb-cli -- bench`) |
 | `file` | Kept points as Arrow record batches, written to and read from Vortex and Parquet files; lossless values come back bit for bit |
-| `catalog` | The tags, their settings (codec, error bound, step) and metadata (description, unit, labels, how long a tag may go without a reading), in a text file that survives restarts |
+| `catalog` | The tags, their settings (codec, error bound, step) and metadata (description, unit, labels, how long a tag may go without a reading), each with an id, in one database file (redb) |
 | `snapshot` | Each tag's current value and unsealed points with their quality, behind a write-ahead log that survives a crash, compressed as they arrive and sealed into blocks for the archive |
 | `archive` | Sealed blocks in immutable Vortex or Parquet files, one per seal, with per-tag summaries (min, max, first, last, time-weighted integral) for aggregates; late readings in files of their own, folded in by compaction; small files merged as they pile up; deleted tags hidden, then purged from disk in bounded steps |
 | `query` | The historian queries over a tag's sealed and unsealed points: recorded, interpolated, plot values, time-weighted aggregates, statistics per interval |

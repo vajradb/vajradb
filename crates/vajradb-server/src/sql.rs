@@ -649,9 +649,7 @@ fn table(schema: Schema, columns: Vec<ArrayRef>) -> Result<MemTable> {
 fn tables(db: &Db, unit: Unit) -> Result<(MemTable, MemTable)> {
     let catalog: Vec<_> = {
         let c = db.catalog.read().unwrap();
-        c.tags()
-            .map(|(t, s)| (t.to_string(), s, c.metadata(t).unwrap().clone()))
-            .collect()
+        c.tags_under("").collect()
     };
     let current: Vec<_> = {
         let store = db.store.lock().unwrap();

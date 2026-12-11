@@ -24,6 +24,7 @@ use arrow_array::{
     TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt32Array,
 };
 use serde_json::{Value, json};
+use vajradb::catalog::{Catalog, Codec, Unit};
 use vajradb::codec::interpolate;
 
 struct Server {
@@ -528,10 +529,7 @@ fn import_converts_times_to_the_unit_of_a_directory_and_a_server() {
     ok(&[
         "import", "--dir", d, "--unit", "s", "--codec", "lossless", &first,
     ]);
-    assert_eq!(
-        std::fs::read_to_string(data.join("time_unit")).unwrap(),
-        "s\n"
-    );
+    assert_eq!(Catalog::open(&data).unwrap().unit(), Unit::Seconds);
     // Finer times into it: converted when whole seconds, else refused, naming the line, and
     // nothing of the file is written.
     let ms = csv(&dir, "ms.csv", &[(t0 * 1000 + 2000, 3.0)]);
@@ -595,9 +593,11 @@ fn import_converts_times_to_the_unit_of_a_directory_and_a_server() {
         "60",
         &first,
     ]);
-    let catalog = std::fs::read_to_string(ns.join("catalog.tsv")).unwrap();
-    assert!(catalog.contains("TI-2\tswinging_door\t1\t"), "{catalog}");
-    assert!(catalog.contains("\t60000000000\n"), "{catalog}");
+    let s = Catalog::open(&ns).unwrap().get("TI-2").unwrap();
+    assert_eq!(
+        (s.codec, s.dev, s.max_gap),
+        (Codec::SwingingDoor, 1.0, 60_000_000_000)
+    );
     let huge = csv(&dir, "huge.csv", &[(t0 + 10, 1.0), (10_000_000_000, 1.0)]);
     let (success, text) = cli(&["import", "--dir", n, "--unit", "s", "--tag", "TI-2", &huge]);
     assert!(!success, "{text}");
@@ -1106,8 +1106,8 @@ fn exports_name_their_unit_and_import_converts_from_it() {
         &path("ms.parquet"),
     ]);
     assert_eq!(
-        std::fs::read_to_string(dir.join("us/time_unit")).unwrap(),
-        "ms\n"
+        Catalog::open(&dir.join("us")).unwrap().unit(),
+        Unit::Milliseconds
     );
     ok(&[
         "import",
@@ -1563,14 +1563,26 @@ fn copy_dir(from: &Path, to: &Path) {
     }
 }
 
-/// Every file of a data directory but the lock, by path, with its bytes.
-fn contents(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+/// What a data directory holds: every file but the lock and the catalog, by path, with its
+/// bytes, and the catalog's tags with their ids, settings and metadata. The catalog's file is
+/// compared through `Catalog`, since redb rewrites its header whenever it is opened for writing.
+type Contents = (BTreeMap<PathBuf, Vec<u8>>, Vec<String>);
+
+fn contents(dir: &Path) -> Contents {
+    let catalog = Catalog::open(dir).unwrap();
+    let tags = (catalog.tags_under(""))
+        .map(|(t, s, m)| format!("{t} {:?} {s:?} {m:?}", catalog.id(&t)))
+        .collect();
+    (files(dir), tags)
+}
+
+fn files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     let mut all = BTreeMap::new();
     for e in std::fs::read_dir(dir).unwrap() {
         let e = e.unwrap();
         if e.file_type().unwrap().is_dir() {
-            all.extend(contents(&e.path()));
-        } else if e.file_name() != "lock" {
+            all.extend(files(&e.path()));
+        } else if e.file_name() != "lock" && e.file_name() != "catalog.redb" {
             all.insert(e.path(), std::fs::read(e.path()).unwrap());
         }
     }
@@ -1738,9 +1750,9 @@ fn purge_removes_deleted_history_through_a_kill() {
 }
 
 #[test]
-fn purge_leaves_a_directory_from_0_1_as_it_is() {
-    let dir = temp_dir("purge-0.1");
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../vajradb/tests/fixtures/data-0.1");
+fn purge_leaves_a_directory_from_0_4_as_it_is() {
+    let dir = temp_dir("purge-0.4");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../vajradb/tests/fixtures/data-0.4");
     let data = dir.join("data");
     copy_dir(&fixture, &data);
     let before = contents(&data);

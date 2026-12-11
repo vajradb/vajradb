@@ -180,12 +180,7 @@ pub(crate) fn tags_under<'a>(
     catalog: &'a Catalog,
     prefix: &'a str,
 ) -> impl Iterator<Item = TagSettings> + 'a {
-    // ponytail: a scan of the catalog; a range over the sorted names if catalogs grow past
-    // hundreds of thousands of tags.
-    catalog
-        .tags()
-        .filter(move |(t, _)| t.starts_with(prefix))
-        .map(|(t, s)| TagSettings::of(t, s, catalog.metadata(t).unwrap()))
+    (catalog.tags_under(prefix)).map(|(t, s, m)| TagSettings::of(&t, s, &m))
 }
 
 /// The header of `GET /tags` naming the unit of the server's timestamps (`s`, `ms`, `us` or
@@ -267,14 +262,14 @@ pub(crate) fn stale_in(
 ) -> HashMap<String, Option<i64>> {
     let now = since_epoch(SystemTime::now(), catalog.unit());
     let mut stale = HashMap::new();
-    for (tag, _) in catalog.tags() {
-        let after = catalog.metadata(tag).unwrap().stale_after;
+    for (tag, _, m) in catalog.tags_under("") {
+        let after = m.stale_after;
         let Some(age) = age.or((after != 0).then_some(after)) else {
             continue;
         };
-        let last = snapshot.current(tag).map(|c| c.0.0);
+        let last = snapshot.current(&tag).map(|c| c.0.0);
         if Metadata::is_stale(last, now, age) {
-            stale.insert(tag.to_string(), last);
+            stale.insert(tag, last);
         }
     }
     stale
@@ -363,7 +358,7 @@ pub(crate) fn define(db: &Db, tags: &Tags, t: &TagSettings) -> Answer<()> {
         None => None,
     };
     let mut catalog = db.catalog.write().unwrap();
-    let old = catalog.metadata(&t.tag).cloned();
+    let old = catalog.metadata(&t.tag);
     if settings.is_none() && old.is_none() {
         let tag = &t.tag;
         return Err(ApiError(

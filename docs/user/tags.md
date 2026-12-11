@@ -39,16 +39,16 @@ How much space this saves depends on the data. On eight public datasets, at 1% o
 
 ## Setting a tag's codec
 
-A tag must be in the catalog before readings for it are accepted. The catalog is a text file, `catalog.tsv`, with one tag per line: its name, codec (`swinging_door`, `pla`, `deadband` or `lossless`), `dev`, `step` and `max_gap`, separated by tabs:
+A tag must be in the catalog before readings for it are accepted. The catalog ([Data on disk](data-on-disk.md#the-catalog)) holds each tag's name, codec (`swinging_door`, `pla`, `deadband` or `lossless`), `dev`, `step` and `max_gap`:
 
 ```text
-# tag	codec	dev	step	max_gap
-plant/area1/TI-101	swinging_door	0.2	0.01	60000
-plant/area1/FV-101	deadband	0.5	0.1	0
-plant/area1/FQ-200	lossless	0	0	0
+tag                 codec          dev  step  max_gap
+plant/area1/TI-101  swinging_door  0.2  0.01  60000
+plant/area1/FV-101  deadband       0.5  0.1   0
+plant/area1/FQ-200  lossless       0    0     0
 ```
 
-`dev` must be at least 0, `step` from 0 to twice `dev`, and `max_gap` at least 0; all three are ignored for lossless tags. A line without `max_gap`, as in catalogs written before it existed, means 0. Tag names can be up to 65,535 bytes and contain anything but control characters. Tags are added or changed through the server (`PUT /tags`, see [Running the server](server.md)), with `vajradb-cli import --codec` (see [The command-line tool](cli.md)), or by editing the file while the server is stopped. A change of settings takes effect at the tag's next sealed block.
+`dev` must be at least 0, `step` from 0 to twice `dev`, and `max_gap` at least 0; all three are ignored for lossless tags. Tag names can be up to 65,535 bytes and contain anything but control characters. Tags are added or changed through the server (`PUT /tags`, see [Running the server](server.md)), with `vajradb-cli import --codec`, or from a file with `vajradb-cli settings`, through a server or into a stopped directory with `--dir` (see [The command-line tool](cli.md)). A change of settings takes effect at the tag's next sealed block.
 
 ## Names, paths and metadata
 
@@ -61,14 +61,6 @@ A tag can also say what it measures, for the people and AI agents looking for it
 - **labels**, `key=value` pairs, such as `area=1` and `kind=pump`.
 
 All three are optional, and none may hold control characters (tabs, line breaks); a label's key is not empty and has no `=`. They are set with `PUT /tags` or MCP's `define_tag` (on their own, without the settings, see [Running the server](server.md#tags)), loaded from a file with [`vajradb-cli metadata`](cli.md#metadata) (through a server, or into a stopped directory with `--dir`) (which [`vajradb-opcua browse --metadata`](opcua.md#browse-a-server-for-its-nodes) writes from what the OPC UA server knows), and returned by `GET /tags`, the [SQL](sql.md) `tags` table and MCP. `GET /tags?search=...` and MCP's `find_tags` search names, descriptions, units and labels ([Finding tags](server.md#finding-tags)).
-
-In `catalog.tsv` they follow `max_gap`, only on the lines of tags that have them: the description, the unit, the expected interval if set (below), then a column per label:
-
-```text
-plant/area1/pump3/flow	pla	0.5	0.1	0	Pump 3 discharge flow	m3/h	60000	area=1	kind=pump
-```
-
-The expected interval is the only column after the unit without `=`, so a line without it, as written before it existed, reads as it did.
 
 ## Tags that stop updating
 
