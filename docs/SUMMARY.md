@@ -24,3 +24,4 @@
 
 - [Design](design.md)
 - [Compression](compression.md)
+- [Scale](scale.md)
