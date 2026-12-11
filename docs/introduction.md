@@ -1,12 +1,15 @@
 # VajraDB
 
-VajraDB is an open-source time-series historian for industrial data: readings from sensors, PLCs and plant systems, stored one series per tag, small on disk, with a guaranteed error.
+**Plant data infrastructure on an AI-ready historian foundation.**\
+Open source (Apache 2.0), with your data in open formats.
+
+At its core, VajraDB is a time-series historian for industrial data: readings from sensors, PLCs and plant systems, stored one series per tag, small on disk, with a guaranteed error.
 
 Each tag says how far a stored value may stray from what the sensor reported. VajraDB keeps only the points it needs to stay within that bound, stores what is left in open columnar files ([Vortex](https://github.com/vortex-data/vortex)), and keeps each reading's quality code alongside it. Tags that need every reading are stored losslessly, bit for bit.
 
 ## Status
 
-VajraDB 0.2 is the current release: a Rust library, the historian server built on it, MQTT, OPC UA and Modbus connectors and a command-line tool.
+VajraDB 0.3 is the current release: a Rust library, the historian server built on it, MQTT, OPC UA and Modbus connectors and a command-line tool.
 
 | Part | State |
 |---|---|
