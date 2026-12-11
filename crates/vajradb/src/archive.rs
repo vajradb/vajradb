@@ -94,7 +94,16 @@ const SMALL: usize = 1 << 19;
 /// Small data files that make [`Archive::write`] merge them first.
 const MERGE_AT: usize = 64;
 
-/// Most rows a merge reads, and most rows in a file it writes (unless one block is larger).
+/// A data file whose blocks hold fewer points than this on average is small too, however
+/// many rows it has: one seal of many tags (a million tags with a reading each). Below what one
+/// merge joins (up to [`MERGE_AT`] such files), so a merged file is not small again.
+const FEW: usize = 32;
+
+/// Most rows a merge reads and writes in all: bounds its time (see [`MERGED_ROWS`] for memory).
+const MERGE_ROWS: usize = 1 << 26;
+
+/// Most rows a merge reads at once (a group of tags, unless one tag's blocks are larger), and
+/// most rows in a file it writes (unless one block is larger).
 const MERGED_ROWS: usize = 1 << 20;
 
 /// Most points a merge joins into one block (unless one block it joins is larger).
@@ -1002,20 +1011,52 @@ impl Archive {
     }
 
     /// The first half of replacing the files `old` (data files, late files, the deletion
-    /// record) with the data files `new`: writes the journal, then each new file and its
-    /// summary, calling `step` after each file written. The archive reads none of them yet,
-    /// and removes nothing: [`Archive::apply_with`] does the rest. See `finish_compaction`.
+    /// record) with the data files `new`: each new data file, then the journal, then each new
+    /// file's summary, calling `step` after each file written. The archive reads none of them
+    /// yet, and removes nothing: [`Archive::apply_with`] does the rest. See `finish_compaction`.
     fn prepare(
         &self,
         old: Vec<String>,
         new: &[(String, Vec<Block>)],
         step: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Change> {
+        let mut written = Vec::new();
+        for (name, blocks) in new {
+            written.push(self.write_data(name, blocks, step)?);
+        }
+        self.prepare_written(old, written, step)
+    }
+
+    /// Writes a change's new data file `name` without its summary, so the archive does not
+    /// read it and [`Archive::open`] removes it after a crash; [`Archive::prepare_written`]
+    /// writes the summary. Returns the name, the summaries and the bytes written.
+    fn write_data(
+        &self,
+        name: &str,
+        blocks: &[Block],
+        step: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<(String, Vec<Summary>, usize)> {
+        let (data, summaries) = encode(blocks);
+        let data = self.format.write(&data)?;
+        self.put(name, &data)?;
+        step()?;
+        Ok((name.to_string(), summaries, data.len()))
+    }
+
+    /// [`Archive::prepare`] once the new data files are written ([`Archive::write_data`]):
+    /// the journal, then each new file's summary.
+    fn prepare_written(
+        &self,
+        old: Vec<String>,
+        new: Vec<(String, Vec<Summary>, usize)>,
+        step: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Change> {
+        self.sync_dir()?;
         let mut journal = String::new();
         for f in &old {
             journal.push_str(&format!("old\t{f}\n"));
         }
-        for (f, _) in new {
+        for (f, _, _) in &new {
             journal.push_str(&format!("new\t{f}\n"));
         }
         self.put(JOURNAL, journal.as_bytes())?;
@@ -1027,16 +1068,12 @@ impl Archive {
             written: 0,
             tags: Vec::new(),
         };
-        for (name, blocks) in new {
-            let (data, summaries) = encode(blocks);
-            let data = self.format.write(&data)?;
-            self.put(name, &data)?;
-            step()?;
+        for (name, summaries, bytes) in new {
             let summary = self.format.write(&summary_batch(&summaries))?;
-            self.put(&summary_name(name)?, &summary)?;
+            self.put(&summary_name(&name)?, &summary)?;
             step()?;
-            change.written += (data.len() + summary.len()) as i64;
-            change.new.push((name.clone(), summaries));
+            change.written += (bytes + summary.len()) as i64;
+            change.new.push((name, summaries));
         }
         self.sync_dir()?;
         Ok(change)
@@ -1052,14 +1089,16 @@ impl Archive {
         self.switch(change).finish_with(step)
     }
 
-    /// Once there are `at` small data files (fewer rows than [`SMALL`]), merges the oldest
-    /// (by their earliest point), up to [`MERGED_ROWS`] rows, into new data files: each tag's
-    /// blocks from them that follow one another in time, with the same `hold`, joined into one
-    /// block of up to `points` points (stored as [`runs_of`] stores it: every point reads back
-    /// bit for bit), and a file holds one joined block per tag at most. Every query answers as
-    /// before, a time-weighted aggregate up to rounding. Behind the compaction journal, so a
-    /// crash finishes or undoes it, calling `step` as [`Archive::compact_with`] does. Fewer
-    /// than two files to merge: nothing.
+    /// Once there are `at` small data files (fewer rows than [`SMALL`], or fewer than [`FEW`]
+    /// points per block), merges the oldest (by their earliest point), up to [`MERGE_ROWS`]
+    /// rows, into new data files: each tag's blocks from them that follow one another in time,
+    /// with the same `hold`, joined into one block of up to `points` points (stored as
+    /// [`runs_of`] stores it: every point reads back bit for bit), and a file holds one joined
+    /// block per tag at most. The tags are read and written in groups of up to
+    /// [`MERGED_ROWS`] rows, so memory stays bounded however many tags a file holds. Every
+    /// query answers as before, a time-weighted aggregate up to rounding. Behind the
+    /// compaction journal, so a crash finishes or undoes it, calling `step` as
+    /// [`Archive::compact_with`] does. Fewer than two files to merge: nothing.
     pub(crate) fn merge_with(
         &mut self,
         at: usize,
@@ -1081,57 +1120,120 @@ impl Archive {
         points: usize,
         step: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Option<Change>> {
-        // Per data file: its rows and its earliest point.
-        let mut files: HashMap<&str, (usize, i64)> = HashMap::new();
+        // Per data file: its rows, its blocks and its earliest point.
+        let mut files: HashMap<&str, (usize, usize, i64)> = HashMap::new();
         for (f, s) in self.index.values().flatten() {
-            let e = files.entry(f).or_insert((0, i64::MAX));
+            let e = files.entry(f).or_insert((0, 0, i64::MAX));
             e.0 += s.count;
-            e.1 = e.1.min(s.first.0.0);
+            e.1 += 1;
+            e.2 = e.2.min(s.first.0.0);
         }
         let mut small: Vec<(i64, &str, usize)> = (files.into_iter())
-            .filter(|(_, (n, _))| *n < SMALL)
-            .map(|(f, (n, t))| (t, f, n))
+            .filter(|(_, (n, blocks, _))| *n < SMALL || *n < FEW * blocks)
+            .map(|(f, (n, _, t))| (t, f, n))
             .collect();
         if small.len() < at.max(2) {
             return Ok(None);
         }
         small.sort();
         let mut rows = 0;
-        let merged: HashSet<String> = (small.into_iter())
+        let merged: HashSet<&str> = (small.into_iter())
             .take_while(|(_, _, n)| {
                 rows += n;
-                rows <= MERGED_ROWS
+                rows <= MERGE_ROWS
             })
-            .map(|(_, f, _)| f.to_string())
+            .map(|(_, f, _)| f)
             .collect();
         if merged.len() < 2 {
             return Ok(None);
         }
-        // Each file read whole, once: a row range per block would be a read per tag per file.
+        let mut keys: Vec<&String> = self.index.keys().collect();
+        keys.sort();
+        let mut merge = Merge {
+            merged,
+            points,
+            taken: self.taken()?,
+            written: Vec::new(),
+            same: HashSet::new(),
+        };
+        // The tags in groups of up to MERGED_ROWS rows in the merged files (one tag's may be more).
+        let (mut group, mut rows) = (Vec::new(), 0);
+        for key in keys {
+            let n: usize = (self.index[key].iter())
+                .filter(|(f, _)| merge.merged.contains(f.as_str()))
+                .map(|(_, s)| s.count)
+                .sum();
+            if n == 0 {
+                continue;
+            }
+            if !group.is_empty() && rows + n > MERGED_ROWS {
+                self.merge_group(&mut merge, &group, step)?;
+                (group, rows) = (Vec::new(), 0);
+            }
+            group.push(key);
+            rows += n;
+        }
+        if !group.is_empty() {
+            self.merge_group(&mut merge, &group, step)?;
+        }
+        let mut old: Vec<String> = (merge.merged.iter())
+            .filter(|f| !merge.same.contains(**f))
+            .map(|f| f.to_string())
+            .collect();
+        old.sort();
+        if merge.written.is_empty() {
+            return Ok(None);
+        }
+        self.prepare_written(old, merge.written, step).map(Some)
+    }
+
+    /// Merges the blocks of the tags `group` holds in the files [`Merge::merged`] names, and
+    /// writes the data files they make ([`Archive::write_data`]).
+    fn merge_group(
+        &self,
+        merge: &mut Merge<'_>,
+        group: &[&String],
+        step: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()> {
+        // Per merged file, the rows from the group's first block there to its last, read once:
+        // a row range per block would be a read per tag per file.
+        // ponytail: one span per file, as seals and merges write tags in order; a file whose
+        // tags are not in order reads more rows than the group's.
+        let mut spans: HashMap<&str, (usize, usize)> = HashMap::new();
+        for key in group {
+            for (f, s) in &self.index[*key] {
+                if merge.merged.contains(f.as_str()) {
+                    let e = spans.entry(f.as_str()).or_insert((usize::MAX, 0));
+                    e.0 = e.0.min(s.offset);
+                    e.1 = e.1.max(s.offset + s.count);
+                }
+            }
+        }
         let mut batches = HashMap::new();
-        for f in &merged {
+        for (f, (start, end)) in spans {
             let (format, _) = Format::of(f).ok_or("archive file of unknown format")?;
-            batches.insert(f, format.read(fs::read(self.dir.join(f))?)?);
+            let batch = format.read_rows(&self.dir.join(f), start, end - start)?;
+            if batch.num_rows() != end - start {
+                return Err(format!("{f}: fewer rows than its summary has").into());
+            }
+            batches.insert(f, (start, batch));
         }
         // Per tag, its blocks in them joined while they follow one another: (tag, hold, step,
         // points, whether it follows the one before, split from it only by `points`).
         let mut joined: Vec<(&str, bool, f64, Points, bool)> = Vec::new();
-        let mut keys: Vec<&String> = self.index.keys().collect();
-        keys.sort();
-        for key in keys {
+        for key in group {
             let mut next = false; // the block before was joined, so this one follows it
-            for (f, s) in &self.index[key] {
-                let Some(batch) = batches.get(f) else {
+            for (f, s) in &self.index[*key] {
+                let Some((start, batch)) = batches.get(f.as_str()) else {
                     next = false;
                     continue;
                 };
-                if s.offset + s.count > batch.num_rows() {
-                    return Err(format!("{f}: fewer rows than its summary has").into());
-                }
-                let (p, q) = points_of(&batch.slice(s.offset, s.count), s)?;
+                let (p, q) = points_of(&batch.slice(s.offset - start, s.count), s)?;
                 let follows = next && joined.last().is_some_and(|j| j.1 == s.hold);
                 match joined.last_mut() {
-                    Some((_, _, step, (jp, jq), _)) if follows && jp.len() + p.len() <= points => {
+                    Some((_, _, step, (jp, jq), _))
+                        if follows && jp.len() + p.len() <= merge.points =>
+                    {
                         *step = step.max(s.step);
                         jp.extend(p);
                         jq.extend(q);
@@ -1141,18 +1243,13 @@ impl Archive {
                 next = true;
             }
         }
-        let taken = self.taken()?;
-        let name = |blocks: &[Block]| {
-            let stem = free_name(blocks, &taken);
-            format!("{stem}.{}", self.format.extension())
-        };
-        let mut new: Vec<(String, Vec<Block>)> = Vec::new();
+        let mut new: Vec<Vec<Block>> = Vec::new();
         let (mut blocks, mut tags, mut rows) = (Vec::new(), HashSet::new(), 0);
         // A tag's runs in a file follow one another, as compaction expects.
         for (key, hold, step, (p, q), follows) in joined {
             let apart = tags.contains(key) && !follows;
             if !blocks.is_empty() && (apart || rows + p.len() > MERGED_ROWS) {
-                new.push((name(&blocks), std::mem::take(&mut blocks)));
+                new.push(std::mem::take(&mut blocks));
                 (tags, rows) = (HashSet::new(), 0);
             }
             rows += p.len();
@@ -1160,28 +1257,31 @@ impl Archive {
             blocks.extend(runs_of(key, hold, step, p, q));
         }
         if !blocks.is_empty() {
-            new.push((name(&blocks), blocks));
+            new.push(blocks);
         }
-        let mut old: Vec<String> = merged.into_iter().collect();
-        old.sort();
-        // A file that comes out as it was keeps its name: neither written nor removed.
-        let same: HashSet<String> = (new.iter().map(|(n, _)| n.clone()))
-            .filter(|n| old.contains(n))
-            .collect();
-        new.retain(|(n, _)| !same.contains(n));
-        old.retain(|f| !same.contains(f));
-        if new.is_empty() {
-            return Ok(None);
+        for blocks in new {
+            let name = format!(
+                "{}.{}",
+                free_name(&blocks, &merge.taken),
+                self.format.extension()
+            );
+            // A file that comes out as it was keeps its name: neither written nor removed.
+            if merge.merged.contains(name.as_str()) {
+                merge.same.insert(name);
+            } else {
+                merge.written.push(self.write_data(&name, &blocks, step)?);
+            }
         }
-        self.prepare(old, &new, step).map(Some)
+        Ok(())
     }
 
-    /// Finishes or undoes a compaction a crash stopped, as its journal says. The journal is
-    /// written first and removed last; in between come the new data files, each with its
-    /// summary, then the old files' removal (a purge's journal lists the deletion record
-    /// last among them). If every new summary is on disk, the new files are complete and the
-    /// rest of the old files are removed; otherwise the new files are removed and the old
-    /// ones, all still there, stay.
+    /// Finishes or undoes a compaction a crash stopped, as its journal says. The new data
+    /// files are written first, without summaries (so [`Archive::open`] removes them if a crash
+    /// comes before the journal), then the journal, then the new files' summaries, then the
+    /// old files' removal (a purge's journal lists the deletion record last among them), and
+    /// the journal is removed last. If every new summary is on disk, the new files are
+    /// complete and the rest of the old files are removed; otherwise the new files are removed
+    /// and the old ones, all still there, stay.
     fn finish_compaction(&self) -> Result<()> {
         let path = self.dir.join(JOURNAL);
         let journal = match fs::read_to_string(&path) {
@@ -1310,6 +1410,20 @@ fn runs_of(
         i = j;
     }
     blocks
+}
+
+/// A merge's state across its groups of tags ([`Archive::merge_small`]).
+struct Merge<'a> {
+    /// The data files merged.
+    merged: HashSet<&'a str>,
+    /// Most points in a joined block.
+    points: usize,
+    /// Names not to give new files ([`Archive::taken`]).
+    taken: HashSet<String>,
+    /// The new data files written: name, summaries, bytes.
+    written: Vec<(String, Vec<Summary>, usize)>,
+    /// Merged files that came out as they were.
+    same: HashSet<String>,
 }
 
 /// The data file name (without extension) for `blocks`: their hash, with the first seed
@@ -2740,6 +2854,50 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A seal of more tags than [`SMALL`] rows, a point each, is small by its points per
+    /// block: two of them are merged, in two groups of tags (more than [`MERGED_ROWS`] rows
+    /// in all), into two files of one block per tag.
+    #[test]
+    fn a_file_of_many_one_point_blocks_is_merged() {
+        let dir = temp_dir("merge-many");
+        let n = SMALL + 1;
+        let tag = |i: usize| format!("t{i:07}");
+        let seal = |t: i64| -> Vec<Block> {
+            (0..n)
+                .map(|i| Block {
+                    tag: tag(i),
+                    step: 0.0,
+                    hold: false,
+                    late: false,
+                    points: vec![(t, i as f64)],
+                    quality: vec![GOOD],
+                    raw: None,
+                })
+                .collect()
+        };
+        let mut archive = Archive::open(&dir, Format::Vortex).unwrap();
+        archive.write_unmerged(seal(0)).unwrap();
+        archive.write_unmerged(seal(1)).unwrap();
+        assert!(2 * n > MERGED_ROWS);
+        archive
+            .merge_with(2, MERGED_POINTS, &mut || Ok(()))
+            .unwrap();
+        let check = |archive: &Archive| {
+            for i in [0, n / 2, n - 1] {
+                assert_eq!(archive.summaries(&tag(i)).len(), 1);
+                let want = vec![(0, i as f64), (1, i as f64)];
+                assert_eq!(archive.read(&tag(i)).unwrap().0, want);
+            }
+            let files: HashSet<&str> = (archive.index.values().flatten())
+                .map(|(f, _)| f.as_str())
+                .collect();
+            assert_eq!(files.len(), 2);
+        };
+        check(&archive);
+        check(&Archive::open(&dir, Format::Vortex).unwrap());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The summary index's memory after `SEALS` seals (default 4,380, a month at the default

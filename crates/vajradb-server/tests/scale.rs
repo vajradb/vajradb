@@ -124,8 +124,8 @@ fn scale_child() {
     }
 }
 
-/// Defines `n` tags, writes a reading to each and seals, [`SEALS`] times (once if a seal's
-/// file is too large to be merged), then merges, as the server does.
+/// Defines `n` tags, writes a reading to each and seals, [`SEALS`] times, then merges, as the
+/// server does.
 fn build(n: usize, dir: &Path) {
     let one_by_one: usize =
         std::env::var("VAJRADB_SCALE_ONE_BY_ONE").map_or(10_000, |s| s.parse().unwrap());
@@ -155,9 +155,7 @@ fn build(n: usize, dir: &Path) {
     report("build_open", start);
 
     let (mut writes, mut seals) = (0.0, 0.0);
-    let mut rounds = SEALS;
-    let mut r = 0;
-    while r < rounds {
+    for r in 0..SEALS {
         let batch: Vec<_> = (names.iter().enumerate())
             .map(|(i, t)| {
                 (
@@ -180,23 +178,18 @@ fn build(n: usize, dir: &Path) {
         seals += start.elapsed().as_secs_f64();
         if r == 0 {
             report("seal", start);
-            // The archive merges only files under 512 KiB (`SMALL` in archive.rs).
             let largest = data_files(&dir.join("archive")).into_iter().max().unwrap();
             println!("seal file: {} KiB", largest / 1024);
-            if largest >= 512 * 1024 {
-                rounds = 1;
-            }
         }
-        r += 1;
     }
     let (rss, peak) = memory();
     println!(
-        "scale write_mean_of_{rounds} {:.4} {rss:.0} {peak:.0}",
-        writes / rounds as f64
+        "scale write_mean_of_{SEALS} {:.4} {rss:.0} {peak:.0}",
+        writes / SEALS as f64
     );
     println!(
-        "scale seal_mean_of_{rounds} {:.4} {rss:.0} {peak:.0}",
-        seals / rounds as f64
+        "scale seal_mean_of_{SEALS} {:.4} {rss:.0} {peak:.0}",
+        seals / SEALS as f64
     );
     println!(
         "summaries in memory: {} MB",
@@ -214,6 +207,11 @@ fn build(n: usize, dir: &Path) {
     println!(
         "summaries in memory: {} MB",
         archive.summary_bytes() / (1 << 20)
+    );
+    println!(
+        "blocks per tag: {}, data files: {}",
+        archive.summaries(&tag(n / 2)).len(),
+        data_files(&dir.join("archive")).len()
     );
     report("build_end", Instant::now());
 }
