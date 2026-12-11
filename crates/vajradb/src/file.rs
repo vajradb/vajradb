@@ -15,7 +15,9 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
-use arrow_array::{Array, Float64Array, Int64Array, RecordBatch, RecordBatchReader, StructArray};
+use arrow_array::{
+    Array, Float64Array, Int64Array, RecordBatch, RecordBatchReader, StructArray, UInt32Array,
+};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::{
@@ -200,6 +202,43 @@ impl Format {
         }
     }
 
+    /// A cost in this format of `batch`'s numeric columns (Int64, UInt32, and Float64 as its
+    /// bits), without encoding it: not bytes, but comparable between two batches holding the
+    /// same data in two forms, to pick the smaller without writing both (see
+    /// docs/compression.md, "Which form of a block is smaller is estimated"). Vortex: per
+    /// column, its first value whole, then the bits of its first differences, or of the first
+    /// of those whole and then the second differences (whichever is less), each coded by their
+    /// empirical entropy, either exactly or grouped by sign and bit length plus the bits within
+    /// the group (whichever is less), plus 16 bits per distinct value or group as its table:
+    /// the shape of Pco, which compresses Vortex's numbers in its compact preset. Parquet: the
+    /// rows, as zstd without delta coding favours fewer rows, and between batches of as many
+    /// rows, Vortex's bits.
+    pub fn estimate(self, batch: &RecordBatch) -> f64 {
+        let mut bits = 0.0;
+        for c in batch.columns() {
+            let x: Vec<i64> = if let Some(a) = c.as_any().downcast_ref::<Int64Array>() {
+                a.values().to_vec()
+            } else if let Some(a) = c.as_any().downcast_ref::<UInt32Array>() {
+                a.values().iter().map(|&q| q as i64).collect()
+            } else if let Some(a) = c.as_any().downcast_ref::<Float64Array>() {
+                a.values().iter().map(|v| v.to_bits() as i64).collect()
+            } else {
+                continue;
+            };
+            // Differences start from the first value (and first difference), stored whole.
+            let whole = |d: Option<&i64>| d.map_or(0.0, |&d| bit_length(d) as f64 + 1.0);
+            let d1 = differences(&x);
+            let d2 = differences(&d1);
+            let (first, second) = (whole(x.first()), whole(d1.first()));
+            bits += first + (coded_bits(d1).min(second + coded_bits(d2)));
+        }
+        match self {
+            Format::Vortex => bits,
+            // Far more than any row's bits: the rows decide, the bits only break a tie.
+            Format::Parquet => batch.num_rows() as f64 * 1e6 + bits,
+        }
+    }
+
     /// Rows `offset..offset + count` of the file at `path`, every column, as `read` would
     /// give them sliced; `count` past the end gives the rows there are. Only the parts of
     /// the file that hold those rows are read and decoded, as far as the format allows:
@@ -210,6 +249,44 @@ impl Format {
             Format::Parquet => read_parquet_rows(path, offset, count),
         }
     }
+}
+
+/// Bits of `d`'s magnitude.
+fn bit_length(d: i64) -> u32 {
+    64 - d.unsigned_abs().leading_zeros()
+}
+
+fn differences(x: &[i64]) -> Vec<i64> {
+    x.windows(2).map(|w| w[1].wrapping_sub(w[0])).collect()
+}
+
+/// [`Format::estimate`]'s bits for one sequence of numbers (sorted in place).
+fn coded_bits(mut x: Vec<i64>) -> f64 {
+    // Bits per distinct value or group, as its table entry: fitted on the public datasets
+    // (docs/compression.md); 32 and 64 pick worse.
+    const TABLE: f64 = 16.0;
+    let n = x.len() as f64;
+    let entropy = |counts: &mut dyn Iterator<Item = usize>| -> (f64, usize) {
+        let (mut bits, mut distinct) = (0.0, 0);
+        for c in counts.filter(|&c| c > 0) {
+            bits += c as f64 * (n / c as f64).log2();
+            distinct += 1;
+        }
+        (bits, distinct)
+    };
+    // By sign and bit length: 65 lengths each side of zero, sharing 0.
+    let (mut groups, mut within) = ([0usize; 129], 0.0);
+    for &d in &x {
+        let len = bit_length(d) as usize;
+        groups[if d < 0 { 64 + len } else { len }] += 1;
+        within += len.saturating_sub(1) as f64;
+    }
+    let (bits, distinct) = entropy(&mut groups.into_iter());
+    let grouped = bits + within + TABLE * distinct as f64;
+    x.sort_unstable();
+    let runs = x.chunk_by(|a, b| a == b).map(<[i64]>::len);
+    let (bits, distinct) = entropy(&mut runs.into_iter());
+    grouped.min(bits + TABLE * distinct as f64)
 }
 
 /// The batch as a Parquet file, compressed with zstd.
@@ -357,6 +434,20 @@ fn vortex() -> &'static (CurrentThreadRuntime, VortexSession) {
 mod tests {
     use super::*;
     use crate::codec::{default_step, swinging_door, synthetic};
+
+    /// A single reading, as each tag has when a seal follows a write to many tags: the
+    /// estimate charges the value itself, so the grid form wins, as it does encoded.
+    #[test]
+    fn estimate_charges_a_single_value() {
+        let exact = [(1_000, (0.7_f64).sin() * 10.0)];
+        let grid = [(1_000, (exact[0].1 / 0.01).round() * 0.01)];
+        for f in Format::ALL {
+            let (bounded, lossless) = (to_batch(&grid, 0.01), to_batch(&exact, 0.0));
+            assert!(f.estimate(&bounded) < f.estimate(&lossless), "{f:?}");
+            let size = |b| f.write(b).unwrap().len();
+            assert!(size(&bounded) < size(&lossless), "{f:?}");
+        }
+    }
 
     #[test]
     fn round_trips_exactly() {

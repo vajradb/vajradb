@@ -33,7 +33,7 @@ The extra points come from the readings themselves, so every value read back is 
 
 For continuous signals, neither line codec wins everywhere: swinging door is a little smaller at tight bounds, optimal line segments up to 2.7 times smaller at loose bounds and on smooth data. A planned improvement will store each sealed block with whichever of the two is smaller.
 
-When a compressed tag's block would be smaller stored exactly, as when `dev` is close to the sensor's resolution, VajraDB stores that block's readings exactly instead, so compression never costs more space than lossless storage. Reading such a block gives back the readings themselves, which are within any `dev`.
+When a compressed tag's block would be smaller stored exactly, as when `dev` is close to the sensor's resolution, VajraDB stores that block's readings exactly instead, so compression costs no more space than lossless storage, give or take about 1%: which form is smaller is estimated rather than measured, so sealing stays fast with many tags. Reading such a block gives back the readings themselves, which are within any `dev`.
 
 How much space this saves depends on the data. On eight public datasets, at 1% of each series' range, VajraDB stores 0.003 to 0.94 bytes per reading, against 0.19 to 3.5 bytes for the same data stored losslessly. The [compression](../compression.md) chapter has the full numbers.
 

@@ -62,9 +62,23 @@ At 10^4 the archive holds 64 seals merged into one file; at 10^5, 64 seals of wh
 - **Memory is lower by the catalog**: about 170 MB less after open at 10^6, as the catalog no longer lives in memory.
 - **Sealing, merging, summaries and queries are unchanged**, as the archive and snapshot are.
 
+## Sealing: estimating the smaller form (#213)
+
+Sealing encoded each block alone in both its bounded and lossless forms to keep the smaller (`Archive::smaller`): timed around the seal's steps at 10^5 tags, 97% of the seal (41.7 s of 42.3 s on a loaded machine; reading the log back, building the blocks, writing the file and resetting each tag took 1.7 s together). Each encode is a whole file in the format, about 0.1 ms whatever the block's size. Now the archive estimates which form is smaller without encoding either (`Format::estimate`; docs/compression.md, "Which form of a block is smaller is estimated").
+
+Measured back to back on the same machine, both built from this worktree (before: a copy of `40439f5`, after: the change on it), `VAJRADB_SCALE_SIZES=100000,1000000`, with other work possibly running on the machine:
+
+| Step | 10^5 before | 10^5 after | 10^6 before | 10^6 after |
+|---|---|---|---|---|
+| Seal it | 17.1 s | 0.57 s | 168 s | 7.4 s |
+| Seal file | 89 KiB | 89 KiB | 890 KiB | 890 KiB |
+| Mean seal | 16.9 s (64) | 0.56 s (64) | 168 s (1) | 7.4 s (1) |
+
+The seal files are the same size: every block took the same form. The target was a seal of 10^6 tags in seconds rather than minutes; it is 7.4 s, about 7 µs a tag, 30 times faster at 10^5 and 23 times at 10^6. The other steps are unchanged within noise.
+
 ## Where the limits are (after #210)
 
-- **Sealing is the first wall.** A seal costs about 155–220 µs per tag that has new points, whatever the number of points: 156–166 s for 10^6 tags with one reading each. Most of it is `Archive::smaller`, which encodes each block alone twice (bounded and lossless) in the file format to keep the smaller. The seal holds the store's lock, so writes and queries wait for it, and at 10^6 tags it takes over a quarter of the default 10-minute seal interval. Estimating the smaller form from point counts, or encoding all blocks in one pass, is the fix to measure.
+- **Sealing was the first wall; after #213 it takes seconds.** A seal cost about 155–220 µs per tag that has new points, whatever the number of points: 156–168 s for 10^6 tags with one reading each, most of it `Archive::smaller` encoding each block alone twice. With the smaller form estimated it is about 6–7 µs a tag: 0.57 s at 10^5, 7.4 s at 10^6. The seal still holds the store's lock throughout, so writes and queries wait those seconds once per seal interval (10 minutes by default); what is left is reading the log back for the lossless forms, building the blocks, writing one file, and reading each tag's settings from the catalog to reset it. Preparing the seal's file without the lock, as compaction does, is the next step if those seconds matter.
 - **Memory grows with tags times seals until merged.** Each block's summary in memory is about 240 bytes with its tag name. 64 seals of 10^5 tags held 1.5 GB of summaries, and one merge (capped at 2^20 rows) reclaimed only 15% of it; the server merges again after each seal, so a running server catches up over several seals. At 10^6 tags a seal's file (890 KiB) is above the 512 KiB merge threshold, so files are never merged and summaries grow by about 250 MB per seal: about 36 GB a day at the default interval. The threshold should follow the number of blocks, not only bytes; tag ids in storage (#211) shrink each summary.
 - **Open reads the summaries and every tag.** About 3 s and 1.7 GB at 10^5 and 10^6: mostly summaries at 10^5, and per-tag state in the snapshot at 10^6 (about 1.4 KB a tag beyond the summaries). Ids instead of names in storage is the planned reduction.
 - **Scans of every tag take 0.4 s at 10^6.** Browsing a deep path is fast; browsing near the root and searching walk every tag under the path. That is fine for an interactive page; one table keyed by name, or counting a path's children without decoding each record, is the fix if it matters.

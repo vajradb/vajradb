@@ -23,8 +23,8 @@
 //! same blocks again (as the snapshot does after a crash mid-seal) finds them already there.
 //!
 //! A block that carries its lossless form ([`Block::raw`], for tags that are not lossless) is
-//! stored in whichever form is smaller: each form is encoded alone in the archive's format
-//! and the smaller kept, the lossless one on a tie. A block stored losslessly has `step` 0 in
+//! stored in whichever form is estimated smaller in the archive's format, without encoding
+//! either ([`Format::estimate`]), the lossless one on a tie. A block stored losslessly has `step` 0 in
 //! its summary and decodes like a lossless tag's; readers read it as the tag's codec says
 //! (interpolated, or held for step tags), and get every reading back exactly. The file name
 //! hashes the bounded form, so a block re-delivered after a crash is found whichever was kept.
@@ -387,20 +387,16 @@ impl Archive {
         if merge {
             self.recover(|a| a.merge_with(MERGE_AT, MERGED_POINTS, &mut || Ok(())))?;
         }
-        let blocks = blocks
-            .into_iter()
-            .map(|b| self.smaller(b))
-            .collect::<Result<Vec<_>>>()?;
+        let blocks: Vec<Block> = blocks.into_iter().map(|b| self.smaller(b)).collect();
         self.store(&name, &blocks)
     }
 
-    /// `b` in the form that encodes smaller in the archive's format, measured alone: as it
-    /// is, or its lossless form ([`Block::raw`]) when that is no larger.
-    // ponytail: two extra encodes per block per seal; estimate from point counts first if
-    // sealing many tags gets slow.
-    fn smaller(&self, mut b: Block) -> Result<Block> {
+    /// `b` in the form estimated to encode smaller in the archive's format, alone
+    /// ([`Format::estimate`]): as it is, or its lossless form ([`Block::raw`]) when that is
+    /// estimated no larger.
+    fn smaller(&self, mut b: Block) -> Block {
         let Some((points, quality)) = b.raw.take() else {
-            return Ok(b);
+            return b;
         };
         let lossless = Block {
             step: 0.0,
@@ -408,14 +404,12 @@ impl Archive {
             quality,
             ..b.clone()
         };
-        let size = |b: &Block| -> Result<usize> {
-            Ok(self.format.write(&encode(std::slice::from_ref(b)).0)?.len())
-        };
-        Ok(if size(&lossless)? <= size(&b)? {
+        let size = |b: &Block| self.format.estimate(&encode(std::slice::from_ref(b)).0);
+        if size(&lossless) <= size(&b) {
             lossless
         } else {
             b
-        })
+        }
     }
 
     /// Writes `blocks` as data file `name` and its summary, and indexes them.
@@ -1967,13 +1961,15 @@ mod tests {
             .unwrap();
         snapshot.seal(|b| archive.write(b)).unwrap();
 
-        // Each block is stored in the form that encodes smaller alone, recorded in its summary.
+        // Each block is stored in the form estimated smaller, recorded in its summary; here
+        // the estimate picks as encoding each form alone does.
         let size = |b: &Block| {
             format
                 .write(&encode(std::slice::from_ref(b)).0)
                 .unwrap()
                 .len()
         };
+        let estimate = |b: &Block| format.estimate(&encode(std::slice::from_ref(b)).0);
         let mut lossless = Vec::new();
         for b in &sealed {
             let (points, quality) = b.raw.clone().unwrap();
@@ -1984,7 +1980,8 @@ mod tests {
                 raw: None,
                 ..b.clone()
             };
-            let won = size(&exact) <= size(b);
+            let won = estimate(&exact) <= estimate(b);
+            assert_eq!(won, size(&exact) <= size(b), "{} in {format:?}", b.tag);
             let summaries = archive.summaries(&b.tag);
             let s = summaries
                 .iter()
@@ -2682,6 +2679,67 @@ mod tests {
         let archive = Archive::open(&dir, Format::Vortex).unwrap();
         assert_eq!(archive.read("x").unwrap().0, want);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// How close [`Format::estimate`]'s pick of a block's form comes to encoding both forms
+    /// alone, on the public datasets (`DATASETS=target/datasets cargo test --release -p
+    /// vajradb estimate_against_encoding -- --ignored --nocapture`, after
+    /// scripts/public-datasets.sh has downloaded them; docs/compression.md): per dataset,
+    /// format, block size and bound (swinging door at the default step), the bytes of the
+    /// blocks stored as the estimate picks against the smaller of each, and bounded alone.
+    #[test]
+    #[ignore]
+    fn estimate_against_encoding() {
+        let dir = std::env::var("DATASETS").unwrap();
+        for name in ["WindSpeed", "WindDirection", "Wafer", "Pressure", "Cricket"] {
+            let text = fs::read_to_string(format!("{dir}/{name}.csv")).unwrap();
+            let data: Vec<Point> = (text.lines())
+                .filter_map(|l| {
+                    let (t, v) = l.split_once(',')?;
+                    Some((t.trim().parse().ok()?, v.trim().parse().ok()?))
+                })
+                .collect();
+            let (lo, hi) =
+                (data.iter()).fold((f64::MAX, f64::MIN), |(a, b), p| (a.min(p.1), b.max(p.1)));
+            for (format, block, bound) in Format::ALL
+                .into_iter()
+                .flat_map(|f| [600, 100_000].map(|b| (f, b)))
+                .flat_map(|(f, b)| [0.001, 0.01, 0.05].map(|d| (f, b, d)))
+            {
+                let dev = (hi - lo) * bound;
+                let step = crate::codec::default_step(dev);
+                let (mut picked, mut best, mut bounded, mut wrong) = (0, 0, 0, 0);
+                for chunk in data.chunks(block) {
+                    let form = |points: Vec<Point>, step| Block {
+                        tag: "x".into(),
+                        step,
+                        hold: false,
+                        late: false,
+                        quality: vec![GOOD; points.len()],
+                        points,
+                        raw: None,
+                    };
+                    let b = form(crate::codec::swinging_door(chunk, dev, step), step);
+                    let l = form(chunk.to_vec(), 0.0);
+                    let batch = |b: &Block| encode(std::slice::from_ref(b)).0;
+                    let size = |b: &Block| format.write(&batch(b)).unwrap().len();
+                    let (sb, sl) = (size(&b), size(&l));
+                    let lossless = format.estimate(&batch(&l)) <= format.estimate(&batch(&b));
+                    picked += if lossless { sl } else { sb };
+                    best += sb.min(sl);
+                    bounded += sb;
+                    wrong += usize::from(lossless != (sl <= sb));
+                }
+                let over = |x: usize| 100.0 * (x as f64 / best as f64 - 1.0);
+                println!(
+                    "{name} {format:?} blocks of {block} at {bound}: {wrong} of {} picked \
+                     wrong, picked +{:.2}% over the smaller, bounded alone +{:.2}%",
+                    data.len().div_ceil(block),
+                    over(picked),
+                    over(bounded)
+                );
+            }
+        }
     }
 
     /// The summary index's memory after `SEALS` seals (default 4,380, a month at the default
