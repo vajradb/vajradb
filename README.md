@@ -2,7 +2,10 @@
 
 # VajraDB
 
-An open-source time-series historian for industrial data: sensors, PLCs and plant systems.
+**Plant data infrastructure on an AI-ready historian foundation.**\
+Open source (Apache 2.0), with your data in open formats.
+
+At its core, a time-series historian for industrial data: sensors, PLCs and plant systems.
 
 > **Status**: 0.3. The compression codecs, the storage engine (catalog, write-ahead log, archive), the historian server with its HTTP query API, SQL over Arrow Flight SQL, MCP for AI agents and a web page for browsing tags and trends, and the MQTT, OPC UA and Modbus connectors work and are tested, including crash recovery. It has not yet run in production: try it alongside your existing historian before relying on it, and expect changes between 0.x releases (each says so in the [changelog](CHANGELOG.md)).
 
