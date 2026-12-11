@@ -4,6 +4,10 @@ Every notable change to VajraDB is listed here. The format follows [Keep a Chang
 
 ## [Unreleased]
 
+### Added
+
+- **Many tags in one `PUT /tags`**: the body may also be a JSON array of the objects it takes, up to 10,000 in a body of at most 16 MiB, applied in order in one transaction: every entry is checked first (the token's tag prefix too), and if one is refused nothing changes and the answer names it by index and tag. A single object works as before. `vajradb-cli settings` and `metadata` send 1,000 tags per request instead of one (docs/user/server.md, Many tags in one request).
+
 ### Changed
 
 - **Breaking: the catalog is a database file, and data directories from 0.3 or earlier do not open.** The tags, their settings and metadata, and the time unit move from `catalog.tsv` and `time_unit` to one redb database, `catalog.redb`, which opens without reading every tag, browses a path as a range of names, and changes a batch of definitions in one transaction (`vajradb-cli settings --dir`, `metadata --dir` and `import --dir`). Each tag now has an id, given in order when it is defined and never reused. The catalog is no longer a text file to edit by hand: use `PUT /tags`, or `vajradb-cli settings --dir` and `metadata --dir` on a stopped directory. A directory written by 0.3 or earlier is refused with a message saying what to do: export it with `vajradb-cli export --dir` of the release that wrote it, then `vajradb-cli import --dir` the export into a new directory with this release (docs/user/data-on-disk.md; docs/design.md, Versioning).

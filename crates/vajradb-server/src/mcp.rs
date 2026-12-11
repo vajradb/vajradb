@@ -752,11 +752,15 @@ impl Historian {
                     stale_after: a.stale_after,
                     last: None,
                 };
-                tokio::task::spawn_blocking(move || api::define(&db, &tags, &t).map(|()| t.tag))
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .map(|tag| json!({"defined": tag}))
-                    .map_err(|e| e.1)
+                tokio::task::spawn_blocking(move || {
+                    api::define(&db, &tags, std::slice::from_ref(&t))
+                        .map(|()| t.tag)
+                        .map_err(|(_, e)| e)
+                })
+                .await
+                .map_err(|e| e.to_string())?
+                .map(|tag| json!({"defined": tag}))
+                .map_err(|e| e.1)
             }
             "purge" => {
                 #[derive(Deserialize)]

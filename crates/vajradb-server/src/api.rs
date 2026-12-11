@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use axum::Extension;
-use axum::extract::{Query, State};
+use axum::extract::{DefaultBodyLimit, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -68,7 +68,13 @@ pub(crate) fn plot_intervals(
 pub fn router(db: Arc<Db>, local: bool) -> Router {
     Router::new()
         .route_service("/mcp", crate::mcp::service(db.clone(), local))
-        .route("/tags", get(tags).put(set_tag).delete(delete_tag))
+        .route(
+            "/tags",
+            get(tags)
+                .put(set_tag)
+                .delete(delete_tag)
+                .layer(DefaultBodyLimit::max(MAX_DEFINE_BYTES)),
+        )
         .route("/browse", get(browse))
         .route("/points", post(write))
         .route("/snapshot", get(current))
@@ -325,24 +331,110 @@ pub(crate) fn find_tags(
 /// tokens.
 type Limit = Option<Extension<Tags>>;
 
+/// Most tags one `PUT /tags` request may define: a body of this many entries fits in
+/// [`MAX_DEFINE_BYTES`] unless they carry long names or metadata.
+pub(crate) const MAX_DEFINE: usize = 10_000;
+
+/// Largest `PUT /tags` body taken (axum's default for the other routes is 2 MiB).
+pub(crate) const MAX_DEFINE_BYTES: usize = 16 << 20;
+
+/// A `PUT /tags` body: one tag's [`TagSettings`] as an object, or a list of them.
+pub(crate) enum Define {
+    One(TagSettings),
+    Many(Vec<TagSettings>),
+}
+
+/// An object or an array, each read as it would be alone, so an object's errors read as they
+/// did before arrays were taken.
+impl<'de> Deserialize<'de> for Define {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::value::{MapAccessDeserializer, SeqAccessDeserializer};
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = Define;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a tag's settings, or an array of them")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, a: A) -> Result<Define, A::Error> {
+                TagSettings::deserialize(MapAccessDeserializer::new(a)).map(Define::One)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, a: A) -> Result<Define, A::Error> {
+                Vec::deserialize(SeqAccessDeserializer::new(a)).map(Define::Many)
+            }
+        }
+        d.deserialize_any(Visitor)
+    }
+}
+
 async fn set_tag(
     State(db): State<Arc<Db>>,
     limit: Limit,
-    Json(t): Json<TagSettings>,
+    Json(body): Json<Define>,
 ) -> Answer<StatusCode> {
     let tags = limit.map(|e| e.0).unwrap_or_default();
     blocking(db, move |db| {
-        define(db, &tags, &t)?;
+        match body {
+            Define::One(t) => define(db, &tags, std::slice::from_ref(&t)).map_err(|(_, e)| e)?,
+            Define::Many(list) => {
+                if list.len() > MAX_DEFINE {
+                    let n = list.len();
+                    return Err(bad_request(format!(
+                        "{n} tags in one request: at most {MAX_DEFINE}"
+                    )));
+                }
+                define(db, &tags, &list).map_err(|(i, ApiError(status, m))| match i {
+                    Some(i) => {
+                        let tag = &list[i].tag;
+                        ApiError(status, format!("entry {i} ({tag:?}): {m}"))
+                    }
+                    None => ApiError(status, m),
+                })?
+            }
+        }
         Ok(StatusCode::NO_CONTENT)
     })
     .await
 }
 
-/// Defines `t.tag` or changes its settings or metadata (see [`TagSettings`]), on disk before
-/// it returns; an error (and nothing changed) for a tag outside `tags` (403), a tag not in the
-/// catalog without `codec` (404), an unknown codec, or settings or metadata the catalog
-/// refuses. Blocks on disk I/O.
-pub(crate) fn define(db: &Db, tags: &Tags, t: &TagSettings) -> Answer<()> {
+/// Defines each tag in `list` or changes its settings or metadata (see [`TagSettings`]), in
+/// order, so an entry sees the ones before it (a tag defined earlier in the list may then
+/// take metadata alone): all of them on disk when it returns, or, on an error, none, with the
+/// index of the entry refused (none if the disk failed). An entry is refused for a tag outside `tags` (403), a tag not
+/// in the catalog (nor earlier in the list) without `codec` (404), an unknown codec, or
+/// settings or metadata the catalog refuses (400). Every entry is checked before any is
+/// written. Blocks on disk I/O.
+pub(crate) fn define(
+    db: &Db,
+    tags: &Tags,
+    list: &[TagSettings],
+) -> Result<(), (Option<usize>, ApiError)> {
+    let mut catalog = db.catalog.write().unwrap();
+    // The metadata each tag will have, for tags given earlier in the list.
+    let mut given: HashMap<&str, Metadata> = HashMap::new();
+    let mut defs = Vec::with_capacity(list.len());
+    for (i, t) in list.iter().enumerate() {
+        let (settings, metadata) = entry(&catalog, &given, tags, t).map_err(|e| (Some(i), e))?;
+        let now = metadata
+            .clone()
+            .or_else(|| given.get(t.tag.as_str()).cloned());
+        given.insert(
+            &t.tag,
+            now.or_else(|| catalog.metadata(&t.tag)).unwrap_or_default(),
+        );
+        defs.push((t.tag.as_str(), settings, metadata));
+    }
+    // Every entry is checked, so only the disk can fail here.
+    catalog.define_all(defs).map_err(|e| (None, e.into()))
+}
+
+/// What [`define`] gives the catalog for `t`, `given` the metadata of the tags earlier in its
+/// list; an error if it would be refused.
+fn entry(
+    catalog: &Catalog,
+    given: &HashMap<&str, Metadata>,
+    tags: &Tags,
+    t: &TagSettings,
+) -> Answer<(Option<Settings>, Option<Metadata>)> {
     (tags.check(std::iter::once(t.tag.as_str()))).map_err(forbidden)?;
     let settings = match &t.codec {
         Some(name) => Some(Settings {
@@ -357,8 +449,10 @@ pub(crate) fn define(db: &Db, tags: &Tags, t: &TagSettings) -> Answer<()> {
         }
         None => None,
     };
-    let mut catalog = db.catalog.write().unwrap();
-    let old = catalog.metadata(&t.tag);
+    let old = match given.get(t.tag.as_str()) {
+        Some(m) => Some(m.clone()),
+        None => catalog.metadata(&t.tag),
+    };
     if settings.is_none() && old.is_none() {
         let tag = &t.tag;
         return Err(ApiError(
@@ -366,8 +460,8 @@ pub(crate) fn define(db: &Db, tags: &Tags, t: &TagSettings) -> Answer<()> {
             format!("no tag {tag:?}: give a codec to define it"),
         ));
     }
-    let given = t.description.is_some() || t.unit.is_some() || t.labels.is_some();
-    let metadata = (given || t.stale_after.is_some()).then(|| {
+    let set = t.description.is_some() || t.unit.is_some() || t.labels.is_some();
+    let metadata = (set || t.stale_after.is_some()).then(|| {
         let mut m = old.unwrap_or_default();
         if let Some(d) = &t.description {
             m.description = d.clone();
@@ -383,8 +477,13 @@ pub(crate) fn define(db: &Db, tags: &Tags, t: &TagSettings) -> Answer<()> {
         }
         m
     });
-    catalog.define(&t.tag, settings, metadata)?;
-    Ok(())
+    let check = || -> Result<(), Box<dyn Error + Send + Sync>> {
+        vajradb::catalog::check_tag(&t.tag)?;
+        settings.as_ref().map_or(Ok(()), Settings::check)?;
+        metadata.as_ref().map_or(Ok(()), Metadata::check)
+    };
+    check()?;
+    Ok((settings, metadata))
 }
 
 #[derive(Deserialize)]

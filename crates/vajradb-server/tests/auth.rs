@@ -303,6 +303,20 @@ fn a_token_limited_to_tags_writes_only_those() {
     // Defining tags is limited the same way; reads are not limited.
     assert_eq!(send("PUT", "/tags", READ, &tag("plant/area1/x")).0, 403);
     assert_eq!(send("PUT", "/tags", READ, &tag("derived/max")).0, 204);
+    // In a list, one entry outside the prefix refuses the whole list, named.
+    let list: Vec<String> = (0..50).map(|i| tag(&format!("derived/n{i}"))).collect();
+    let mut bad = list.clone();
+    bad[30] = tag("plant/area1/y");
+    let (status, text) = send("PUT", "/tags", READ, &format!("[{}]", bad.join(",")));
+    assert_eq!(status, 403, "{text}");
+    assert!(text.starts_with(r#"entry 30 ("plant/area1/y")"#), "{text}");
+    let listed = a
+        .get(format!("{base}/tags"))
+        .header("Authorization", format!("Bearer {READ}"));
+    let listed = listed.call().unwrap().body_mut().read_to_string().unwrap();
+    assert!(!listed.contains("derived/n0"), "{listed}");
+    let (status, text) = send("PUT", "/tags", READ, &format!("[{}]", list.join(",")));
+    assert_eq!(status, 204, "{text}");
     // Metadata too.
     let unit = |t: &str| format!(r#"{{"tag": "{t}", "unit": "degC"}}"#);
     assert_eq!(

@@ -148,6 +148,18 @@ curl -X PUT localhost:8650/tags -H 'Content-Type: application/json' \
 
 `GET /tags` gives each tag's settings, and the metadata fields that are set.
 
+### Many tags in one request
+
+`PUT /tags` also takes a JSON array of such bodies, up to 10,000 of them in a body of at most 16 MiB (a larger body is refused with `413`). They are applied in order, so an entry sees the ones before it (a tag defined earlier in the array can take metadata alone after), and all in one transaction: every entry is checked first, the token's tag prefix too, and if one is refused nothing is changed, and the answer, with that entry's status (`400`, `403` or `404`), names it by its index from 0 and its tag:
+
+```sh
+curl -X PUT localhost:8650/tags -H 'Content-Type: application/json' \
+  -d '[{"tag": "plant/area1/TI-101", "codec": "lossless"}, {"tag": "plant/area1/TI-102", "codec": "pla", "dev": -1}]'
+# entry 1 ("plant/area1/TI-102"): dev must be finite and at least 0, not -1
+```
+
+A single object is answered as before. MCP's `define_tag` defines one tag at a time.
+
 ### Finding tags
 
 `GET /tags?search=TEXT` finds the tags whose name, description, unit or labels (keys or values) contain `TEXT`, ignoring case; `path` keeps only the tags under a path. It answers as MCP's `find_tags` does: an object with the `tags` found, as `GET /tags` gives them, by name, and `truncated`, true if more than `limit` matched (default 100, at most 10000; narrow the text or the path). Any of `search`, `path` or `limit` makes this answer; `GET /tags` with none of them lists every tag, as above.

@@ -1,5 +1,6 @@
 //! The HTTP queries' parameters, through a server run in this process: times as RFC 3339,
-//! `/plot` by interval width, several tags in one query and Bad values as null.
+//! `/plot` by interval width, several tags in one query and Bad values as null, and many tags
+//! defined in one `PUT /tags`.
 
 use serde_json::{Value, json};
 use vajradb::catalog::Unit;
@@ -488,4 +489,73 @@ fn wide_tables_answer_as_each_tag_interpolated() {
         assert_eq!(got, status, "{q}: {body}");
         assert!(body.contains(message), "{q}: {body}");
     }
+}
+
+#[test]
+fn many_tags_defined_in_one_request() {
+    let base = start("define", Unit::Milliseconds);
+    let tags = |base: &str| {
+        let t = get(base, "/tags");
+        let t = t.as_array().unwrap();
+        t.iter()
+            .map(|t| t["tag"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    // Applied in order: a tag defined earlier in the list takes metadata alone after.
+    let list = json!([
+        {"tag": "a", "codec": "lossless"},
+        {"tag": "b", "codec": "swinging_door", "dev": 0.5},
+        {"tag": "a", "unit": "degC"},
+        {"tag": "b", "description": "flow"},
+    ]);
+    let (status, body) = http(&base, "PUT", "/tags", &list.to_string());
+    assert_eq!(status, 204, "{body}");
+    assert_eq!(tags(&base), ["a", "b"]);
+    let all = get(&base, "/tags");
+    assert_eq!(all[0]["unit"], "degC");
+    assert_eq!(all[1]["description"], "flow");
+    assert_eq!(all[1]["dev"], 0.5);
+
+    // All or none, the refused entry named by its index and tag.
+    for (bad, status, says) in [
+        (json!({"tag": "d", "codec": "nope"}), 400, "no codec"),
+        (json!({"tag": "d", "unit": "degC"}), 404, "give a codec"),
+        (
+            json!({"tag": "d", "codec": "pla", "dev": -1}),
+            400,
+            "dev must be",
+        ),
+        (
+            json!({"tag": "", "codec": "lossless"}),
+            400,
+            "not a valid tag name",
+        ),
+    ] {
+        let list = json!([{"tag": "c", "codec": "lossless"}, {"tag": "a", "unit": "K"}, bad]);
+        let (s, body) = http(&base, "PUT", "/tags", &list.to_string());
+        assert_eq!(s, status, "{body}");
+        assert!(body.starts_with("entry 2 ("), "{body}");
+        assert!(body.contains(says), "{body}");
+        assert_eq!(tags(&base), ["a", "b"]);
+        assert_eq!(get(&base, "/tags")[0]["unit"], "degC");
+    }
+
+    // A single object answers as before, unnamed.
+    let (s, body) = http(&base, "PUT", "/tags", r#"{"tag": "d", "codec": "nope"}"#);
+    assert_eq!((s, body.as_str()), (400, r#"no codec "nope""#));
+
+    // Up to the bound in one request, and no more.
+    let many: Vec<Value> = (0..10_000)
+        .map(|i| json!({"tag": format!("many/{i:05}"), "codec": "lossless", "description": "x".repeat(200)}))
+        .collect();
+    let (s, body) = http(&base, "PUT", "/tags", &json!(many).to_string());
+    assert_eq!(s, 204, "{body}");
+    assert_eq!(tags(&base).len(), 10_002);
+    let more: Vec<Value> = (0..10_001)
+        .map(|i| json!({"tag": format!("more/{i}"), "codec": "lossless"}))
+        .collect();
+    let (s, body) = http(&base, "PUT", "/tags", &json!(more).to_string());
+    assert_eq!(s, 400, "{body}");
+    assert!(body.contains("at most 10000"), "{body}");
+    assert_eq!(tags(&base).len(), 10_002);
 }

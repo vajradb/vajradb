@@ -113,9 +113,9 @@ plant/area1/pump3/flow	Pump 3 discharge flow	m3/h	area=1	kind=pump
 plant/area1/TI-101		degC
 ```
 
-The whole file is checked first: a line without a tag, a tag listed twice, or a label without `=` stops it, naming the line, before anything is sent. Tags not in the server's catalog are skipped and named; the others are set through `PUT /tags`, so it needs an `admin` token (limited to tags, it may set only those).
+The whole file is checked first: a line without a tag, a tag listed twice, or a label without `=` stops it, naming the line, before anything is sent. Tags not in the server's catalog are skipped and named; the others are set through `PUT /tags`, 1,000 tags per request, so it needs an `admin` token (limited to tags, it may set only those).
 
-With `--dir`, it works on a stopped data directory instead, for setting one up before the server first starts (define the tags first, with `import --dir --codec`): the directory is locked as `import --dir` locks it, so it refuses while a server has it, and it must already exist. It sets the metadata as `PUT /tags` would, and skips and names the tags not in the catalog the same way. Before writing, it also checks every tag's new metadata as the catalog will (no control characters; see [Names, paths and metadata](tags.md#names-paths-and-metadata)), so a refused line writes nothing; through a server, tags before it are already set.
+With `--dir`, it works on a stopped data directory instead, for setting one up before the server first starts (define the tags first, with `import --dir --codec`): the directory is locked as `import --dir` locks it, so it refuses while a server has it, and it must already exist. It sets the metadata as `PUT /tags` would, and skips and names the tags not in the catalog the same way. Before writing, it also checks every tag's new metadata as the catalog will (no control characters; see [Names, paths and metadata](tags.md#names-paths-and-metadata)), so a refused line writes nothing; through a server, a request the server refuses changes none of its 1,000 tags, but the requests before it are already applied.
 
 ## compact
 
@@ -214,7 +214,7 @@ Sets tags' settings on a server, or with `--dir` in a stopped data directory, fr
 {"tag":"FI-7","codec":"pla","dev":2,"step":0.1,"max_gap":60000}
 ```
 
-The whole file is checked first: a line that is not such a body (a metadata field too), an unknown codec, settings the catalog refuses (see [Tags and compression](tags.md)) or a tag listed twice stops it, naming the line, before anything is set. Each tag keeps its `max_gap` unless its line sets one; a tag not in the catalog is defined (with `max_gap` 0 unless set). Through a server it goes through `PUT /tags`, so it needs an `admin` token. With `--dir`, the directory is locked as `import --dir` locks it, so it refuses while a server has it, and it must already exist. Readings already stored keep their settings; new settings apply from the next seal.
+The whole file is checked first: a line that is not such a body (a metadata field too), an unknown codec, settings the catalog refuses (see [Tags and compression](tags.md)) or a tag listed twice stops it, naming the line, before anything is set. Each tag keeps its `max_gap` unless its line sets one; a tag not in the catalog is defined (with `max_gap` 0 unless set). Through a server it goes through `PUT /tags`, 1,000 tags per request, each applied whole or not at all, so it needs an `admin` token. With `--dir`, the directory is locked as `import --dir` locks it, so it refuses while a server has it, and it must already exist. Readings already stored keep their settings; new settings apply from the next seal.
 
 ## token
 

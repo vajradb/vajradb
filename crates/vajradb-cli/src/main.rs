@@ -729,16 +729,16 @@ fn metadata(a: &Args, file: &str) -> Result<()> {
                 serde_json::from_slice(&server.send("GET", "/tags", b"")?)?;
             let known: std::collections::HashSet<String> =
                 known.into_iter().map(|t| t.tag).collect();
-            let (mut set, mut skipped) = (0, vec![]);
+            let (mut bodies, mut skipped) = (vec![], vec![]);
             for m in &lines {
                 if !known.contains(&m.tag) {
                     skipped.push(m.tag.as_str());
                 } else if m.description.is_some() || m.unit.is_some() || m.labels.is_some() {
-                    server.send("PUT", "/tags", &serde_json::to_vec(m)?)?;
-                    set += 1;
+                    bodies.push(m);
                 }
             }
-            (set, skipped)
+            define(&server, &bodies)?;
+            (bodies.len(), skipped)
         }
     };
     println!("{set} tags' metadata set");
@@ -783,6 +783,19 @@ fn metadata_offline<'a>(dir: &Path, lines: &'a [TagMetadata]) -> Result<(usize, 
     let set = changes.len();
     catalog.define_all(changes.into_iter().map(|(tag, new)| (tag, None, Some(new))))?;
     Ok((set, skipped))
+}
+
+/// Most tags sent in one `PUT /tags`: well under the server's bound (10,000), and with a body
+/// well under its size limit (16 MiB) unless the lines carry very long names or metadata.
+const DEFINE_BATCH: usize = 1_000;
+
+/// Sends `bodies` to the server's `PUT /tags`, [`DEFINE_BATCH`] in each request, each
+/// request applied whole or not at all: on an error, the batches before it are applied.
+fn define<T: Serialize>(server: &http::Server, bodies: &[T]) -> Result<()> {
+    for batch in bodies.chunks(DEFINE_BATCH) {
+        server.send("PUT", "/tags", &serde_json::to_vec(batch)?)?;
+    }
+    Ok(())
 }
 
 /// Tag settings as `PUT /tags` takes them and `GET /tags` gives them; `max_gap` left out of
@@ -872,19 +885,17 @@ fn settings(a: &Args, file: &str) -> Result<()> {
                 serde_json::from_slice(&server.send("GET", "/tags", b"")?)?;
             let gaps: HashMap<String, Option<i64>> =
                 known.into_iter().map(|t| (t.tag, t.max_gap)).collect();
-            let mut new = 0;
-            for t in &lines {
-                let body = TagSettings {
+            let bodies: Vec<_> = (lines.iter())
+                .map(|t| TagSettings {
                     tag: t.tag.clone(),
                     codec: t.codec.clone(),
                     dev: t.dev,
                     step: t.step,
                     max_gap: t.max_gap.or(gaps.get(&t.tag).copied().flatten()),
-                };
-                new += usize::from(!gaps.contains_key(&t.tag));
-                server.send("PUT", "/tags", &serde_json::to_vec(&body)?)?;
-            }
-            new
+                })
+                .collect();
+            define(&server, &bodies)?;
+            lines.iter().filter(|t| !gaps.contains_key(&t.tag)).count()
         }
     };
     println!("{} tags' settings set, {new} of them new", lines.len());

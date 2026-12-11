@@ -2070,3 +2070,47 @@ fn enc(s: &str) -> String {
         })
         .collect()
 }
+
+/// `settings` and `metadata` files longer than one `PUT /tags` batch load whole.
+#[test]
+fn files_larger_than_a_batch_load_into_a_server() {
+    let dir = temp_dir("define-batches");
+    let server = Server::start(&dir.join("data"));
+    let n = 2_500;
+    let file = dir.join("settings.jsonl");
+    let lines: String = (0..n)
+        .map(|i| {
+            format!("{{\"tag\": \"t/{i:04}\", \"codec\": \"pla\", \"dev\": 1, \"step\": 0}}\n")
+        })
+        .collect();
+    std::fs::write(&file, lines).unwrap();
+    let out = ok(&[
+        "settings",
+        "--server",
+        &server.url(),
+        file.to_str().unwrap(),
+    ]);
+    assert!(
+        out.contains(&format!("{n} tags' settings set, {n} of them new")),
+        "{out}"
+    );
+    let meta = dir.join("meta.tsv");
+    let lines: String = (0..n)
+        .map(|i| format!("t/{i:04}\tTag {i}\tdegC\n"))
+        .collect();
+    std::fs::write(&meta, lines).unwrap();
+    let out = ok(&[
+        "metadata",
+        "--server",
+        &server.url(),
+        meta.to_str().unwrap(),
+    ]);
+    assert!(out.contains(&format!("{n} tags' metadata set")), "{out}");
+    let tags: Value = serde_json::from_str(&server.send("GET", "/tags", "")).unwrap();
+    let tags = tags.as_array().unwrap();
+    assert_eq!(tags.len(), n);
+    assert_eq!(tags[n - 1]["description"], format!("Tag {}", n - 1));
+    assert_eq!(tags[n - 1]["codec"], "pla");
+    server.stop();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
