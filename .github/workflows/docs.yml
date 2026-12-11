@@ -26,7 +26,7 @@ jobs:
         with:
           tool: mdbook
       - run: mdbook build
-      # The landing site (vajradb.github.io) loads the logo from here, so it lives only in this repo.
+      # The logo next to the book, for links to /vajradb/assets/; the site (vajradb.github.io) reads assets/ at build.
       - run: cp -r assets target/book/assets
       - uses: actions/upload-pages-artifact@v3
         with:
@@ -41,3 +41,18 @@ jobs:
     steps:
       - id: deployment
         uses: actions/deploy-pages@v4
+
+  # The site (vajradb.github.io) renders docs/ too: ask it to rebuild now rather than at its daily build.
+  # Needs SITE_DISPATCH_TOKEN, a token allowed to write contents of vajradb/vajradb.github.io.
+  site:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Rebuild vajradb.github.io
+        env:
+          GH_TOKEN: ${{ secrets.SITE_DISPATCH_TOKEN }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::warning::SITE_DISPATCH_TOKEN is not set; the site picks up these docs at its daily build"
+            exit 0
+          fi
+          gh api repos/vajradb/vajradb.github.io/dispatches -f event_type=docs
