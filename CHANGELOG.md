@@ -4,8 +4,14 @@ Every notable change to VajraDB is listed here. The format follows [Keep a Chang
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-10
+
+The Python client, subscriptions to new readings, statistics per interval, wide tables, suggested error bounds and loading them, OPC UA discovery rules, the web page following live readings with its trend in its link, queries no longer holding up writes, and refusing readings far ahead of the clock (breaking). 0.3.0-rc.1 ran the release workflow end to end, including the first publication to PyPI.
+
 ### Added
 
+- **Statistics per interval**: `GET /stats`, SQL's `stats(tag, start, end[, interval])` and MCP's `stats` tool give, for a range or for each interval of it, the event-weighted average (over the stored points) and the time-weighted average (over the line read between them), the minimum and maximum with their times, the count, range and standard deviation, and the percentage of the interval with Good quality. Without an interval, one row describes the whole range.
+- **Wide tables**: `GET /wide` (JSON rows, or CSV with `format=csv`), SQL's `wide(start, end, interval, tag, ...)` and MCP's `wide` tool give several tags on one time grid, a value and a quality column per tag, each tag read as `/interpolated` reads it; `vajradb-cli export --wide INTERVAL --start T --end T` writes the same to CSV or Parquet, Bad values empty. `export` takes `--tag` repeated.
 - **Discovery rules for OPC UA browse**: `vajradb-opcua browse --rules FILE` chooses the variables that become tags and names them, a rule per line (`include` or `exclude`; by browse path or name glob, by the type definition of the variable or an object above it, by data type; a tag template from the browse path), and `--known nodes.tsv` lists only the variables the node list does not have yet, so a scheduled run writes newly found nodes to a file for review, never to the node list (docs/user/opcua.md, Discovery rules).
 - **The web page follows new readings as they are written**: the current value and a trend that ends now are fed by `GET /subscribe` instead of a refresh every 5 seconds, which remains the fallback while the subscription is down (docs/user/web.md, Trend).
 - **The web page's trend in its link, an axis per tag, sub-second From and To**: the page's address holds the trend's tags and its range and opens them; choosing a tag in the legend shows its value axis; **From** and **To** are text, a local time with a fraction of the second down to the directory's unit, kept exact (docs/user/web.md).
@@ -14,27 +20,10 @@ Every notable change to VajraDB is listed here. The format follows [Keep a Chang
 
 ### Changed
 
-- **A long query no longer holds up writes.** A query holds the store's lock only to take its view of the archive's index and the snapshot's unsealed points, then reads files without it, so writes and seals are answered while a long `/recorded`, `/stats`, `/wide`, SQL or MCP query runs; files a compaction, merge or purge replaces stay on disk until the queries reading them end.
-- **`GET /server` and MCP's `server` tool report `max_ahead`**, how far ahead of the server's clock a reading may be; a batch with some readings too far ahead is still refused whole, as for any bad reading (docs/user/server.md; docs/design.md).
-
-## [0.3.0-rc.1] - 2026-12-10
-
-A release candidate for 0.3.0, and the first run of the release workflow that publishes the Python client to PyPI.
-
-### Added
-
-- **A Python client**, `pip install vajradb`: the historian queries (several tags per call, `recorded` without the 1,000,000-value bound) and SQL over Flight SQL as Arrow tables (to pandas or Polars), times as timestamps in the directory's unit; writing readings from lists of dicts or tables, defining tags; tokens and TLS. Released with the server, the same version (docs/user/python.md).
-- **A suggested error bound from the data**: `vajradb-cli suggest` estimates each tag's noise floor from its readings (CSV files, or a server's lossless tags through `/recorded`) and proposes `dev` (three times the noise's standard deviation, rounded up to 1, 2 or 5) and `step`, with `bench`'s compression at them; `--out` writes them as `PUT /tags` lines to review and load (docs/user/cli.md, suggest; docs/user/tags.md, The error bound).
-
-### Changed
-
 - **Breaking: readings too far ahead of the clock are refused.** A batch holding a reading more than `--max-ahead` seconds (default 600, 10 minutes) ahead of the server's clock is answered `400` naming the readings, over HTTP, MCP and from every connector (which logs and drops it), instead of becoming the tag's current value and making every real reading after it late. A writer that stores future times, forecasts say, needs the server started with `--max-ahead 0`. `vajradb-cli import` refuses such a file before writing anything, into a server or offline (`--dir`), unless given `--max-ahead 0` (docs/user/server.md, Writing readings; docs/user/cli.md, import).
 - **Subscribing to new readings**: `GET /subscribe` (role `read`) sends each new reading of the tags named, or of the tags under a path, as it is written, once on disk, as server-sent events, late ones marked; with `after`, a cursor, the stored points after it first, so a client that reconnects gets what it missed. A client 65,536 readings behind is dropped with a message instead of holding up writes (docs/user/server.md, Subscribing to new readings).
-
-### Added
-
-- **Statistics per interval**: `GET /stats`, SQL's `stats(tag, start, end[, interval])` and MCP's `stats` tool give, for a range or for each interval of it, the event-weighted average (over the stored points) and the time-weighted average (over the line read between them), the minimum and maximum with their times, the count, range and standard deviation, and the percentage of the interval with Good quality. Without an interval, one row describes the whole range.
-- **Wide tables**: `GET /wide` (JSON rows, or CSV with `format=csv`), SQL's `wide(start, end, interval, tag, ...)` and MCP's `wide` tool give several tags on one time grid, a value and a quality column per tag, each tag read as `/interpolated` reads it; `vajradb-cli export --wide INTERVAL --start T --end T` writes the same to CSV or Parquet, Bad values empty. `export` takes `--tag` repeated.
+- **A long query no longer holds up writes.** A query holds the store's lock only to take its view of the archive's index and the snapshot's unsealed points, then reads files without it, so writes and seals are answered while a long `/recorded`, `/stats`, `/wide`, SQL or MCP query runs; files a compaction, merge or purge replaces stay on disk until the queries reading them end.
+- **`GET /server` and MCP's `server` tool report `max_ahead`**, how far ahead of the server's clock a reading may be; a batch with some readings too far ahead is still refused whole, as for any bad reading (docs/user/server.md; docs/design.md).
 
 ## [0.2.0] - 2026-12-10
 
@@ -143,8 +132,8 @@ The first release. Linux x86_64 and aarch64.
 - **Releases**: binaries for Linux x86_64 and aarch64 with SHA-256 checksums, and a container image of the server, `ghcr.io/vajradb/vajradb`.
 - **Docs**: a user guide and the design and compression notes, at <https://vajradb.github.io/vajradb/>.
 
-[Unreleased]: https://github.com/vajradb/vajradb/compare/v0.3.0-rc.1...main
-[0.3.0-rc.1]: https://github.com/vajradb/vajradb/compare/v0.2.0...v0.3.0-rc.1
+[Unreleased]: https://github.com/vajradb/vajradb/compare/v0.3.0...main
+[0.3.0]: https://github.com/vajradb/vajradb/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/vajradb/vajradb/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/vajradb/vajradb/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/vajradb/vajradb/compare/v0.1.0...v0.1.1

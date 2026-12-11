@@ -352,7 +352,7 @@ curl localhost:8650/server
 ```
 
 ```json
-{"version": "0.2.0", "unit": "ms", "seal_every": 600, "format": "vortex",
+{"version": "0.3.0", "unit": "ms", "seal_every": 600, "format": "vortex",
  "max_ahead": 600, "flight": "127.0.0.1:8651", "tls": false, "tokens": false,
  "bytes": 18734120, "data_files": 42, "late_files": 3, "summary_files": 45,
  "last_seal": 1765190400000}
