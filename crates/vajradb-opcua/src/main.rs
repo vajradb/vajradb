@@ -71,7 +71,8 @@ or Booleans, and arrays, are left out.
   --max-nodes  nodes to visit at most, objects and variables (default: 100000)
   --rules      rules choosing the variables and naming their tags, one per line: `include` or
                `exclude`, then tab-separated `path=GLOB`, `name=GLOB`, `type=NODE`,
-               `datatype=NODE` and `tag=TEMPLATE`; the first rule a variable matches decides
+               `datatype=NODE` or a standard name (`Double`) and `tag=TEMPLATE`; types match
+               their subtypes too; the first rule a variable matches decides
   --known      a node list (the connector's): only variables not in it are printed, with tags
                it does not use, for review
   --metadata   also write each variable's description and engineering unit, where the server
@@ -316,6 +317,7 @@ fn run_browse() -> Result<(), String> {
             .await
             .map_err(|_| format!("--endpoint {endpoint}: no connection within {CONNECT:?}"))?;
         let found = async {
+            browse::subtypes(&session, &mut rules).await?;
             let (found, stopped) = browse::browse(&session, &root, depth, max).await?;
             let about = match metadata {
                 Some(_) => browse::about(&session, &found).await?,

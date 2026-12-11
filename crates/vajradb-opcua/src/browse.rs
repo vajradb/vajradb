@@ -2,7 +2,7 @@
 //! and named by rules if given, and with `--metadata`, their descriptions and engineering units
 //! as a tag metadata file.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use opcua::client::Session;
 use opcua::types::{
@@ -57,8 +57,8 @@ pub async fn browse(
                 break;
             }
             let hierarchical = ReferenceTypeId::HierarchicalReferences;
-            let results =
-                references(session, chunk.iter().map(|(n, _, _)| n), hierarchical).await?;
+            let nodes = chunk.iter().map(|(n, _, _)| n);
+            let results = references(session, nodes, hierarchical, INSTANCES).await?;
             for ((_, path, types), refs) in chunk.iter().zip(results) {
                 for r in refs {
                     let node = r.node_id.node_id;
@@ -108,19 +108,60 @@ pub async fn browse(
     Ok((found.collect(), stopped))
 }
 
-/// The forward references of type `kind` (and its subtypes) of each node to objects and
-/// variables, every page of them (Browse, then BrowseNext while the server has more).
+/// Objects and variables, for [`references`].
+const INSTANCES: NodeClassMask = NodeClassMask::OBJECT.union(NodeClassMask::VARIABLE);
+
+/// `rules` with each `type=` and `datatype=` widened to the subtypes of the type named, every
+/// level down its forward HasSubtype references on the server. Each type named is read once,
+/// and only those.
+pub async fn subtypes(session: &Session, rules: &mut [Rule]) -> Result<(), String> {
+    let mut cache: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
+    for set in rules
+        .iter_mut()
+        .flat_map(|r| [&mut r.type_definition, &mut r.data_type])
+        .flatten()
+    {
+        let named = set[0].clone();
+        if !cache.contains_key(&named) {
+            let mut seen = HashSet::from([named.clone()]);
+            let mut level = vec![named.clone()];
+            let mut below = vec![];
+            while !level.is_empty() {
+                let subtype = ReferenceTypeId::HasSubtype;
+                let types = NodeClassMask::OBJECT_TYPE
+                    | NodeClassMask::VARIABLE_TYPE
+                    | NodeClassMask::DATA_TYPE;
+                let found = references(session, level.iter(), subtype, types).await?;
+                level = found
+                    .into_iter()
+                    .flatten()
+                    .filter(|r| r.node_id.server_index == 0)
+                    .map(|r| r.node_id.node_id)
+                    .filter(|n| seen.insert(n.clone()))
+                    .collect();
+                below.extend(level.iter().cloned());
+            }
+            cache.insert(named.clone(), below);
+        }
+        set.extend(cache[&named].iter().cloned());
+    }
+    Ok(())
+}
+
+/// The forward references of type `kind` (and its subtypes) of each node to nodes of the
+/// classes in `classes`, every page of them (Browse, then BrowseNext while the server has more).
 async fn references(
     session: &Session,
     nodes: impl Iterator<Item = &NodeId>,
     kind: ReferenceTypeId,
+    classes: NodeClassMask,
 ) -> Result<Vec<Vec<opcua::types::ReferenceDescription>>, String> {
     let describe = |node: &NodeId| BrowseDescription {
         node_id: node.clone(),
         browse_direction: BrowseDirection::Forward,
         reference_type_id: kind.into(),
         include_subtypes: true,
-        node_class_mask: (NodeClassMask::OBJECT | NodeClassMask::VARIABLE).bits(),
+        node_class_mask: classes.bits(),
         result_mask: BrowseResultMaskFlags::all().bits(),
     };
     let mut out = vec![];
@@ -254,6 +295,7 @@ pub async fn about(session: &Session, variables: &[Found]) -> Result<Vec<About>,
         session,
         variables.iter().map(|v| &v.node),
         ReferenceTypeId::HasProperty,
+        INSTANCES,
     )
     .await?;
     let units = props.into_iter().enumerate().filter_map(|(i, refs)| {

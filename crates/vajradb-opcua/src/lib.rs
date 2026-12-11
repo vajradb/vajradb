@@ -129,11 +129,12 @@ pub struct Rule {
     pub path: Option<String>,
     /// A glob over the variable's own browse name.
     pub name: Option<String>,
-    /// A type definition the variable or a node above it on its path has (exactly, not a
-    /// subtype).
-    pub type_definition: Option<NodeId>,
-    /// The variable's DataType (exactly).
-    pub data_type: Option<NodeId>,
+    /// The type definitions of which the variable or a node above it on its path must have
+    /// one: the one named, then its subtypes once `browse` has read them.
+    pub type_definition: Option<Vec<NodeId>>,
+    /// The DataTypes of which the variable must have one: the one named, then its subtypes once
+    /// `browse` has read them.
+    pub data_type: Option<Vec<NodeId>>,
     /// The tag: `{path}`, `{name}`, `{N}` (the Nth browse name from the top) and `{-N}` (the
     /// Nth from the variable) replaced; [`tag_for`] when `None`.
     pub tag: Option<String>,
@@ -148,12 +149,14 @@ pub struct Browsed<'a> {
 }
 
 /// The browse rules file: one rule per line, `include` or `exclude` then tab-separated
-/// conditions, `path=GLOB`, `name=GLOB`, `type=NODE ID`, `datatype=NODE ID`, and for an
-/// `include`, `tag=TEMPLATE`. Blank lines and lines starting with `#` are skipped.
+/// conditions, `path=GLOB`, `name=GLOB`, `type=NODE ID`, `datatype=NODE ID` or the name of a
+/// standard (namespace 0) data type ([`data_type`]), and for an `include`, `tag=TEMPLATE`.
+/// Blank lines and lines starting with `#` are skipped. A rule holds only the types named:
+/// `browse` adds their subtypes.
 ///
 /// Errors, naming the line, on another first word, an unknown or repeated key, a node id that
-/// does not parse, a `tag` on an `exclude`, or a template with an unknown `{...}` or an
-/// unclosed `{`.
+/// does not parse (or for `datatype`, is not a standard data type's name either), a `tag` on an
+/// `exclude`, or a template with an unknown `{...}` or an unclosed `{`.
 pub fn rules(text: &str) -> Result<Vec<Rule>, String> {
     let mut out = vec![];
     for (i, line) in text.lines().enumerate() {
@@ -191,8 +194,15 @@ pub fn rules(text: &str) -> Result<Vec<Rule>, String> {
             let repeated = match key {
                 "path" => rule.path.replace(value.into()).is_some(),
                 "name" => rule.name.replace(value.into()).is_some(),
-                "type" => rule.type_definition.replace(id()?).is_some(),
-                "datatype" => rule.data_type.replace(id()?).is_some(),
+                "type" => rule.type_definition.replace(vec![id()?]).is_some(),
+                "datatype" => {
+                    let t = id().or_else(|e| data_type(value).ok_or(e)).map_err(|_| {
+                        at(&format!(
+                            "{value:?} is not a node id or a standard data type's name"
+                        ))
+                    })?;
+                    rule.data_type.replace(vec![t]).is_some()
+                }
                 "tag" if !include => return Err(at("an exclude rule has no tag")),
                 "tag" => {
                     // A path long enough for any index checks the template's form.
@@ -232,15 +242,27 @@ pub fn choose(rules: &[Rule], node: &Browsed) -> Option<String> {
             && r.name.as_ref().is_none_or(|g| glob(g, name))
             && r.type_definition
                 .as_ref()
-                .is_none_or(|t| node.types.contains(t))
+                .is_none_or(|ts| node.types.iter().any(|t| ts.contains(t)))
             && r.data_type
                 .as_ref()
-                .is_none_or(|t| node.data_type == Some(t));
+                .is_none_or(|ts| node.data_type.is_some_and(|t| ts.contains(t)));
         if matches {
             return r.include.then(|| clean(&tag)).filter(|t| !t.is_empty());
         }
     }
     None
+}
+
+/// The node id of the standard (namespace 0) data type called `name`, as the OPC UA
+/// specification names it (`Boolean`, `Int32`, `Double`, `Number`, `Duration`, `EUInformation`,
+/// ...; case matters); `None` if there is none.
+pub fn data_type(name: &str) -> Option<NodeId> {
+    use opcua::types::DataTypeId;
+    // ponytail: scans every numeric id for one whose generated name matches; once per rule.
+    (0..=u16::MAX as u32)
+        .filter_map(|i| DataTypeId::try_from(i).ok())
+        .find(|t| format!("{t:?}") == name)
+        .map(NodeId::from)
 }
 
 /// `template` with `{path}`, `{name}`, `{N}` and `{-N}` replaced from `path`; an error for an
@@ -334,7 +356,7 @@ mod tests {
         let text = "# rules\n\
                     exclude\tname=*Spare*\n\
                     include\ttype=ns=2;s=MotorType\ttag=motors/{-2}/{name}\n\
-                    include\tpath=Line1/**\tdatatype=i=11\ttag=l1/{2}/{3}\n\
+                    include\tpath=Line1/**\tdatatype=Double\ttag=l1/{2}/{3}\n\
                     include\tpath=Line1/*/PV\n";
         let rules = rules(text).unwrap();
         assert_eq!(rules.len(), 4);
@@ -398,6 +420,14 @@ mod tests {
             ("include\tcolour=red", "line 1: unknown key \"colour\""),
             ("include\tname=a\tname=b", "line 1: name is given twice"),
             ("\ninclude\ttype=x", "line 2: \"x\" is not a node id"),
+            (
+                "include\tdatatype=Dubble",
+                "line 1: \"Dubble\" is not a node id or a standard data type's name",
+            ),
+            (
+                "include\ttype=Double",
+                "line 1: \"Double\" is not a node id",
+            ),
             ("exclude\ttag=a", "line 1: an exclude rule has no tag"),
             ("include\ttag={nme}", "line 1: unknown {nme}"),
             ("include\ttag={0}", "line 1: unknown {0}"),
@@ -406,6 +436,26 @@ mod tests {
             let e = super::rules(bad).unwrap_err();
             assert!(e.starts_with(error), "{bad:?}: {e}");
         }
+    }
+
+    #[test]
+    fn data_types_by_name() {
+        for (name, id) in [
+            ("Boolean", 1u32),
+            ("Int32", 6),
+            ("Float", 10),
+            ("Double", 11),
+            ("Number", 26),
+            ("Duration", 290),
+        ] {
+            assert_eq!(data_type(name), Some(NodeId::new(0, id)), "{name}");
+        }
+        for name in ["double", "Dubble", "", "i=11"] {
+            assert_eq!(data_type(name), None, "{name}");
+        }
+        let rule = &rules("include\tdatatype=Double").unwrap()[0];
+        assert_eq!(rule.data_type, Some(vec![NodeId::new(0, 11u32)]));
+        assert_eq!(rules("include\tdatatype=i=11").unwrap()[0], *rule);
     }
 
     #[test]

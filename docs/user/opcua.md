@@ -87,7 +87,7 @@ Plants name and structure their nodes by convention: `Line1/*/PV`, or an object 
 # rules.tsv: the first rule a variable matches decides; one no rule matches is left out
 exclude	name=*Spare*
 include	type=ns=2;s=MotorType	tag=motors/{-2}/{name}
-include	path=Line1/*/PV	datatype=i=11	tag=line1/{2}/pv
+include	path=Line1/*/PV	datatype=Double	tag=line1/{2}/pv
 include	path=Line2/**
 ```
 
@@ -95,8 +95,10 @@ include	path=Line2/**
 |---|---|
 | `path=GLOB` | whose browse path below `--root`, joined by `/`, matches: `*` is any part of one browse name, `?` one character, `**` any number of levels (`Line1/**/PV` matches `Line1/PV` and `Line1/A/B/PV`) |
 | `name=GLOB` | whose own browse name matches |
-| `type=NODE ID` | that has this type definition, or is below an object that has it on its path (every variable of every motor, for a motor type); exactly that type, not its subtypes |
-| `datatype=NODE ID` | whose DataType is this one, such as `i=1` Boolean, `i=6` Int32, `i=10` Float, `i=11` Double |
+| `type=NODE ID` | that has this type definition or one of its subtypes, or is below an object that has one on its path (every variable of every motor, for a motor type, including motors of a type derived from it) |
+| `datatype=NAME` or `datatype=NODE ID` | whose DataType is this one or one of its subtypes: a standard data type by its name in the OPC UA specification (`Boolean`, `Int32`, `Float`, `Double`, `Number` for every numeric type, `Integer`, `UInteger`; case matters) or any by node id (`i=11` is `Double`). Subtypes count: `Double` also takes `Duration` |
+
+`browse` reads the subtypes of each type the rules name from the server's type hierarchy (its HasSubtype references) once, at the start of a run.
 
 A rule matches a variable when all its conditions do; `include` with none matches everything. An `include` may name the tag with `tag=TEMPLATE`, in which `{path}` is the browse path joined by `/`, `{name}` the variable's browse name, `{1}`, `{2}`, ... the browse names from the top and `{-1}`, `{-2}`, ... from the variable (`{-2}` is its parent). A rule whose template names a level the path does not have does not match, so the next rule may. Without `tag=`, the tag is the browse path, as without rules. With the file above, `Line1/Motor3/Speed` under a `MotorType` object becomes `motors/Motor3/Speed`, and a Double `Line1/FIC-7/PV` becomes `line1/FIC-7/pv`. A rule that cannot be read stops `browse` with its line (`line 3: unknown key "colour"`).
 

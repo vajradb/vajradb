@@ -344,18 +344,26 @@ impl UaServer {
         space.add_variables(vec![variable], &NodeId::new(self.ns, "Plant"));
     }
 
-    /// Adds object `name` of type `MotorType` (made the first time) to folder `Plant` while the
-    /// server runs, with variables `Speed` (a Double) and `Mode` (an Int32).
-    fn add_motor(&self, name: &str) {
+    /// Adds object `name` of type `kind` to folder `Plant` while the server runs, with variables
+    /// `Speed` (a Double) and `Mode` (an Int32). `MotorType` is made the first time, and `kind`,
+    /// if another, as a subtype of it.
+    fn add_motor(&self, name: &str, kind: &str) {
         use opcua::nodes::{ObjectBuilder, ObjectTypeBuilder, VariableBuilder};
         use opcua::types::{DataTypeId, ObjectTypeId};
         let ns = self.ns;
-        let motor_type = NodeId::new(ns, "MotorType");
+        let base = NodeId::new(ns, "MotorType");
+        let motor_type = NodeId::new(ns, kind);
         let mut space = self.nodes.address_space().write();
-        if !space.node_exists(&motor_type) {
-            ObjectTypeBuilder::new(&motor_type, "MotorType", "MotorType")
-                .subtype_of(ObjectTypeId::BaseObjectType)
-                .insert(&mut *space);
+        for (t, parent) in [
+            (&base, NodeId::from(ObjectTypeId::BaseObjectType)),
+            (&motor_type, base.clone()),
+        ] {
+            if !space.node_exists(t) {
+                let name = t.identifier.to_string();
+                ObjectTypeBuilder::new(t, name.as_str(), name.as_str())
+                    .subtype_of(parent)
+                    .insert(&mut *space);
+            }
         }
         let motor = NodeId::new(ns, name);
         ObjectBuilder::new(&motor, name, name)
@@ -888,7 +896,7 @@ fn browse_rules_choose_and_name_tags_and_list_new_nodes() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let ua = UaServer::start(0, &dir.join("pki"));
-    ua.add_motor("Motor1");
+    ua.add_motor("Motor1", "MotorType");
     let endpoint = format!("opc.tcp://127.0.0.1:{}/", ua.port);
     let browse = |args: &[&str]| {
         let out = Command::new(binaries().0)
@@ -935,8 +943,9 @@ fn browse_rules_choose_and_name_tags_and_list_new_nodes() {
     std::fs::write(&nodes, format!("{}\n{other}\n", first.join("\n"))).unwrap();
     let known = ["--rules", rules, "--known", nodes.to_str().unwrap()];
     assert!(browse(&known).is_empty());
-    // Nodes the running server gains are listed for review, and only they.
-    ua.add_motor("Motor2");
+    // Nodes the running server gains are listed for review, and only they; `Motor2` is of a
+    // subtype of `MotorType`, so the `type=` rule takes it.
+    ua.add_motor("Motor2", "PumpMotorType");
     ua.add("Tank");
     assert_eq!(
         browse(&known),
@@ -946,16 +955,41 @@ fn browse_rules_choose_and_name_tags_and_list_new_nodes() {
             format!("ns={ns};s=Tank\ttemps/Tank"),
         ]
     );
+    // A data type by name or by node id: the same variables, Doubles (Temp, Unknown, Tank and
+    // the motors' Speed; Duration and other subtypes of Double would be too).
+    let by = |datatype: &str| {
+        let file = dir.join(format!("{datatype}.tsv"));
+        std::fs::write(&file, format!("include\tdatatype={datatype}\n")).unwrap();
+        browse(&["--rules", file.to_str().unwrap()])
+    };
+    let doubles = by("Double");
+    assert_eq!(doubles.len(), 5, "{doubles:?}");
+    assert_eq!(by("i=11"), doubles);
+    // Number takes the Int32s and the Boolean is not one.
+    let numbers = by("Number");
+    assert!(numbers.len() > doubles.len(), "{numbers:?}");
+    assert!(
+        !numbers.iter().any(|l| l.ends_with("Running")),
+        "{numbers:?}"
+    );
     // A bad rule is refused with its line.
-    std::fs::write(dir.join("bad.tsv"), "include\tcolour=red\n").unwrap();
-    let out = Command::new(binaries().0)
-        .args(["browse", "--endpoint", &endpoint, "--rules"])
-        .arg(dir.join("bad.tsv"))
-        .output()
-        .unwrap();
-    assert!(!out.status.success());
-    let err = String::from_utf8(out.stderr).unwrap();
-    assert!(err.contains("line 1: unknown key \"colour\""), "{err}");
+    for (bad, error) in [
+        ("include\tcolour=red\n", "line 1: unknown key \"colour\""),
+        (
+            "#\ninclude\tdatatype=Dubble\n",
+            "line 2: \"Dubble\" is not a node id or a standard data type's name",
+        ),
+    ] {
+        std::fs::write(dir.join("bad.tsv"), bad).unwrap();
+        let out = Command::new(binaries().0)
+            .args(["browse", "--endpoint", &endpoint, "--rules"])
+            .arg(dir.join("bad.tsv"))
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(err.contains(error), "{err}");
+    }
     drop(ua);
     let _ = std::fs::remove_dir_all(&dir);
 }

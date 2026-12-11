@@ -4,6 +4,10 @@ Every notable change to VajraDB is listed here. The format follows [Keep a Chang
 
 ## [Unreleased]
 
+### Changed
+
+- **OPC UA discovery rules match subtypes, and data types by name**: `type=` and `datatype=` in `vajradb-opcua browse --rules` also match the subtypes of the type named, read from the server's type hierarchy once per run, and `datatype=` takes a standard data type's name (`Double`, `Int32`, `Number`) as well as a node id. A rules file whose `type=` names a type with subtypes now matches more variables (docs/user/opcua.md, Discovery rules).
+
 ## [0.3.0] - 2026-12-10
 
 The Python client, subscriptions to new readings, statistics per interval, wide tables, suggested error bounds and loading them, OPC UA discovery rules, the web page following live readings with its trend in its link, queries no longer holding up writes, and refusing readings far ahead of the clock (breaking). 0.3.0-rc.1 ran the release workflow end to end, including the first publication to PyPI.
