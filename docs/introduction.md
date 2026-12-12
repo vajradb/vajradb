@@ -1,7 +1,7 @@
 # VajraDB
 
-**Plant data infrastructure on an AI-ready historian foundation.**\
-Open source (Apache 2.0), with your data in open formats.
+**AI-ready industrial data infrastructure on an open historian foundation.**\
+Apache 2.0, with your data in open formats.
 
 At its core, VajraDB is a time-series historian for industrial data: readings from sensors, PLCs and plant systems, stored one series per tag, small on disk, with a guaranteed error.
 
