@@ -1,5 +1,7 @@
 # The web page
 
+![The web page showing tag plant/area1/boiler1/TI-101 chosen in the tag tree: its description, current value in degC with Good quality, settings and labels, and a six-hour trend with a step change and a red band where the readings were Bad](../images/web-trend.png)
+
 The server serves a page for looking at the data in a browser: open the server's address, `http://127.0.0.1:8650/` by default. It browses and searches the tags, shows a tag's description, unit, labels, settings and current value, draws its trend over a time range, lists its recorded values, and downloads them as CSV. It only reads: it changes nothing on the server.
 
 It is built into `vajradb-server` and always on, at `/`, with its script and stylesheet under `/ui/`. It reads everything through the [HTTP API](server.md), the same requests any other client makes.
@@ -14,7 +16,9 @@ The page and its files are served without a token: a browser cannot send a heade
 
 The left side holds the tag tree: tag names are paths separated by `/` (see [Names, paths and metadata](tags.md#names-paths-and-metadata)), and each folder shows how many tags are under it and opens on a click. A folder with more than 1,000 entries shows the first 1,000; search to find the rest. Typing in **Search tags** lists the first 100 tags whose name, description, unit or labels contain the text, ignoring case.
 
-Choosing a tag shows its name, description, current value with its unit, [quality](quality.md) and time, its unit, codec, deviation, step, maximum gap and labels. The page's address then names the trend's tags and its range, so it can be bookmarked or shared and opens the same trend: `/#tag=plant%2Farea1%2FTI-101&tag=plant%2Farea1%2FPI-102&last=3600000` for the last hour (its length in the server's [time unit](server.md#time-unit)), or `&from=…&to=…` for a fixed range, its times whole numbers in the unit, exact. A link naming only a tag (`/#plant%2Farea1%2FTI-101`) opens it with the last 24 hours.
+![The tag search with "pressure" typed: three pressure tags listed by their full names, the first chosen and its trend shown](../images/web-search.png)
+
+Choosing a tag shows its name, description, current value with its unit, [quality](quality.md) and time, its unit, codec, deviation, step, maximum gap and labels. The page's address then names the trend's tags and its range, so it can be bookmarked or shared and opens the same trend: `/#tag=plant%2Farea1%2FTI-101&tag=plant%2Farea1%2FPI-102&last=3600000` for the last hour (its length in the server's [time unit](server.md#time-unit)), or `&from=…&to=…` for a fixed range, its times whole numbers in the unit, exact. A link naming only a tag (`/#plant%2Farea1%2FTI-101`) opens it with the last 24 hours. A link opens the folders above its first tag in the tree, and `search=` in it types its text in **Search tags**: `/#search=pressure&tag=…`.
 
 ## Trend
 
@@ -31,6 +35,8 @@ The trend comes from [`/plot`](server.md#queries), one interval per pixel of its
 All times are shown in the browser's time zone. The server's [time unit](server.md#time-unit) is read from its `vajradb-time-unit` header, and times are sent to it in that unit.
 
 ## Recorded values
+
+![The recorded values of a tag over nine minutes, below its trend: each row's local time, its time in milliseconds, its value and its quality, one Bad row in red with no value, drawn as a red band on the trend](../images/web-recorded.png)
 
 Below the trend, the recorded values in the range are listed 200 at a time (**More** for the next 200; [`/recorded`](server.md#queries) in pages), each with its local time, its time `t` as stored, in the server's unit, its value (none for a Bad one) and its quality, Uncertain and Bad rows coloured. `t` is exact even in nanoseconds, which a browser's numbers cannot hold: the page keeps it as the text the server sent.
 

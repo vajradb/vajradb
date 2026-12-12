@@ -184,6 +184,12 @@ fn requests_answer(base: &str, token: Option<&str>, unit: &str, t0: i64) {
     assert_eq!(found["truncated"], false);
     let found = request("tags?limit=10000&search=plant%2Farea1%2FTI-101").json();
     assert_eq!(found["tags"][0]["tag"], TAG);
+    // A link opens the folders above its tag, each the path of the one before plus a name, and
+    // types its `search=` text in the search box.
+    let plant = request("browse?limit=1000&path=plant").json();
+    assert_eq!(plant["paths"][0]["path"], "plant/area1");
+    assert!(script.contains("reveal(trend[0].tag)"));
+    assert!(script.contains("p.get(\"search\")"));
 
     // The current value, and none for a tag without one.
     let now = request("snapshot?bad=null&tag=plant%2Farea1%2FTI-101").json();

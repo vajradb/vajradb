@@ -9,6 +9,8 @@ At its core, a time-series historian for industrial data: sensors, PLCs and plan
 
 > **Status**: 0.3. The compression codecs, the storage engine (catalog, write-ahead log, archive), the historian server with its HTTP query API, SQL over Arrow Flight SQL, MCP for AI agents and a web page for browsing tags and trends, and the MQTT, OPC UA and Modbus connectors work and are tested, including crash recovery. It has not yet run in production: try it alongside your existing historian before relying on it, and expect changes between 0.x releases (each says so in the [changelog](CHANGELOG.md)).
 
+![VajraDB's web page: a tag chosen in the tag tree, with its description, current value, unit, labels and its trend over six hours](docs/images/web-trend.png)
+
 ## Goals
 
 - **Small on disk, with a guaranteed error.** Each tag sets how far a stored value may stray from what the sensor reported. Error-bounded compression (swinging door and optimal line segments today, mixed and merged segments next) drops what isn't needed, and an open columnar format packs what's left. Tags that need every reading are stored losslessly, bit for bit.

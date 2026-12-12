@@ -197,6 +197,7 @@ async function loadTree(ul, path) {
     const li = el("li");
     const btn = el("button", last(p.path) + " ", "folder");
     btn.type = "button";
+    btn.dataset.path = p.path;
     btn.append(el("span", "(" + p.tags + ")", "count"));
     btn.setAttribute("aria-expanded", "false");
     const sub = el("ul");
@@ -206,7 +207,7 @@ async function loadTree(ul, path) {
       btn.setAttribute("aria-expanded", String(!sub.hidden));
       if (!sub.hidden && !sub.dataset.loaded) {
         sub.dataset.loaded = "1";
-        loadTree(sub, p.path).catch(fail);
+        sub.loading = loadTree(sub, p.path).catch(fail);
       }
     };
     li.append(btn, sub);
@@ -236,6 +237,18 @@ async function search() {
     if (found.truncated) $("results").append(el("li", "More match than shown: type more.", "info"));
   } catch (e) {
     fail(e);
+  }
+}
+
+// Opens the folders above a tag in the tree, so a linked tag shows where it is.
+async function reveal(name) {
+  const parts = name.split("/");
+  for (let i = 1; i < parts.length; i++) {
+    const path = parts.slice(0, i).join("/");
+    const btn = [...$("tree").querySelectorAll("button.folder")].find((b) => b.dataset.path === path);
+    if (!btn) return;
+    if (btn.getAttribute("aria-expanded") !== "true") btn.click();
+    await btn.nextElementSibling.loading;
   }
 }
 
@@ -908,7 +921,8 @@ $("csv").onclick = async () => {
 };
 
 // What a link names: its tags, if the catalog has them, the first selected, and its range
-// (see `link`). A link from before, `#plant%2Farea1%2FTI-101`, names one tag.
+// (see `link`), its folders opened in the tree, and with `search=` text typed in the search box.
+// A link from before, `#plant%2Farea1%2FTI-101`, names one tag.
 async function openLinked() {
   const hash = location.hash.slice(1);
   const p = new URLSearchParams(hash.includes("=") ? hash : "tag=" + hash);
@@ -919,7 +933,12 @@ async function openLinked() {
     if (t) trend.push(t);
     else say("No tag " + name, true);
   }
+  if (p.get("search")) {
+    $("search").value = p.get("search");
+    await search();
+  }
   if (!trend.length) return;
+  await reveal(trend[0].tag);
   const whole = (k) => (/^-?\d+$/.test(p.get(k) || "") ? BigInt(p.get(k)) : null);
   const [from, to, last] = [whole("from"), whole("to"), whole("last")];
   if (last > 0n) {
