@@ -19,7 +19,7 @@ VajraDB 0.3 is the current release: a Rust library, the historian server built o
 | Catalog of tags and their settings | Built |
 | Historian server with an HTTP query API | Built |
 | MQTT connector (Unified Namespace topics, Sparkplug B) | Built |
-| OPC UA connector (subscriptions, security None) | Built |
+| OPC UA connector (subscriptions, encrypted sessions, user login) | Built |
 | Modbus connector (TCP and RTU, polling) | Built |
 | Store-and-forward buffering in the connectors | Built |
 | SQL over Arrow Flight SQL, command-line tool | Built |

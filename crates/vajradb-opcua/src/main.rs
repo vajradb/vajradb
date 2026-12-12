@@ -30,18 +30,23 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use futures::StreamExt;
 use opcua::client::transport::TcpConnector;
 use opcua::client::{
-    ClientBuilder, DataChangeCallback, IdentityToken, Session, SessionEventLoop, SessionPollResult,
+    Client, ClientBuilder, DataChangeCallback, IdentityToken, Session, SessionEventLoop,
+    SessionPollResult,
 };
+use opcua::core::comms::url::hostname_from_url;
+use opcua::crypto::{CertificateStore, SecurityPolicy, X509};
 use opcua::types::{
     DataValue, EndpointDescription, MessageSecurityMode, MonitoredItemCreateRequest, NodeId,
-    StatusCode, TimestampsToReturn, UserTokenPolicy,
+    StatusCode, TimestampsToReturn, UserTokenPolicy, UserTokenType,
 };
+use std::str::FromStr;
 use tokio::sync::Notify;
 use vajradb_connect::{Buffer, Counts, Reading};
 
 const USAGE: &str = "usage: vajradb-opcua --nodes FILE [--endpoint URL] [--server URL] \
 [--sampling-ms MS] [--publishing-ms MS] [--buffer DIR] [--buffer-mb MB] [--batch-size N] \
 [--batch-ms MS] [--server-ca FILE] [--token-file FILE] [--name NAME] [--health-ms MS]
+[security and login options, below]
   --nodes          node list: one `node id<TAB>tag` per line (required)
   --endpoint       OPC UA server to subscribe to (default: opc.tcp://127.0.0.1:4840/)
   --server         VajraDB server to send to, http:// or https:// (default: http://127.0.0.1:8650)
@@ -62,6 +67,7 @@ On SIGHUP it rereads the node list. To list a server's variables: vajradb-opcua 
 
 const BROWSE_USAGE: &str = "usage: vajradb-opcua browse [--endpoint URL] [--root NODE] \
 [--depth N] [--max-nodes N] [--rules FILE] [--known FILE] [--metadata FILE]
+[security and login options, below]
 Prints the variables below NODE as a node list (`node id<TAB>tag`), the tag suggested from each
 variable's browse path, or chosen and named by rules. Variables the server says are not numbers
 or Booleans, and arrays, are left out.
@@ -79,8 +85,25 @@ or Booleans, and arrays, are left out.
                has them, to FILE as tag metadata (`tag<TAB>description<TAB>unit`), which
                `vajradb-cli metadata FILE` loads into the server's catalog";
 
+/// How the connector and `browse` connect to the OPC UA server; by default with security None
+/// and anonymously.
+const SECURITY_USAGE: &str = "Security and login with the OPC UA server (default: None, anonymous):
+  --security-mode    None, Sign or SignAndEncrypt (default: None)
+  --security-policy  Basic256Sha256, Aes128_Sha256_RsaOaep or Aes256_Sha256_RsaPss (default:
+                     Basic256Sha256 with Sign or SignAndEncrypt)
+  --pki              the connector's certificate folders: own/cert.der and private/private.pem
+                     (made if absent), trusted/ (the OPC UA servers' certificates it trusts) and
+                     rejected/ (default: pki in the buffer directory; for browse, a temporary one)
+  --user             log in with this user name; its password from --password-file or the
+                     VAJRADB_OPCUA_PASSWORD variable
+  --password-file    file holding the user's password
+  --user-cert        log in with this X.509 certificate (DER or PEM) instead, and the key of it,
+  --user-key         a PEM file";
+
 /// The environment variable the server's token is read from when no file is given.
 const TOKEN_VAR: &str = "VAJRADB_TOKEN";
+/// The environment variable the OPC UA user's password is read from when no file is given.
+const PASSWORD_VAR: &str = "VAJRADB_OPCUA_PASSWORD";
 /// Longest a stop waits for the OPC UA server to close the session.
 const GOODBYE: Duration = Duration::from_secs(5);
 /// The OPC UA server's name in the health tags: `_vajradb/connector/<name>/endpoint/connected`.
@@ -100,6 +123,7 @@ struct Config {
     token_file: Option<PathBuf>,
     name: String,
     health: Duration,
+    security: Security,
 }
 
 fn config() -> Result<Config, String> {
@@ -117,6 +141,7 @@ fn config() -> Result<Config, String> {
         token_file: None,
         name: vajradb_connect::default_name("vajradb-opcua"),
         health: Duration::from_secs(60),
+        security: Security::default(),
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -137,9 +162,10 @@ fn config() -> Result<Config, String> {
             "--name" => c.name = value()?,
             "--health-ms" => c.health = Duration::from_millis(number(value()?)?),
             "-h" | "--help" => {
-                println!("{USAGE}");
+                println!("{USAGE}\n{SECURITY_USAGE}");
                 std::process::exit(0);
             }
+            _ if c.security.option(&arg, &mut value)? => {}
             _ => return Err(format!("unknown argument {arg:?}\n{USAGE}")),
         }
     }
@@ -196,10 +222,28 @@ fn run() -> Result<(), String> {
         .expect("runtime");
     rt.spawn(stop_on_signal(stop.clone()));
     let _guard = rt.enter();
-    // ponytail: with security None the client needs no certificate, but the stack still makes
-    // its PKI folders; they go in the buffer directory until encryption needs a `--pki` option.
-    let pki = c.buffer.join("pki");
-    let (session, reconnected) = connect(&c.endpoint, &pki, Some(counts.clone()))?;
+    // The client stack's certificate folders go in the buffer directory unless `--pki` says.
+    let pki = c
+        .security
+        .pki
+        .clone()
+        .unwrap_or_else(|| c.buffer.join("pki"));
+    let connecting = connect(&c.endpoint, &c.security, &pki, Some(counts.clone()));
+    // With security, connecting waits for the OPC UA server to answer: a stop meanwhile ends it.
+    let stopped = async {
+        while !stop.load(Relaxed) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    let (session, reconnected) = match rt.block_on(async {
+        tokio::select! {
+            c = connecting => Some(c),
+            _ = stopped => None,
+        }
+    }) {
+        Some(c) => c?,
+        None => return Ok(()),
+    };
     let (tx, rx) = std::sync::mpsc::channel();
     // The node list, replaced as a whole when it is reloaded (SIGHUP).
     let tags: Tags = Arc::new(Mutex::new(nodes.into_iter().collect()));
@@ -270,6 +314,7 @@ fn run_browse() -> Result<(), String> {
     let mut root = NodeId::objects_folder_id();
     let (mut depth, mut max) = (10, 100_000);
     let mut metadata = None;
+    let mut security = Security::default();
     let (mut rules, mut known) = (vec![], vec![]);
     let read = |option: &str, file: &str| {
         std::fs::read_to_string(file).map_err(|e| format!("{option} {file}: {e}"))
@@ -300,9 +345,10 @@ fn run_browse() -> Result<(), String> {
                     .map_err(|e| format!("--known {file}: {e}"))?;
             }
             "-h" | "--help" => {
-                println!("{BROWSE_USAGE}");
+                println!("{BROWSE_USAGE}\n{SECURITY_USAGE}");
                 std::process::exit(0);
             }
+            _ if security.option(&arg, &mut value)? => {}
             _ => return Err(format!("unknown argument {arg:?}\n{BROWSE_USAGE}")),
         }
     }
@@ -311,11 +357,16 @@ fn run_browse() -> Result<(), String> {
         .build()
         .expect("runtime");
     rt.block_on(async {
-        let pki = std::env::temp_dir().join("vajradb-opcua-pki");
-        let (session, _) = connect(&endpoint, &pki, None)?;
-        tokio::time::timeout(CONNECT, session.wait_for_connection())
+        let temporary = || std::env::temp_dir().join("vajradb-opcua-pki");
+        let pki = security.pki.clone().unwrap_or_else(temporary);
+        let connected = async {
+            let (session, _) = connect(&endpoint, &security, &pki, None).await?;
+            session.wait_for_connection().await;
+            Ok::<_, String>(session)
+        };
+        let session = tokio::time::timeout(CONNECT, connected)
             .await
-            .map_err(|_| format!("--endpoint {endpoint}: no connection within {CONNECT:?}"))?;
+            .map_err(|_| format!("--endpoint {endpoint}: no connection within {CONNECT:?}"))??;
         let found = async {
             browse::subtypes(&session, &mut rules).await?;
             let (found, stopped) = browse::browse(&session, &root, depth, max).await?;
@@ -363,58 +414,325 @@ fn run_browse() -> Result<(), String> {
 /// Longest `browse` waits to connect.
 const CONNECT: Duration = Duration::from_secs(10);
 
-/// A session with `endpoint` (security policy None, anonymous), its event loop running on the
-/// current runtime: it connects, and reconnects whenever the connection is lost, forever. The
-/// client stack's certificate folders go in `pki`. The `Notify` is notified each time the
-/// session connects, once the client stack has moved or recreated the subscriptions. The
-/// connection's state goes to `counts`, if given, as the source [`ENDPOINT`].
-fn connect(
+/// How to connect to the OPC UA server: the security mode and policy, the client stack's
+/// certificate folders, and the login. By default: security None, anonymous.
+#[derive(Default)]
+struct Security {
+    mode: Option<MessageSecurityMode>,
+    policy: Option<SecurityPolicy>,
+    pki: Option<PathBuf>,
+    user: Option<String>,
+    password_file: Option<PathBuf>,
+    user_cert: Option<PathBuf>,
+    user_key: Option<PathBuf>,
+}
+
+impl Security {
+    /// Takes `arg` if it is one of the options in `SECURITY_USAGE`, with its value from
+    /// `value`: `true` if taken, an error if its value is not valid.
+    fn option(
+        &mut self,
+        arg: &str,
+        value: &mut dyn FnMut() -> Result<String, String>,
+    ) -> Result<bool, String> {
+        match arg {
+            "--security-mode" => {
+                self.mode = Some(match value()?.as_str() {
+                    "None" => MessageSecurityMode::None,
+                    "Sign" => MessageSecurityMode::Sign,
+                    "SignAndEncrypt" => MessageSecurityMode::SignAndEncrypt,
+                    v => return Err(format!("{arg}: {v:?} is not None, Sign or SignAndEncrypt")),
+                })
+            }
+            "--security-policy" => {
+                let v = value()?;
+                // The stack's names have `-` where the specification's URIs have `_`.
+                self.policy = Some(match SecurityPolicy::from_str(&v.replace('_', "-")) {
+                    Ok(
+                        p @ (SecurityPolicy::None
+                        | SecurityPolicy::Basic256Sha256
+                        | SecurityPolicy::Aes128Sha256RsaOaep
+                        | SecurityPolicy::Aes256Sha256RsaPss),
+                    ) => p,
+                    _ => {
+                        return Err(format!(
+                            "{arg}: {v:?} is not Basic256Sha256, Aes128_Sha256_RsaOaep or \
+                             Aes256_Sha256_RsaPss"
+                        ));
+                    }
+                })
+            }
+            "--pki" => self.pki = Some(value()?.into()),
+            "--user" => self.user = Some(value()?),
+            "--password-file" => self.password_file = Some(value()?.into()),
+            "--user-cert" => self.user_cert = Some(value()?.into()),
+            "--user-key" => self.user_key = Some(value()?.into()),
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    /// The security mode and policy: those given, Basic256Sha256 with Sign or SignAndEncrypt
+    /// if no policy is, None with None. An error for a policy without a mode or None with one.
+    fn chosen(&self) -> Result<(MessageSecurityMode, SecurityPolicy), String> {
+        use MessageSecurityMode as M;
+        match (self.mode.unwrap_or(M::None), self.policy) {
+            (M::None, None | Some(SecurityPolicy::None)) => Ok((M::None, SecurityPolicy::None)),
+            (M::None, Some(p)) => Err(format!(
+                "--security-policy {} needs --security-mode Sign or SignAndEncrypt",
+                policy_name(p)
+            )),
+            (_, Some(SecurityPolicy::None)) => Err(
+                "--security-mode Sign or SignAndEncrypt needs a --security-policy other than None"
+                    .into(),
+            ),
+            (m, p) => Ok((m, p.unwrap_or(SecurityPolicy::Basic256Sha256))),
+        }
+    }
+
+    /// The login: a user name and its password (from `--password-file` or [`PASSWORD_VAR`]),
+    /// an X.509 certificate and key, or anonymous if neither is given.
+    fn identity(&self) -> Result<IdentityToken, String> {
+        match (&self.user, &self.user_cert, &self.user_key) {
+            (Some(_), Some(_), _) | (Some(_), _, Some(_)) => {
+                Err("--user and --user-cert are two ways to log in: give one".into())
+            }
+            (Some(user), None, None) => {
+                let password = vajradb_connect::secret(PASSWORD_VAR, self.password_file.as_deref())
+                    .map_err(|e| format!("--password-file {e}"))?
+                    .ok_or(format!(
+                        "--user {user} needs a password: --password-file or {PASSWORD_VAR}"
+                    ))?;
+                Ok(IdentityToken::new_user_name(user, password))
+            }
+            (None, Some(cert), Some(key)) => IdentityToken::new_x509_path(cert, key)
+                .map_err(|e| format!("--user-cert, --user-key: {e}")),
+            (None, Some(_), None) | (None, None, Some(_)) => {
+                Err("--user-cert and --user-key go together".into())
+            }
+            (None, None, None) if self.password_file.is_some() => {
+                Err("--password-file needs --user".into())
+            }
+            (None, None, None) => Ok(IdentityToken::Anonymous),
+        }
+    }
+}
+
+/// A session with `endpoint`, its event loop running on the current runtime: it connects, and
+/// reconnects whenever the connection is lost, forever. The client stack's certificate folders
+/// go in `pki` (its own certificate made there if absent, for security other than None). The
+/// `Notify` is notified each time the session connects, once the client stack has moved or
+/// recreated the subscriptions. The connection's state goes to `counts`, if given, as the
+/// source [`ENDPOINT`].
+///
+/// With security None and no login the session is made without asking the server first, so
+/// an unreachable server is retried by the event loop. Otherwise it reads the server's
+/// endpoints, retrying until the server answers; picks the one with `security`'s mode and
+/// policy that takes its login (an error naming those offered if none does); checks the
+/// server's certificate is in `pki/trusted` (an error saying how to trust it if not); and waits
+/// for the first try at a session, an error if the server refused the login or the
+/// connector's certificate. Later failures are only logged and retried.
+async fn connect(
     endpoint: &str,
+    security: &Security,
     pki: &Path,
     counts: Option<Arc<Counts>>,
 ) -> Result<(Arc<Session>, Arc<Notify>), String> {
+    let (mode, policy) = security.chosen()?;
+    let identity = security.identity()?;
+    let plain = mode == MessageSecurityMode::None && matches!(identity, IdentityToken::Anonymous);
     let mut client = ClientBuilder::new()
         .application_name("VajraDB OPC UA connector")
         .application_uri("urn:vajradb-opcua")
         .product_uri("urn:vajradb-opcua")
         .pki_dir(pki)
-        .create_sample_keypair(false)
+        .create_sample_keypair(policy != SecurityPolicy::None)
         .session_retry_limit(-1)
         .session_retry_initial(Duration::from_secs(1))
         .session_retry_max(Duration::from_secs(30))
         .client()
         .map_err(|e| e.join("; "))?;
-    let description: EndpointDescription = (
-        endpoint,
-        "None",
-        MessageSecurityMode::None,
-        UserTokenPolicy::anonymous(),
-    )
-        .into();
+    let description: EndpointDescription = if plain {
+        (
+            endpoint,
+            "None",
+            MessageSecurityMode::None,
+            UserTokenPolicy::anonymous(),
+        )
+            .into()
+    } else {
+        let chosen = choose(&client, endpoint, mode, policy, &identity).await?;
+        if policy != SecurityPolicy::None {
+            trusted(&client, endpoint, &chosen, policy)?;
+        }
+        chosen
+    };
     let (session, event_loop) = client
-        .connect_to_endpoint_directly(description, IdentityToken::Anonymous)
+        .connect_to_endpoint_directly(description, identity)
         .map_err(|e| format!("--endpoint {endpoint}: {e}"))?;
     let reconnected = Arc::new(Notify::new());
+    let (first, tried) = tokio::sync::oneshot::channel();
     let watching = watch(
         event_loop,
         session.clone(),
         reconnected.clone(),
         endpoint.to_string(),
         counts,
+        first,
     );
     tokio::spawn(watching);
+    if !plain && let Ok(Err(s)) = tried.await {
+        let own = pki.join("own/cert.der");
+        return Err(refused(endpoint, s, &own));
+    }
     Ok((session, reconnected))
+}
+
+/// The endpoint of the server at `url` with `mode` and `policy` and taking `identity`'s kind of
+/// login, its host replaced by `url`'s; the server's endpoints read again until it answers.
+async fn choose(
+    client: &Client,
+    url: &str,
+    mode: MessageSecurityMode,
+    policy: SecurityPolicy,
+    identity: &IdentityToken,
+) -> Result<EndpointDescription, String> {
+    let mut wait = Duration::from_secs(1);
+    let endpoints = loop {
+        match client.get_server_endpoints_from_url(url).await {
+            Ok(e) => break e,
+            Err(e) => {
+                eprintln!("OPC UA server {url}: reading its endpoints: {e}; trying again");
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(Duration::from_secs(30));
+            }
+        }
+    };
+    let offered = || {
+        let each = endpoints.iter().map(|e| {
+            let p = policy_name(SecurityPolicy::from_uri(e.security_policy_uri.as_ref()));
+            let logins = e.user_identity_tokens.iter().flatten();
+            let logins: Vec<_> = logins.map(|t| format!("{:?}", t.token_type)).collect();
+            format!("{:?} {p} ({})", e.security_mode, logins.join(", "))
+        });
+        each.collect::<Vec<_>>().join("; ")
+    };
+    let name = policy_name(policy);
+    let Some(chosen) = Client::find_matching_endpoint(&endpoints, url, policy, mode) else {
+        return Err(format!(
+            "OPC UA server {url}: no endpoint with security mode {mode:?} and policy {name}; \
+             it offers: {}",
+            offered()
+        ));
+    };
+    let login = match identity {
+        IdentityToken::UserName(..) => UserTokenType::UserName,
+        IdentityToken::X509(..) => UserTokenType::Certificate,
+        _ => UserTokenType::Anonymous,
+    };
+    if chosen.find_policy(login).is_none() {
+        return Err(format!(
+            "OPC UA server {url}: its endpoint with security mode {mode:?} and policy {name} \
+             takes no {login:?} login; it offers: {}",
+            offered()
+        ));
+    }
+    Ok(chosen)
+}
+
+/// Whether the client stack trusts the certificate of the server at `url`, as it will check it
+/// when making a session: it must be in the PKI's `trusted` folder and valid for `url`'s host.
+/// An unknown one is put in the `rejected` folder, and the error says how to trust it.
+fn trusted(
+    client: &Client,
+    url: &str,
+    chosen: &EndpointDescription,
+    policy: SecurityPolicy,
+) -> Result<(), String> {
+    let cert = X509::from_byte_string(&chosen.server_certificate)
+        .map_err(|e| format!("OPC UA server {url}: its certificate: {e}"))?;
+    let host = hostname_from_url(url).map_err(|e| format!("--endpoint {url}: {e}"))?;
+    let store = client.certificate_store().read();
+    let app = chosen.server.application_uri.as_ref();
+    let checked =
+        store.validate_or_reject_application_instance_cert(&cert, policy, Some(&host), Some(app));
+    let Err(e) = checked else { return Ok(()) };
+    let name = CertificateStore::cert_file_name(&cert);
+    let rejected = store.rejected_certs_dir().join(&name);
+    if rejected.exists() {
+        return Err(format!(
+            "OPC UA server {url}: its certificate is not trusted. It is in {}: check it is the \
+             server's (thumbprint {}), then move it to {} to trust it",
+            rejected.display(),
+            cert.thumbprint().as_hex_string(),
+            store.trusted_certs_dir().display()
+        ));
+    }
+    Err(format!(
+        "OPC UA server {url}: its certificate is refused: {e}"
+    ))
+}
+
+/// A security policy's name as the OPC UA specification writes it (`Aes128_Sha256_RsaOaep`).
+fn policy_name(p: SecurityPolicy) -> String {
+    p.to_str().replace('-', "_")
+}
+
+/// What a refused first session says: the server refused the login, or the connector's
+/// certificate (`own`), or something else.
+fn refused(url: &str, s: StatusCode, own: &Path) -> String {
+    let login = [
+        StatusCode::BadUserAccessDenied,
+        StatusCode::BadIdentityTokenInvalid,
+        StatusCode::BadIdentityTokenRejected,
+    ];
+    if login.contains(&s) {
+        format!(
+            "OPC UA server {url}: login refused ({s}): check --user and its password, or --user-cert"
+        )
+    } else {
+        format!(
+            "OPC UA server {url}: session refused ({s}); if it does not trust the connector's \
+             certificate {}, trust it on the server",
+            own.display()
+        )
+    }
+}
+
+/// Whether a failed try at a session failed for good: security or login refused, which trying
+/// again will not change.
+fn fatal(s: StatusCode) -> bool {
+    use StatusCode as S;
+    [
+        S::BadUserAccessDenied,
+        S::BadIdentityTokenInvalid,
+        S::BadIdentityTokenRejected,
+        S::BadSecurityChecksFailed,
+        S::BadSecurityPolicyRejected,
+        S::BadSecurityModeRejected,
+        S::BadCertificateInvalid,
+        S::BadCertificateUntrusted,
+        S::BadCertificateTimeInvalid,
+        S::BadCertificateHostNameInvalid,
+        S::BadCertificateUriInvalid,
+        S::BadCertificateRevoked,
+    ]
+    .contains(&s)
 }
 
 /// Runs the session's event loop, logging when the connection is lost and comes back,
 /// notifying `reconnected` when it is back, and setting the source [`ENDPOINT`] in `counts`.
+/// `first` gets the outcome of the first try at a session: `Ok` once connected, or after a
+/// failure that may pass (the server is not reachable yet), `Err` with a [`fatal`] status.
 async fn watch(
     event_loop: SessionEventLoop<TcpConnector>,
     session: Arc<Session>,
     reconnected: Arc<Notify>,
     endpoint: String,
     counts: Option<Arc<Counts>>,
+    first: tokio::sync::oneshot::Sender<Result<(), StatusCode>>,
 ) {
+    let mut first = Some(first);
     let state = |s: StatusCode| {
         if let Some(counts) = &counts {
             counts.source(ENDPOINT, s.bits());
@@ -432,10 +750,25 @@ async fn watch(
                 state(down(s));
                 eprintln!("OPC UA server {endpoint}: connection lost ({s}); reconnecting");
             }
-            Ok(SessionPollResult::ReconnectFailed(s)) => state(down(s)),
+            Ok(SessionPollResult::ReconnectFailed(s)) => {
+                state(down(s));
+                if fatal(s) {
+                    if let Some(first) = first.take() {
+                        let _ = first.send(Err(s));
+                        return;
+                    }
+                    eprintln!("OPC UA server {endpoint}: session refused ({s}); trying again");
+                }
+                if let Some(first) = first.take() {
+                    let _ = first.send(Ok(()));
+                }
+            }
             Ok(SessionPollResult::Reconnected(_)) => {
                 state(StatusCode::Good);
                 eprintln!("OPC UA server {endpoint}: connected");
+                if let Some(first) = first.take() {
+                    let _ = first.send(Ok(()));
+                }
                 // async-opcua 0.19 starts a reconnected session's publishing loop idle, after
                 // the subscription was transferred or recreated: without a nudge it never asks
                 // for data again.
@@ -798,5 +1131,38 @@ mod tests {
         let held = Held::of(vec![(9, vec![(n("A"), 1)]), (4, vec![(n("A"), 2)])]);
         assert_eq!(held.kept.unwrap().0, 4);
         assert_eq!(held.extra_subscriptions, [9]);
+    }
+
+    #[test]
+    fn security_options() {
+        let parse = |args: &[&str]| {
+            let mut s = Security::default();
+            let mut args = args.iter().map(|a| a.to_string());
+            while let Some(arg) = args.next() {
+                let mut value = || args.next().ok_or("no value".to_string());
+                assert!(s.option(&arg, &mut value)?, "{arg}");
+            }
+            Ok::<_, String>(s)
+        };
+        use MessageSecurityMode as M;
+        let chosen = |args: &[&str]| parse(args)?.chosen();
+        assert_eq!(chosen(&[]), Ok((M::None, SecurityPolicy::None)));
+        let sign = ["--security-mode", "Sign"];
+        assert_eq!(chosen(&sign), Ok((M::Sign, SecurityPolicy::Basic256Sha256)));
+        let pss = ["--security-mode", "SignAndEncrypt", "--security-policy"];
+        let pss = [&pss[..], &["Aes256_Sha256_RsaPss"]].concat();
+        let want = (M::SignAndEncrypt, SecurityPolicy::Aes256Sha256RsaPss);
+        assert_eq!(chosen(&pss), Ok(want));
+        assert!(chosen(&["--security-policy", "Basic256Sha256"]).is_err());
+        assert!(chosen(&["--security-policy", "Basic128Rsa15"]).is_err());
+        assert!(chosen(&["--security-mode", "Encrypt"]).is_err());
+        // Logins.
+        let identity = |args: &[&str]| parse(args).unwrap().identity();
+        assert!(matches!(identity(&[]), Ok(IdentityToken::Anonymous)));
+        assert!(identity(&["--password-file", "p"]).is_err());
+        assert!(identity(&["--user-cert", "c"]).is_err());
+        assert!(identity(&["--user", "u", "--user-key", "k"]).is_err());
+        let missing = identity(&["--user", "u", "--password-file", "/nonexistent"]);
+        assert!(missing.is_err());
     }
 }

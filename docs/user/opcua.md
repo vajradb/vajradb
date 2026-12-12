@@ -25,9 +25,53 @@ cargo run --release -p vajradb-opcua -- --endpoint opc.tcp://plc1:4840/ --nodes 
 | `--batch-size` | `1000` | Readings in one request to the VajraDB server |
 | `--batch-ms` | `1000` | Longest a reading waits before it is sent, in milliseconds |
 
+The [security and login options](#security-and-login) (`--security-mode`, `--security-policy`, `--pki`, `--user`, `--password-file`, `--user-cert`, `--user-key`) say how it connects to the OPC UA server; by default with security None and anonymously.
+
 It prints `subscribed to N of M nodes` once the OPC UA server has taken the subscription and answered for every node, and logs to standard error: each node the server refuses (an unknown node id, say), and each loss and return of the connection. A refused node is asked for again, after 5 seconds and then twice as long each time, up to a minute, for as long as the connector runs; when the connection comes back after a loss it is asked for at once, and the waits start again from 5 seconds; it logs `node ...: subscribed` once the server takes it, so a node the server gains later (a new PLC program, say) needs no restart. Some servers take a node they do not have yet and report its value Bad instead; that Bad value is stored, then the node's values once it exists. On SIGTERM or Ctrl-C it stops cleanly and exits 0 (see [Delivery](#delivery)).
 
-To the VajraDB server it connects as the MQTT connector does: over HTTPS with a token when the server requires them (see [Authentication and TLS](server.md#authentication-and-tls)). To the OPC UA server it connects with security policy None and anonymous login: use it on the same machine as the OPC UA server or on a trusted network. Encrypted sessions (Sign, SignAndEncrypt, with certificates) and user name or certificate login are planned. It keeps the client stack's certificate folders (`pki/`) in the buffer directory; with security None they stay empty.
+To the VajraDB server it connects as the MQTT connector does: over HTTPS with a token when the server requires them (see [Authentication and TLS](server.md#authentication-and-tls)). To the OPC UA server it connects with security None and anonymously unless told otherwise: see [Security and login](#security-and-login).
+
+### Security and login
+
+By default the connector connects with security policy None and no login, which suits a connector on the same machine as the OPC UA server or on a trusted network. Elsewhere, sign and encrypt the session, and log in:
+
+```sh
+vajradb-opcua --endpoint opc.tcp://plc1:4840/ --nodes nodes.tsv --buffer /var/lib/vajradb-opcua \
+  --security-mode SignAndEncrypt --security-policy Basic256Sha256 \
+  --user historian --password-file /etc/vajradb/opcua-password
+```
+
+| Option | Default | |
+|---|---|---|
+| `--security-mode` | `None` | `None`, `Sign` (messages signed) or `SignAndEncrypt` (signed and encrypted) |
+| `--security-policy` | `Basic256Sha256` with `Sign` or `SignAndEncrypt` | `Basic256Sha256`, `Aes128_Sha256_RsaOaep` or `Aes256_Sha256_RsaPss`; the older, deprecated policies are not offered |
+| `--pki` | `pki` in the buffer directory | The connector's certificate folders (below) |
+| `--user` | | Log in with this user name |
+| `--password-file` | the `VAJRADB_OPCUA_PASSWORD` variable | File holding `--user`'s password; a password is never taken on the command line, where other users of the machine would see it |
+| `--user-cert`, `--user-key` | | Log in with this X.509 user certificate (DER or PEM) and its private key (PEM) instead of a user name |
+
+With security other than None, or a login, the connector first asks the OPC UA server for its endpoints (trying again, from 1 up to 30 seconds apart, while the server cannot be reached) and takes the one with the mode and policy given that accepts the login. If there is none it stops, naming those the server offers: `no endpoint with security mode SignAndEncrypt and policy Aes256_Sha256_RsaPss; it offers: SignAndEncrypt Basic256Sha256 (UserName, Certificate)`. A login the server refuses also stops it (`login refused (BadUserAccessDenied)`), on the first try; after the connector has connected once, a refused session is logged and tried again, as any lost connection is.
+
+**The PKI folders.** `--pki` holds the connector's certificate and what it trusts, in the OPC UA stack's layout:
+
+| Path under `--pki` | |
+|---|---|
+| `own/cert.der` | The connector's application certificate, made on the first run with security if absent (RSA 2048, valid a year, application URI `urn:vajradb-opcua`); put your own here, with its key, to use a certificate your organisation issues |
+| `private/private.pem` | Its private key; keep the folder readable by the connector only |
+| `trusted/` | The OPC UA servers' certificates the connector trusts |
+| `rejected/` | Server certificates it was shown and did not trust |
+
+**Trusting the server.** The connector never trusts a server's certificate on its own. On the first run it finds the server's certificate unknown, saves it in `rejected/`, and stops:
+
+```text
+OPC UA server opc.tcp://plc1:4840/: its certificate is not trusted. It is in /var/lib/vajradb-opcua/pki/rejected/PLC1 [3f2a...].der: check it is the server's (thumbprint 3f2a...), then move it to /var/lib/vajradb-opcua/pki/trusted to trust it
+```
+
+Compare the thumbprint with the one the OPC UA server shows for its own certificate, move the file to `trusted/` (keeping its name), and start the connector again. The certificate must also name the host in `--endpoint` and be within its validity dates. The connector reads the server's certificate when it starts: if the server changes its certificate while the connector runs, reconnecting fails and is logged until the connector is restarted, which then refuses the new certificate as above until it is trusted.
+
+**Trusting the connector.** Most OPC UA servers likewise refuse a client certificate they do not know: the first session fails and the connector stops (`session refused (BadCertificateUntrusted); if it does not trust the connector's certificate .../pki/own/cert.der, trust it on the server`), and the server puts the connector's certificate in its own rejected list. Trust it there (in the server's configuration tool, or by moving it to the server's trusted certificates), then start the connector again.
+
+`vajradb-opcua browse` takes the same options and connects the same way; give it the connector's `--pki` so it uses the certificate the server already trusts (without `--pki` it uses a temporary folder, with a new certificate).
 
 ### As a systemd service
 
@@ -70,7 +114,7 @@ ns=2;s=Boiler1.Temperature	Boiler1/Temperature
 | `--known FILE` | | Print only the variables not in this node list, for [review](#new-nodes-for-review) |
 | `--metadata FILE` | | Also write each variable's description and engineering unit to `FILE`, as [tag metadata](tags.md#names-paths-and-metadata) |
 
-It follows the hierarchical references (Organizes, HasComponent and their subtypes) but not properties (such as a variable's EURange), visits each node once, and skips the server's own `Server` object (its diagnostics) unless it is `--root`. It leaves out variables whose data type the server says is not a number or a Boolean (strings, times, structures) and arrays; a variable of a type the server defines itself is kept, since it may be an enumeration or a number. When a limit stops it, it says so on standard error: browse a part with `--root`, or raise the limit. Edit the result before using it: drop what you do not want to keep, and rename the tags to your naming scheme (two variables with the same path get `_2`, `_3`, ...). It connects as the connector does, with security None and anonymous login.
+It follows the hierarchical references (Organizes, HasComponent and their subtypes) but not properties (such as a variable's EURange), visits each node once, and skips the server's own `Server` object (its diagnostics) unless it is `--root`. It leaves out variables whose data type the server says is not a number or a Boolean (strings, times, structures) and arrays; a variable of a type the server defines itself is kept, since it may be an enumeration or a number. When a limit stops it, it says so on standard error: browse a part with `--root`, or raise the limit. Edit the result before using it: drop what you do not want to keep, and rename the tags to your naming scheme (two variables with the same path get `_2`, `_3`, ...). It connects as the connector does, with the same [security and login options](#security-and-login).
 
 With `--metadata FILE`, it also reads each variable's Description and the display name of its `EngineeringUnits` property (an EUInformation), and writes them to `FILE`, a line per variable that has either, under the same tags as the node list: `tag<TAB>description<TAB>unit`. Control characters in them become spaces. Rename the tags there as in the node list, define the tags, then load it with [`vajradb-cli metadata`](cli.md#metadata):
 
@@ -170,7 +214,6 @@ The connector defines its health tags in the server's catalog itself, lossless (
 
 ## Not yet
 
-- Encrypted sessions and user name or certificate login.
 - Reading the OPC UA server's history to fill an outage.
 - Strings, arrays and other non-numeric values; events and alarms.
 - Running as a Windows service.

@@ -3,8 +3,9 @@
 //! changes values (Good, Uncertain, Bad, and some that are not numbers) and checks the server
 //! stored them under the right tags with their quality, then restarts the OPC UA server and
 //! checks the connector subscribes again and its health tags say so. Also checks that a node
-//! refused at first is taken once the running server gains it, and that a stopped connector
-//! exits 0 and keeps what it took.
+//! refused at first is taken once the running server gains it, that a stopped connector
+//! exits 0 and keeps what it took, and that the connector and browse work through a
+//! SignAndEncrypt session with a login, trusting certificates only explicitly.
 //!
 //! The server binary must be built: `cargo test` at the workspace root builds it; alone, run
 //! `cargo build -p vajradb-server` first.
@@ -30,7 +31,8 @@ use opcua::server::node_manager::memory::{
 };
 use opcua::server::node_manager::{MonitoredItemRef, RequestContext, ServerContext};
 use opcua::server::{
-    CreateMonitoredItem, ServerBuilder, ServerHandle, diagnostics::NamespaceMetadata,
+    CreateMonitoredItem, ServerBuilder, ServerEndpoint, ServerHandle, ServerUserToken,
+    diagnostics::NamespaceMetadata,
 };
 use opcua::sync::RwLock;
 use opcua::types::{DataValue, DateTime, NodeId, StatusCode, TimestampsToReturn, Variant};
@@ -173,6 +175,9 @@ const VARIABLES: [(&str, &str); 5] = [
     ("Unknown", "plant/unknown"),
 ];
 const GOOD: u32 = 0;
+/// The user the secure test server takes, and its password.
+const USER: &str = "operator";
+const PASSWORD: &str = "s3cret";
 
 /// The test server's node manager: async-opcua's in-memory one, except that it refuses a
 /// monitored item for a node it does not have (BadNodeIdUnknown), as real servers do (the
@@ -244,6 +249,14 @@ struct UaServer {
 
 impl UaServer {
     fn start(port: u16, pki: &Path) -> UaServer {
+        UaServer::start_with(port, pki, false)
+    }
+
+    /// With `secure`, its only endpoint is SignAndEncrypt with Basic256Sha256, taking
+    /// [`USER`] with [`PASSWORD`], or the user certificate [`user_cert`] makes in `pki`, and no
+    /// anonymous login; its own certificate is made in `pki` if absent, and it trusts the
+    /// clients' certificates in `pki/trusted`.
+    fn start_with(port: u16, pki: &Path, secure: bool) -> UaServer {
         // Listening before the thread starts, so connections wait in the backlog meanwhile.
         let listener = listen(port);
         let port = listener.local_addr().unwrap().port();
@@ -267,12 +280,25 @@ impl UaServer {
                         .namespaces(),
                     items: Mutex::default(),
                 };
-                let (server, handle) = ServerBuilder::new_anonymous("vajradb test server")
+                let builder = if secure {
+                    let users = [USER.to_string(), "badge".to_string()];
+                    let endpoint = ServerEndpoint::new_basic256sha256_sign_encrypt("/", &users);
+                    let (badge, _) = user_cert(&pki);
+                    ServerBuilder::new()
+                        .application_name("vajradb test server")
+                        .add_endpoint("secure", endpoint)
+                        .add_user_token(USER, ServerUserToken::user_pass(USER, PASSWORD))
+                        .add_user_token("badge", ServerUserToken::x509("badge", &badge))
+                        .discovery_urls(vec!["/".into()])
+                } else {
+                    ServerBuilder::new_anonymous("vajradb test server")
+                };
+                let (server, handle) = builder
                     .application_uri("urn:vajradb-test-server")
                     .host("127.0.0.1")
                     .port(port)
                     .pki_dir(pki)
-                    .create_sample_keypair(false)
+                    .create_sample_keypair(secure)
                     .with_node_manager(InMemoryNodeManagerBuilder::new(refusing))
                     .build()
                     .unwrap();
@@ -409,6 +435,26 @@ impl UaServer {
     }
 }
 
+/// A user certificate and its key in `pki/user`, made if absent, for X.509 login.
+fn user_cert(pki: &Path) -> (PathBuf, PathBuf) {
+    use opcua::crypto::{CertificateStore, X509Data};
+    let (cert, key) = (pki.join("user/cert.der"), pki.join("user/key.pem"));
+    if !cert.exists() {
+        let data = X509Data {
+            key_size: 2048,
+            common_name: "badge".into(),
+            organization: "test".into(),
+            organizational_unit: "test".into(),
+            country: "IE".into(),
+            state: "Dublin".into(),
+            alt_host_names: X509Data::alt_host_names("urn:badge", None, false, false, false),
+            certificate_duration_days: 30,
+        };
+        CertificateStore::create_certificate_and_key(&data, false, &cert, &key).unwrap();
+    }
+    (cert, key)
+}
+
 impl Drop for UaServer {
     fn drop(&mut self) {
         self.handle.cancel();
@@ -432,11 +478,16 @@ struct Setup {
 impl Setup {
     /// With `unit`, the server's data directory is in that unit.
     fn new(name: &str, unit: Option<&str>) -> (Setup, UaServer, Process) {
+        Setup::with(name, unit, false)
+    }
+
+    /// With `secure`, the OPC UA server is [`UaServer::start_with`]'s secure one.
+    fn with(name: &str, unit: Option<&str>, secure: bool) -> (Setup, UaServer, Process) {
         let dir = std::env::temp_dir().join(format!("vajradb-opcua-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let pki = dir.join("ua-pki");
-        let ua = UaServer::start(0, &pki);
+        let ua = UaServer::start_with(0, &pki, secure);
         let mut s = Setup {
             ua_port: ua.port,
             addr: String::new(),
@@ -769,6 +820,147 @@ fn a_reconnect_while_a_sync_is_due_leaves_one_item_per_node() {
 }
 
 /// Sends `signal` (`HUP`, `TERM`) to `p`.
+#[test]
+fn an_encrypted_session_with_a_login() {
+    let (s, ua, _server) = Setup::with("secure", None, true);
+    let endpoint = format!("opc.tcp://127.0.0.1:{}/", s.ua_port);
+    let pki = s.dir.join("pki");
+    let password = s.dir.join("password");
+    std::fs::write(&password, format!("{PASSWORD}\n")).unwrap();
+    let wrong = s.dir.join("wrong");
+    std::fs::write(&wrong, "guess\n").unwrap();
+    let secure = |password: &Path| {
+        let p = password.to_str().unwrap().to_string();
+        let pki = pki.to_str().unwrap().to_string();
+        [
+            "--security-mode".into(),
+            "SignAndEncrypt".into(),
+            "--pki".into(),
+            pki,
+            "--user".into(),
+            USER.into(),
+            "--password-file".into(),
+            p,
+        ]
+    };
+    // Runs the connector until it exits, and returns what it wrote to stderr.
+    let failing = |extra: &[String]| {
+        let out = Command::new(binaries().0)
+            .args([
+                "--endpoint",
+                &endpoint,
+                "--nodes",
+                s.nodes.to_str().unwrap(),
+            ])
+            .args(["--buffer", s.buffer.to_str().unwrap()])
+            .args(extra)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{out:?}");
+        String::from_utf8(out.stderr).unwrap()
+    };
+
+    // Not a policy the server offers: the error names those it does.
+    let mut args = secure(&password).to_vec();
+    args.extend(["--security-policy".into(), "Aes256_Sha256_RsaPss".into()]);
+    let err = failing(&args);
+    assert!(
+        err.contains(
+            "no endpoint with security mode SignAndEncrypt and policy Aes256_Sha256_RsaPss"
+        ) && err.contains("it offers: SignAndEncrypt Basic256Sha256 (UserName, Certificate)"),
+        "{err}"
+    );
+    // The server's certificate is not trusted yet: the connector stops, saying where it put
+    // it and where to move it.
+    let err = failing(&secure(&password));
+    assert!(err.contains("its certificate is not trusted"), "{err}");
+    assert!(err.contains("to trust it"), "{err}");
+    let rejected = std::fs::read_dir(pki.join("rejected")).unwrap();
+    let rejected: Vec<_> = rejected.map(|e| e.unwrap().path()).collect();
+    assert_eq!(rejected.len(), 1, "{rejected:?}");
+    let name = rejected[0].file_name().unwrap();
+    std::fs::rename(&rejected[0], pki.join("trusted").join(name)).unwrap();
+    // The OPC UA server does not trust the connector's certificate yet: it refuses the session,
+    // and the connector stops, naming its certificate.
+    let err = failing(&secure(&password));
+    assert!(
+        err.contains("session refused (BadCertificateUntrusted)"),
+        "{err}"
+    );
+    assert!(
+        err.contains("own/cert.der, trust it on the server"),
+        "{err}"
+    );
+    let rejected = std::fs::read_dir(s.pki.join("rejected")).unwrap();
+    let rejected: Vec<_> = rejected.map(|e| e.unwrap().path()).collect();
+    assert_eq!(rejected.len(), 1, "{rejected:?}");
+    let name = rejected[0].file_name().unwrap();
+    std::fs::rename(&rejected[0], s.pki.join("trusted").join(name)).unwrap();
+    // Trusted now, but a wrong password: refused, and the connector stops.
+    let err = failing(&secure(&wrong));
+    assert!(err.contains("login refused"), "{err}");
+
+    // The right password: the values come through the encrypted session.
+    let args = secure(&password);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let connector = s.connector_saying("100", "subscribed to 5 of 5 nodes", &args);
+    let t0 = now_ms() + 60_000;
+    let got = set_until_stored(&s, &ua, "Temp", "plant/TI-101", t0);
+    assert!(
+        !got.is_empty(),
+        "nothing stored through the encrypted session"
+    );
+
+    // The OPC UA server restarts (the same certificate): the connector reconnects, encrypted.
+    drop(ua);
+    let ua = UaServer::start_with(s.ua_port, &s.pki, true);
+    let t1 = now_ms() + 120_000;
+    let got = set_until_stored(&s, &ua, "Temp", "plant/TI-101", t1);
+    assert!(
+        !got.is_empty(),
+        "nothing stored after the OPC UA server came back"
+    );
+
+    // Browse connects the same way, logging in with a password or a certificate.
+    let browse = |login: &[&str]| {
+        let out = Command::new(binaries().0)
+            .args([
+                "browse",
+                "--endpoint",
+                &endpoint,
+                "--security-mode",
+                "SignAndEncrypt",
+            ])
+            .args(["--pki", pki.to_str().unwrap()])
+            .args(login)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let out = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            out.contains(&format!("ns={};s=Temp\tPlant/Temp\n", ua.ns)),
+            "{out}"
+        );
+    };
+    browse(&[
+        "--user",
+        USER,
+        "--password-file",
+        password.to_str().unwrap(),
+    ]);
+    let (cert, key) = user_cert(&s.pki);
+    browse(&[
+        "--user-cert",
+        cert.to_str().unwrap(),
+        "--user-key",
+        key.to_str().unwrap(),
+    ]);
+
+    drop(connector);
+    drop(ua);
+    let _ = std::fs::remove_dir_all(&s.dir);
+}
+
 fn signal(p: &Process, signal: &str) {
     let pid = p.0.id().to_string();
     let sent = Command::new("kill")
