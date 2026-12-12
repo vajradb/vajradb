@@ -12,7 +12,7 @@ cargo run --release -p vajradb-server -- --dir data
 |---|---|---|
 | `--dir` | `data` | Data directory (see [Data on disk](data-on-disk.md)); the server holds a lock on it while it runs, and refuses one another process holds |
 | `--listen` | `127.0.0.1:8650` | Address and port to serve HTTP on |
-| `--seal-every` | `600` | Seconds between seals |
+| `--seal-every` | `600` | Seconds between seals: when readings move from the write-ahead log into compressed archive files ([Sealing](data-on-disk.md#sealing)) |
 | `--format` | `vortex` | File format for new archive files: `vortex` or `parquet` |
 | `--unit` | the directory's; `ms` for a new one | Unit of the timestamps, `s`, `ms`, `us` or `ns`, set once when the data directory is created (see [Time unit](#time-unit)) |
 | `--tokens` | none | File of the API tokens it accepts (see [Authentication and TLS](#authentication-and-tls)); without it there is no authentication |

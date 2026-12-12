@@ -34,6 +34,20 @@ The catalog holds the unit of every timestamp in the directory: `s`, `ms`, `us` 
 
 `catalog.redb` is a [redb](https://www.redb.org) database: each tag's name, its id (a number given when the tag is defined, in order, never given again after the tag is deleted), its settings and its metadata, and the directory's time unit. Every change is on disk before it is acknowledged, and a crash leaves it as it was before or after the change, never between. It is not a text file to edit: tags are defined and changed through the server, or with `vajradb-cli settings --dir` and `metadata --dir` while the server is stopped ([Tags and compression](tags.md)).
 
+## Sealing
+
+A reading reaches the disk twice. When it arrives, it is appended to the write-ahead log, `snapshot/wal`, and synced before the write is acknowledged: fast, safe, and as large as the readings themselves. Periodically the server **seals**: for each tag with new readings, it runs the tag's codec over them, keeping only the points needed to stay within its error bound (see [Tags and compression](tags.md)), writes every tag's block into one new data file in `archive/` with its summary file, and empties the log. Readings older than a tag's current value go to a late file instead and are folded in later (see [Archive files](#archive-files)). Compressing and writing a columnar file only pays off in batches, which is why there are two stages.
+
+Queries do not wait for a seal: they read the archive and the readings not yet sealed together, so a reading is in every answer as soon as its write is acknowledged.
+
+The server seals every `--seal-every` seconds (600 by default; [Running the server](server.md)), when it stops (Ctrl-C or SIGTERM), and before a deletion or a purge. `vajradb-cli import --dir`, `compact`, `delete` and `purge` seal a stopped directory too. Choosing the interval:
+
+- **Shorter** keeps the log, and the unsealed readings the server holds in memory, small, and a restart after a crash replays less of the log.
+- **Longer** writes fewer, larger files, so fewer need merging (below).
+- **Each seal holds the store's lock** while it compresses and writes, so writes and queries wait for it: about 0.6 s at 100,000 tags and 7 s at a million tags with a reading each ([Scale](../scale.md)).
+
+The default suits most sites. `/metrics` reports seals and their failures, and `GET /server` the last seal ([Monitoring](server.md#monitoring)).
+
 ## The write-ahead log
 
 Every write is appended to `snapshot/wal` and synced to disk before it is acknowledged, so an acknowledged reading survives a crash or power loss. On restart VajraDB replays the log. After each seal the log is emptied. It is VajraDB's own binary format and not meant to be read by other tools.
@@ -62,7 +76,7 @@ Once 16 late files have piled up, the server compacts the archive right after a 
 
 ## Merged files
 
-Every seal writes a data file, and VajraDB keeps each file's summaries in memory, so small files are merged as they pile up: once there are 64 data files of fewer than 524,288 rows each, the oldest of them are merged at the next seal (by the server right after it, while writes and queries go on), up to 1,048,576 rows in all, into new files, joining each tag's blocks from them into one block of up to 16,384 stored points, and removes the old files. Readings and query answers are the same as before; the files and the summaries kept in memory then grow with the readings stored rather than with the number of seals, and the directory opens faster. A merged tag can have several rows in one summary file, as after a compaction. A merge runs behind the same `archive/compaction` journal, so a server stopped part way finishes or undoes it the next time it opens the directory.
+Every seal writes a data file, and VajraDB keeps each file's summaries in memory, a summary per tag's block, so small files are merged as they pile up. A data file is small when it has fewer than 524,288 rows, or when its blocks average fewer than 32 points (a seal of many tags with a few readings each, however many rows). Once there are 64 small data files, the oldest of them are merged at the next seal (by the server right after it, while writes and queries go on), up to 67,108,864 rows in all, read and written a group of tags of up to 1,048,576 rows at a time so that memory stays bounded, into new files, joining each tag's blocks from them into one block of up to 16,384 stored points, and the old files are removed. Readings and query answers are the same as before; the files and the summaries kept in memory then grow with the readings stored rather than with the number of seals, and the directory opens and answers faster. A merged tag can have several rows in one summary file, as after a compaction. A merge runs behind the same `archive/compaction` journal, so a server stopped part way finishes or undoes it the next time it opens the directory.
 
 ## Deleted tags
 
