@@ -18,7 +18,7 @@ curl -LO https://github.com/vajradb/vajradb/releases/download/v$VERSION/vajradb-
 sha256sum -c vajradb-$VERSION-$TARGET.tar.gz.sha256
 tar xzf vajradb-$VERSION-$TARGET.tar.gz
 sudo install -m 755 vajradb-$VERSION-$TARGET/vajradb-* /usr/local/bin/
-vajradb-server --help
+vajradb-server --version
 ```
 
 `sha256sum -c` must print `OK`; if it does not, the download is damaged or not the one released, so do not install it. Install only the programs a machine needs: an edge gateway may run only a connector, the historian machine only the server and the tool.
