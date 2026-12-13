@@ -1,0 +1,30 @@
+<p align="center"><img src="assets/logo.svg" width="128" alt="VajraDB logo: a lightning bolt drawn as three straight segments between four points, inside a diamond"></p>
+
+# VajraDB
+
+**AI-ready industrial data infrastructure on an open-format historian foundation.**\
+Free to run.
+
+A time-series historian for industrial data: sensors, PLCs and plant systems.
+
+![VajraDB's web page: a tag chosen in the tag tree, with its description, current value, unit, labels and its trend over six hours](images/web-trend.png)
+
+## What it does
+
+- **Small on disk, with a guaranteed error.** Each tag sets how far a stored value may stray from what the sensor reported; tags that need every reading are stored losslessly.
+- **Queries plant engineers expect.** Recorded and interpolated values, plot values, time-weighted averages and totals, statistics per interval, and current values, over HTTP, SQL (Arrow Flight SQL) and MCP for AI agents.
+- **Connectors.** MQTT (Unified Namespace topics and Sparkplug B), OPC UA and Modbus (TCP and RTU), with store-and-forward buffering at the edge.
+- **Your data in open formats.** Stored in Parquet or Vortex files other tools can read, and exported to CSV or Parquet at any time.
+- **A web page** for browsing tags and their trends, Prometheus metrics, and tokens with roles over HTTPS.
+
+## This repository
+
+Releases (binaries and container images), the user guide and the issue tracker for VajraDB. The source is developed privately.
+
+- **Releases:** the next release is published here, for Linux x86_64 and aarch64, with the server and connectors also as images at `ghcr.io/vajradb/vajradb`.
+- **User guide:** <https://vajradb.github.io/docs/>
+- **Python client:** [vajradb/vajradb-python](https://github.com/vajradb/vajradb-python), `pip install vajradb`.
+
+## Issues
+
+Report a bug or ask for a feature in [Issues](https://github.com/vajradb/vajradb/issues). Report security issues privately, as [SECURITY.md](SECURITY.md) explains.
