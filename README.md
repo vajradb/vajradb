@@ -7,7 +7,7 @@ Free to run.
 
 A time-series historian for industrial data: sensors, PLCs and plant systems.
 
-![VajraDB's web page: a tag chosen in the tag tree, with its description, current value, unit, labels and its trend over six hours](images/web-trend.png)
+![VajraDB's web page: a tag chosen in the tag tree, with its description, current value, unit, labels and its trend over six hours](docs/images/web-trend.png)
 
 ## What it does
 
