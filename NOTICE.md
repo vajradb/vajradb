@@ -6,5 +6,6 @@ These statements are information, not licence terms. VajraDB's licence is in `LI
 - **Your data.** No right is claimed in the data you store in VajraDB. It sends no data to its authors or anyone else. It stores your data in documented open file formats and can export it at any time.
 - **Third-party components.** VajraDB includes open-source components under their own licences, listed in `THIRD-PARTY-NOTICES`. Those licences govern those components.
 - **Earlier versions.** VajraDB 0.1.0 to 0.3.0 were released under the Apache License, Version 2.0, and 0.4.0 to 0.4.1 under the PolyForm Internal Use License 1.0.0 with the additional permissions they came with. Copies of those versions stay under those terms.
+- **Trademarks.** The name and logo are trademarks; see `TRADEMARKS.md`.
 - **Changes.** The licence, the additional permissions and these notices may change for later versions of VajraDB, without notice. A copy keeps the terms it came with.
 - **Questions:** https://github.com/vajradb/vajradb/issues

@@ -27,7 +27,7 @@ Releases (binaries and container images), the user guide and the issue tracker f
 
 ## Licence
 
-VajraDB is free to use under the [PolyForm Strict License 1.0.0](LICENSE.md), with [additional permissions](PERMISSIONS.md): run it in your own operations, production included, for personal use, learning or evaluation, or as a contractor for someone who does. Selling it, redistributing it, changing it or offering it to others as a service is not allowed. See also the [notices](NOTICE.md).
+VajraDB is free to use under the [PolyForm Strict License 1.0.0](LICENSE.md), with [additional permissions](PERMISSIONS.md): run it in your own operations, production included, for personal use, learning or evaluation, or as a contractor for someone who does. Selling it, redistributing it, changing it or offering it to others as a service is not allowed. See also the [notices](NOTICE.md). The name and logo are trademarks; see [TRADEMARKS.md](TRADEMARKS.md).
 
 ## Issues
 
