@@ -21,7 +21,7 @@ A time-series historian for industrial data: sensors, PLCs and plant systems.
 
 Releases (binaries and container images), the user guide and the issue tracker for VajraDB. The source is developed privately.
 
-- **Releases:** the next release is published here, for Linux x86_64 and aarch64, with the server and connectors also as images at `ghcr.io/vajradb/vajradb`.
+- **Releases:** [download the latest](https://github.com/vajradb/vajradb/releases/latest), for Linux x86_64 and aarch64, or run the images: `ghcr.io/vajradb/vajradb`, `vajradb-mqtt`, `vajradb-opcua` and `vajradb-modbus`. What changed in each release is in the [changelog](CHANGELOG.md).
 - **User guide:** <https://vajradb.github.io/docs/>
 - **Python client:** [vajradb/vajradb-python](https://github.com/vajradb/vajradb-python), `pip install vajradb`.
 
