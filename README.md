@@ -25,6 +25,10 @@ Releases (binaries and container images), the user guide and the issue tracker f
 - **User guide:** <https://vajradb.github.io/docs/>
 - **Python client:** [vajradb/vajradb-python](https://github.com/vajradb/vajradb-python), `pip install vajradb`.
 
+## Licence
+
+VajraDB is free to use under the [PolyForm Internal Use License 1.0.0](LICENSE.md), with [additional permissions](PERMISSIONS.md): run it in your own operations, production included, for personal use, learning or evaluation, or as a contractor for someone who does. Selling it, redistributing it or offering it to others as a service is not allowed. See also the [notices](NOTICE.md).
+
 ## Issues
 
 Report a bug or ask for a feature in [Issues](https://github.com/vajradb/vajradb/issues). Report security issues privately, as [SECURITY.md](SECURITY.md) explains.

@@ -4,6 +4,8 @@ VajraDB is five programs: the historian server `vajradb-server`, the connectors 
 
 Windows is planned, with the server and connectors as Windows services.
 
+VajraDB is free to use under the [PolyForm Internal Use License 1.0.0](https://github.com/vajradb/vajradb/blob/main/LICENSE.md) with [additional permissions](https://github.com/vajradb/vajradb/blob/main/PERMISSIONS.md): in your own operations, production included, for personal use, learning or evaluation, or as a contractor for someone who does. Selling it, redistributing it or offering it to others as a service is not allowed. Each release carries these terms, its [notices](https://github.com/vajradb/vajradb/blob/main/NOTICE.md) and the licences of the open-source components it contains.
+
 ## From a release
 
 Each release has, per target, a `vajradb-VERSION-TARGET.tar.gz` holding the five programs, and its SHA-256 checksum in a `.sha256` file. The targets are `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu` (64-bit ARM, such as a Raspberry Pi 4 or 5 or most edge gateways). They need glibc 2.35 or newer: Ubuntu 22.04, Debian 12, Fedora 36 or newer. On an older system (RHEL 9 and its rebuilds have 2.34), use the [container images](#container-images).
