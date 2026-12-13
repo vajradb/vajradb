@@ -1,6 +1,6 @@
 # Trademarks
 
-"VajraDB" and the VajraDB logo are trademarks of the VajraDB Authors. VajraDB's licence (`LICENSE.md`, `PERMISSIONS.md`) and the Python client's Apache License 2.0 cover the software, not the name or the logo.
+"VajraDB" and the VajraDB logo are trademarks of the VajraDB Authors. VajraDB's license (`LICENSE.md`, `PERMISSIONS.md`) and the Python client's Apache License 2.0 cover the software, not the name or the logo.
 
 ## You can
 

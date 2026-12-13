@@ -4,7 +4,7 @@ VajraDB is five programs: the historian server `vajradb-server`, the connectors 
 
 Windows is planned, with the server and connectors as Windows services.
 
-VajraDB is free to use under the [PolyForm Strict License 1.0.0](https://github.com/vajradb/vajradb/blob/main/LICENSE.md) with [additional permissions](https://github.com/vajradb/vajradb/blob/main/PERMISSIONS.md): in your own operations, production included, for personal use, learning or evaluation, or as a contractor for someone who does. Selling it, redistributing it, changing it or offering it to others as a service is not allowed. Each release carries these terms, its [notices](https://github.com/vajradb/vajradb/blob/main/NOTICE.md) and the licences of the open-source components it contains.
+VajraDB is free to use under the [PolyForm Strict License 1.0.0](https://github.com/vajradb/vajradb/blob/main/LICENSE.md) with [additional permissions](https://github.com/vajradb/vajradb/blob/main/PERMISSIONS.md): in your own operations, production included, for personal use, learning or evaluation, or as a contractor for someone who does. Selling it, redistributing it, changing it or offering it to others as a service is not allowed. Each release carries these terms, its [notices](https://github.com/vajradb/vajradb/blob/main/NOTICE.md) and the licenses of the open-source components it contains.
 
 ## From a release
 
