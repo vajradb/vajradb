@@ -1,0 +1,233 @@
+# The command-line tool
+
+`vajradb-cli` does admin and offline work: importing CSV series, exporting tags as plain files, loading tag metadata and settings from files, compacting a stopped data directory, deleting a tag in one or purging deleted tags' history from it, looking inside archive files, and measuring compression.
+
+```sh
+vajradb-cli COMMAND [OPTIONS]
+```
+
+`import` and `export` work through a server, or with `--dir DIR` on a stopped data directory (one of the two, not both). Commands that talk to a server take `--server URL` (default `http://127.0.0.1:8650`; `http://` or `https://`). For a server that requires a token (see [Authentication and TLS](server.md#authentication-and-tls)), give it with `--token-file FILE` or the `VAJRADB_TOKEN` variable, never on the command line; for an `https://` server whose certificate is not from a public CA, give its CA's certificate with `--ca FILE`:
+
+```sh
+vajradb-cli export --server https://historian:8650 --ca cert.pem --token-file ops.token all.parquet
+```
+
+`import` needs a `write` token, or `admin` with `--codec` (it defines the tag); `metadata` and `settings` need `admin`; `export` needs `read`; `mcp` needs the role its tools need. Run `vajradb-cli --help` for the full list of options.
+
+## import
+
+Imports CSV files into a running server, in batches:
+
+```sh
+vajradb-cli import --tag plant/area1/TI-101 --codec swinging_door --dev 0.5 TI-101.csv
+vajradb-cli import TI-101.csv TI-102.csv     # tags named after the files, already defined
+```
+
+Each file is one tag's series, in the same formats as the benchmark reads: `timestamp,value` per line (integer timestamps, strictly increasing) or just `value` (timestamps 0, 1, 2, ...); a header line is skipped, and commas, semicolons or tabs separate the fields. A third column, `timestamp,value,quality`, gives each reading's [quality code](quality.md), an OPC UA status code in decimal (`2147483648`) or hex (`0x80000000`); without it, readings get Good quality.
+
+A file that `export` wrote imports back as it is: a `.parquet` file, or a CSV file whose header line is an export's (`tag,t_ms,value,quality`, or `tag,t,value,quality` from before exports named their unit). Each row goes to the tag it names (so `--tag` is not taken), with its quality, and its time is converted from the unit the file names to the server's or directory's, as `--unit` would (a `--unit` naming another unit is refused; for an export from before units were named, `--unit` says what it is in, and without it the times go in as they are). Into lossless tags, the readings, Bad ones included, come back bit for bit:
+
+```sh
+vajradb-cli export --server http://old:8650 all.csv
+vajradb-cli import --server http://new:8650 --codec lossless all.csv
+```
+
+Parquet written by other tools (pyarrow, pandas, Polars, DuckDB, Spark) imports the same way if it has the export's columns: `tag` as text (any Arrow string type, dictionary-encoded or not), `t` a timestamp in any unit (with or without a time zone; converted exactly, as `--unit` would) or a 64-bit integer (no unit: give `--unit`, or the times go in as they are), `value` a 64-bit float and `quality` a 32-bit unsigned integer, none of them null; compressed with zstd or Snappy, or not at all. A new directory (`--dir`) takes the unit of the first file's `t`, its metadata's for an export of a directory in seconds (see [export](#export)).
+
+| Option | Default | |
+|---|---|---|
+| `--tag` | the file's name without its extension | The tag; only with a single file |
+| `--codec` | | `swinging_door`, `pla`, `deadband` or `lossless`: define the tag (or change its settings) before importing. Without it the tag must already exist |
+| `--dev` | 0 | The error bound |
+| `--step` | the largest power of ten no bigger than `dev / 4` | The grid step (see [Tags and compression](tags.md)) |
+| `--max-gap` | 0 (none) | The maximum time between stored points, in the file's time unit (see [Tags and compression](tags.md)) |
+| `--batch` | 10000 | Readings per request, and per batch read from a file |
+| `--max-ahead` | 600 | Seconds a time may be ahead of this computer's clock: a file with a time further ahead is refused with its line, and nothing is written, as the server refuses such readings (see [Writing readings](server.md#writing-readings)). `0` turns the check off, for a deliberate import of future times; into a server, start it with `--max-ahead 0` too |
+| `--unit` | the unit an exported file names, else the server's or directory's | The unit of the file's times: `s`, `ms`, `us` or `ns`. Times (and `--max-gap`) are converted to the server's or existing directory's unit exactly; a time that would lose precision (`1500` us into milliseconds) or not fit in 64 bits (seconds past the year 2262 into nanoseconds) is refused with its file and line, never rounded, and nothing of that import is written. A new directory (`--dir`) is created in it, or without it in the unit the first exported file names, else in milliseconds (see [Time unit](server.md#time-unit)) |
+
+Each batch is acknowledged once it is in the server's write-ahead log, as for any write. Readings older than the tag's current value are stored as late readings.
+
+Import reads each file twice, a batch (`--batch` readings) at a time, so memory holds a batch, not the file: first it checks every file given, every line and time, and sends or writes nothing; then it reads them again and sends or writes them. So a bad line, a tag's time that does not increase, or a time that cannot be converted, anywhere in any of the files, is refused with its file and line before anything is written, as when files were read whole; the price is reading each file twice. If the server fails partway through the second pass, the batches sent before it are stored. Offline (`--dir`), the directory is sealed every million readings as well as at the end, so its unsealed readings, which it holds in memory, stay bounded too.
+
+### Into a data directory, offline
+
+With `--dir DIR` instead of a server, `import` writes the data directory itself, exactly as a server would store the readings, and seals it, so a server started on it afterwards serves them. The directory is created if it does not exist; an existing one must not be in use: the command takes the directory's lock (see [Data on disk](data-on-disk.md)) and refuses a directory a running server holds. Without `--codec` the tags must already be in its catalog. `--format vortex|parquet` picks the file format of the archive files it writes, and `--unit` the time unit of a new directory (milliseconds by default).
+
+```sh
+vajradb-cli import --dir data --codec lossless FQ-200.csv FQ-201.csv
+vajradb-server --dir data
+```
+
+## export
+
+Writes every tag's readings, or the tags given with `--tag` (repeated for several), from a running server, or with `--dir DIR` from a stopped data directory, to one file of plain rows:
+
+```sh
+vajradb-cli export everything.parquet
+vajradb-cli export --tag plant/area1/FQ-200 FQ-200.csv
+vajradb-cli export --dir /var/lib/vajradb everything.parquet   # the server stopped
+```
+
+| Column | Type | |
+|---|---|---|
+| `tag` | text | Tag name |
+| `t` (CSV: `t_s`, `t_ms`, `t_us` or `t_ns`) | timestamp in the directory's unit, UTC | Timestamp |
+| `value` | 64-bit float | The stored value, decoded exactly |
+| `quality` | 32-bit unsigned integer | [Quality code](quality.md) |
+
+The file's extension picks the format: `.parquet` (zstd-compressed) or `.csv` (with a header line; tag names holding a comma or quote are quoted). Both say the unit of their times, the server's or directory's (see [Time unit](server.md#time-unit)): in Parquet, `t` is a UTC timestamp in that unit, Parquet's own `TIMESTAMP` type, which any Parquet reader (DuckDB, pyarrow, Polars, Spark) reads as a timestamp. Parquet has no timestamp type for seconds, so a directory in seconds exports `t` as a millisecond timestamp, the same instants exactly, and names its unit in `t`'s field metadata (`vajradb:time_unit` = `s`), so that importing the file into a new directory creates it in seconds. In CSV, the time column's name says it: `t_ms` holds milliseconds since the Unix epoch. The rows are the tag's stored points as `GET /recorded` returns them over all time: sealed and unsealed, with late readings merged in. A lossless tag's values come back bit for bit, in both formats; a bounded tag's are the stored points, within its `dev` of the readings.
+
+Any tool that reads Parquet or CSV can then use the data without knowing the archive's encoding (see [Data on disk](data-on-disk.md)). With `--dir` it reads the directory as the server would, so the file is the same either way; it refuses a directory a running server holds, so export through that server instead.
+
+Export reads each tag in pages of about 100,000 points (`--page N` to change it) and writes each page to the file as it goes, so a long history needs memory for a page, not for the whole export. From a server, a page is one `GET /recorded` answer with that many points as its `limit` (at most 1,000,000), the next one starting where the server says; from a stopped directory (`--dir`), the same query is read from the directory, opening only the archive files the page's time range needs. Either way, however the tag's density changes, no page holds more than that many points. Readings written to a running server during an export are in the file if their page is read after they arrive. If the export fails, the partial file is removed.
+
+### Wide tables
+
+With `--wide INTERVAL`, export writes one row per time instead, for analysis and machine learning: from `--start` to `--end` every `INTERVAL` (all three whole numbers in the server's or directory's [time unit](server.md#time-unit)), the time, then for each tag its value and its quality, each tag read as [`GET /wide`](server.md#wide-tables) reads it (interpolated, or held for a `deadband` tag). Up to 100 tags, named with `--tag` (every tag if there are no more than 100):
+
+```sh
+vajradb-cli export --wide 60000 --start 1767225600000 --end 1767312000000 \
+    --tag plant/area1/TI-101 --tag plant/area1/FQ-200 day.parquet
+```
+
+| Column | Type | |
+|---|---|---|
+| `t` (CSV: `t_ms` and the like) | timestamp in the directory's unit, UTC, as above | The time |
+| `<tag>` | 64-bit float, empty (null) where Bad or outside the tag's stored points | The tag's value |
+| `<tag>.q` | 32-bit unsigned integer, empty (null) outside the tag's stored points | Its [quality code](quality.md) |
+
+A Bad value is empty, so training data never takes a Bad reading's stored 0 for a measurement; its quality says why. Two columns may not share a name (a tag `t`, or tags `a` and `a.q` together). The file is written a page of about `--page` values (rows times tags) at a time, each page one `GET /wide` request or, with `--dir`, the same query read from the stopped directory, so both give the same file. Wide files are for analysis; `import` does not read them.
+
+## metadata
+
+```sh
+vajradb-cli metadata metadata.tsv
+vajradb-cli metadata --dir ./data metadata.tsv
+```
+
+Sets tags' [metadata](tags.md#names-paths-and-metadata) on a server, or with `--dir` in a stopped data directory, from a file, a line per tag: the tag, its description and its unit, separated by tabs, then optionally a label per column, `key=value`. Blank lines and lines starting with `#` are skipped. An empty field, and no labels, leave the tag's as they are; labels given replace its labels. [`vajradb-opcua browse --metadata`](opcua.md#browse-a-server-for-its-nodes) writes such a file.
+
+```text
+# tag	description	unit	labels...
+plant/area1/pump3/flow	Pump 3 discharge flow	m3/h	area=1	kind=pump
+plant/area1/TI-101		degC
+```
+
+The whole file is checked first: a line without a tag, a tag listed twice, or a label without `=` stops it, naming the line, before anything is sent. Tags not in the server's catalog are skipped and named; the others are set through `PUT /tags`, 1,000 tags per request, so it needs an `admin` token (limited to tags, it may set only those).
+
+With `--dir`, it works on a stopped data directory instead, for setting one up before the server first starts (define the tags first, with `import --dir --codec`): the directory is locked as `import --dir` locks it, so it refuses while a server has it, and it must already exist. It sets the metadata as `PUT /tags` would, and skips and names the tags not in the catalog the same way. Before writing, it also checks every tag's new metadata as the catalog will (no control characters; see [Names, paths and metadata](tags.md#names-paths-and-metadata)), so a refused line writes nothing; through a server, a request the server refuses changes none of its 1,000 tags, but the requests before it are already applied.
+
+## compact
+
+```sh
+vajradb-cli compact --dir data
+```
+
+Folds the late readings of a stopped data directory into its archive (see [Data on disk](data-on-disk.md#sealing)), as the server does on its own: after an offline import of late readings, say. It first seals what the directory's snapshot holds, as the server does when it stops, then prints how many late files it folded in. Every query answers as before. Like an offline import, it takes the directory's lock and refuses a directory a running server holds, and it refuses a path that is not a data directory. `--format vortex|parquet` picks the file format of the data files it rewrites (Vortex by default; old and new files can differ).
+
+## delete
+
+```sh
+vajradb-cli delete --dir data --tag plant/area1/TI-101
+```
+
+Deletes a tag in a stopped data directory, exactly as [`DELETE /tags`](server.md#deleting-a-tag) does on a running server: it seals what the directory's snapshot holds, hides the tag's history in the archive, drops its current value, then removes it from the catalog. A server started on the directory afterwards answers as after a delete through the API, and defining the tag again starts it empty. A tag not in the catalog is an error naming it, and nothing changes. It takes the directory's lock, as `compact` does, and `--format vortex|parquet` picks the format of the file the seal writes.
+
+## purge
+
+```sh
+vajradb-cli purge --dir data
+```
+
+Removes deleted tags' history from a stopped data directory for good, to get the disk space back or to show the data is gone; a running server does the same with [`POST /purge`](server.md#purging-deleted-tags). A deletion only hides a tag's history (see [Deleting a tag](server.md#deleting-a-tag)); purge rewrites the archive without it, up to 256 MiB of files at a time (so it needs about that much free disk, not the archive's size again), then prints the deletions it applied, the tags, the files removed and the bytes freed:
+
+```text
+purged 1 deletion (plant/area1/TI-101): 12 files removed, 48213990 bytes freed
+```
+
+It seals first, and folds in late readings as [`compact`](#compact) does where deleted tags have them. Every other tag answers exactly as before, while it runs and after; if it is stopped part way (killed, or the power fails), the next open of the directory finishes or undoes the step it was in, and running it again carries on from there. A name deleted, purged and defined again starts empty. A directory with nothing deleted (such as one from 0.1) is left exactly as it is, and it prints `nothing to purge`. It takes the directory's lock, as `compact` does, and `--format vortex|parquet` picks the format of the files it writes. There is no undo: back up the directory first if you might want the data.
+
+## inspect
+
+Prints a Vortex or Parquet file's schema and size. For an archive file, it also prints its bytes per stored point and, per tag, its count, first and last reading, minimum and maximum. Its output is for people and may change between releases.
+
+```sh
+vajradb-cli inspect data/archive/a8d6d028fd2e22ee.vortex
+```
+
+```text
+data/archive/a8d6d028fd2e22ee.vortex: vortex, 2 rows, 3296 bytes
+  tag: Utf8View
+  t: Int64
+  v: Int64
+  q: UInt32
+```
+
+A Vortex file costs about 1.6 KB however small, so a tiny file like this one has a large figure per point.
+
+## bench
+
+Measures how many points each codec keeps and the bytes per point on disk, on a synthetic signal or on your own CSV series; see [Getting started](getting-started.md#measure-compression-on-your-data) for reading the output.
+
+```sh
+vajradb-cli bench             # 100,000 points of a noisy sine
+vajradb-cli bench my-tag.csv  # error bounds from 0.1% to 5% of the series' value range
+```
+
+It also checks that every codec stays within its bound on every reading and that lossless storage gives back every value bit for bit, and fails if not.
+
+## suggest
+
+Suggests a `dev` and `step` for each tag from its own readings: it estimates the noise floor, the standard deviation of the noise, proposes `dev` at three times it rounded up to 1, 2 or 5 times a power of ten (`swinging_door`, with the default step), and prints `bench`'s table at that bound (see [Tags and compression](tags.md#the-error-bound)):
+
+```sh
+vajradb-cli suggest TI-101.csv TI-102.csv              # CSV series, as bench reads them
+vajradb-cli suggest --server http://historian:8650 --out suggested.jsonl
+```
+
+```
+TI-101: 20000 readings, noise 0.0994: swinging_door dev 0.5 step 0.1
+       dev      step      door    B/pt       pla    B/pt  deadband    B/pt  parquet
+  lossless         -     20000   2.567                                        8.850
+    0.5000       0.1       582   0.186       154   0.156       780   0.184    0.196
+```
+
+Each file is a tag, named after the file as `import` names it. Without files it reads from a server: `--tag TAG`, or every lossless tag in its catalog (a compressed tag's readings have lost their noise already, so import a stretch of a tag losslessly first), `--points` readings of each (default 100,000) from `--start` on (a whole number in the server's time unit; default the first reading). Bad readings are left out; the readings should be evenly spaced in time. A series with no noise to measure (a step tag, or values quantised more coarsely than their noise) is suggested lossless.
+
+`--out FILE` writes the suggestions as a `PUT /tags` body per line (codec, `dev` and `step`), to review, edit and load with [`settings`](#settings). An agent can ask for the same suggestion over [MCP](mcp.md), with the `suggest_bound` tool.
+
+## settings
+
+```sh
+vajradb-cli settings suggested.jsonl
+vajradb-cli settings --dir ./data suggested.jsonl
+```
+
+Sets tags' settings on a server, or with `--dir` in a stopped data directory, from a file of `PUT /tags` bodies, one per line, as `suggest --out` writes them: `tag`, `codec`, `dev`, `step` and optionally `max_gap` (in the server's or directory's time unit). Blank lines are skipped.
+
+```text
+{"tag":"TI-101","codec":"swinging_door","dev":0.5,"step":0.1}
+{"tag":"FI-7","codec":"pla","dev":2,"step":0.1,"max_gap":60000}
+```
+
+The whole file is checked first: a line that is not such a body (a metadata field too), an unknown codec, settings the catalog refuses (see [Tags and compression](tags.md)) or a tag listed twice stops it, naming the line, before anything is set. Each tag keeps its `max_gap` unless its line sets one; a tag not in the catalog is defined (with `max_gap` 0 unless set). Through a server it goes through `PUT /tags`, 1,000 tags per request, each applied whole or not at all, so it needs an `admin` token. With `--dir`, the directory is locked as `import --dir` locks it, so it refuses while a server has it, and it must already exist. Readings already stored keep their settings; new settings apply from the next seal.
+
+## token
+
+Makes an API token for a server that requires them:
+
+```sh
+vajradb-cli token --role write --name "mqtt line 1" mqtt.token >> /etc/vajradb/tokens
+```
+
+It writes a new token, 32 random bytes in hex, to the file given (which must not exist; on Unix it is made readable by its owner only), and prints the line for the server's tokens file: the token's SHA-256 hash, the role (`read`, `write` or `admin`) and the name, if given. The token itself is not printed. See [Authentication and TLS](server.md#authentication-and-tls) for the roles and the rest of the setup.
+
+## mcp
+
+Serves [MCP](mcp.md) on standard input and output, for AI clients that only launch local servers, relaying every message to a server's `/mcp`:
+
+```sh
+vajradb-cli mcp --server https://historian:8650 --ca cert.pem --token-file agent.token
+```
+
+The tools are the server's, as the token's role allows (see [Which token](mcp.md#which-token)). It writes nothing but protocol messages on standard output (errors go to standard error), answers a request the server cannot (unreachable, a refused token) with an error naming why, and exits when its input ends. Configuring a client: [AI agents](mcp.md#stdio-clients).

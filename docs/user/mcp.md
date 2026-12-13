@@ -1,0 +1,123 @@
+# AI agents (MCP)
+
+The server speaks the [Model Context Protocol](https://modelcontextprotocol.io) (MCP), so an AI agent (Claude Code, an IDE's agent, your own) can find and run the historian's queries itself: list the tags, read current values, query a range, run SQL. The endpoint is `/mcp` on the server's HTTP address, always on, behind the same [tokens and TLS](server.md#authentication-and-tls) as the HTTP API. With a `read` token it only reads; a `write` token adds a tool to write readings, and an `admin` token ones to define, delete and purge tags (see [Which token](#which-token)).
+
+## Tools
+
+| Tool | Arguments | Answer |
+|---|---|---|
+| `tags` | | Every tag's `codec`, `dev`, `step`, `max_gap`, its metadata where set (`description`, `unit`, `labels`), and the data directory's time `unit` |
+| `browse` | `path`, `limit` | As [`GET /browse`](server.md#browsing): the `paths` beneath `path` (the root without it) with their tag counts, then its `tags`, at most `limit` together (default 100, at most 10,000), and `truncated` |
+| `find_tags` | `text`, `path`, `limit`, `stale`, `stale_after` | The tags whose name, description, unit or labels contain `text`, ignoring case, under `path` if given, at most `limit` (default 100), and `truncated`. With `stale`, only the [stale tags](server.md#finding-stale-tags), each with `last`, the time of its current value; with `stale_after` too, every tag not updated within that age |
+| `describe_tag` | `tag` | The tag's settings, metadata, `current` value (`t`, `v`, `q`; null if none) and whether it is `stale` (null without a `stale_after`) |
+| `suggest_bound` | `tag` (lossless), optional `start` and `end` | A suggested error bound from the tag's Good readings (at most 100,000 from `start`), as [`vajradb-cli suggest`](cli.md#suggest) gives it: `noise`, `dev`, `step`, `codec` (`swinging_door`, or `lossless` with no noise found) and how many `readings`; apply it with `define_tag` |
+| `server` | | How the server runs, as [`GET /server`](server.md#how-the-server-runs) answers it: version, time unit, seal interval and last seal, file format, how far ahead a reading may be (`max_ahead`), Flight SQL, TLS, tokens, the data directory's size and files |
+| `snapshot` | `tags`: a list of tag names | Each tag's current value (`tag`, `t`, `v`, `q`), and the tags without one in `missing` |
+| `recorded` | `tag`, `start`, `end`, `limit` | The stored points in the range, at most `limit` (default 1,000, at most 10,000), and `next` |
+| `interpolated` | `tag`, `start`, `end`, `interval`, `limit` | The value at `start`, `start + interval`, ... up to `end`, at most `limit`, and `next` |
+| `plot` | `tag`, `start`, `end`, and `intervals` (a count, 1 to 2,500) or `interval` (a width in the directory's unit, as HTTP's `/plot` takes it, making at most 2,500) | Per interval, the first, last, smallest and largest point |
+| `time_weighted` | `tag`, `start`, `end` | `average`, `integral` (value × time unit), `duration` |
+| `stats` | `tag`, `start`, `end`, optional `interval` (a width in the directory's unit, making at most 10,000 rows) | As [`GET /stats`](server.md#statistics-per-interval): one row for the range, or one per interval, of averages, minimum and maximum with their times, count, range, standard deviation and `percent_good`, in `rows`: a range in a few numbers |
+| `wide` | `tags` (1 to 100), `start`, `end`, `interval`, `limit` | As [`GET /wide`](server.md#wide-tables): a row per time of `t` and each tag's value and `.q` quality, at most `limit` rows and at most 10,000 values, and `next` |
+| `sql` | `query`, `limit` | The query's `rows` as objects, at most `limit`, and `truncated`, true if there were more |
+| `write_readings` (`write`) | `readings`: a list of `tag`, `t`, `v`, `q` (default 0, Good) | `written`, how many |
+| `define_tag` (`admin`) | `tag`, `codec`, `dev`, `step`, `max_gap`, `description`, `unit`, `labels`, `stale_after` (without `codec`: the metadata alone, of a tag that exists) | `defined`, the tag |
+| `delete_tag` (`admin`) | `tag` | `deleted`, the tag |
+| `purge` (`admin`) | | `tags`, the deleted tags purged; `files`, archive files removed; `bytes`, bytes freed |
+
+The first thirteen are the [HTTP queries](server.md#queries) and [SQL](sql.md) (the same read-only session as Flight SQL, whether or not `--flight` is on), with these differences, which the tools' descriptions also tell the agent:
+
+- **Times** in answers are whole numbers in the data directory's [time unit](server.md#time-unit), milliseconds since the Unix epoch unless the directory was created otherwise; in `sql` answers, `t` columns are timestamps. `start` and `end` may be those numbers or RFC 3339 timestamps (`"2026-01-31T08:00:00Z"`), both included; a start finer than the unit rounds up and an end down. `interval` is a whole number in the unit.
+- **Values** are within each tag's `dev` of what was recorded (see [Tags and compression](tags.md)). `q` is the [quality code](quality.md): 0 is Good; a Bad value is `null`, as in SQL (the HTTP API gives a Bad stored point's value as stored, unless asked for `bad=null`).
+- **Answers are bounded**, since an agent's context is small. `recorded`, `interpolated` and `wide` answer at most `limit` points (`wide` rows); when `next` is not `null`, more follow, from `start` = `next`. `plot` answers at most four points per interval, `time_weighted` one row and `stats` one per interval, so for a long range the descriptions steer the agent to those.
+- **Mistakes** (an unknown tag, a bad time, an SQL error) come back as tool errors the agent reads and can correct.
+
+`write_readings` and `define_tag` are [`POST /points` and `PUT /tags`](server.md#writing-readings) as tools: the same checks, and the same answer once on disk. If any reading in a call is refused (a tag not in the catalog, a value that is not finite, a time finer than the unit), none is written. `t` is a whole number in the unit or an RFC 3339 timestamp. A reading at a time the tag already has replaces it, so writing the same readings twice changes nothing. Their annotations mark them as writes that may replace data, so a client asks before running them.
+
+`delete_tag` is [`DELETE /tags`](server.md#deleting-a-tag) as a tool: the tag leaves the catalog and its history, current value and unsealed readings are gone from every answer at once, and there is no undelete through the server. Its annotations mark it destructive and not idempotent (deleting a name again after it was defined again deletes the new history), and its description tells the agent to confirm with the user first.
+
+`purge` is [`POST /purge`](server.md#purging-deleted-tags) as a tool: deleted tags' history is removed from the archive files for good, while the server goes on answering, and it answers what it removed. No query's answer changes. Its annotations mark it destructive and idempotent (purging again changes nothing more), and its description tells the agent to confirm with the user first. A token limited to tags gets a tool error: a purge applies every tag's deletions.
+
+## Which token
+
+The tools an agent is offered (`tools/list`) are the ones its token's role allows, and calling another is refused:
+
+| The agent should | Give it a token with role | Tools |
+|---|---|---|
+| answer questions about the data | `read` | the queries |
+| also record readings (a backfill from a file, a derived value, an operator note as a tag) | `write` | and `write_readings` |
+| also set up, change or delete tags, and purge deleted ones | `admin` | and `define_tag`, `delete_tag` and `purge` |
+
+Give an agent the lowest role that does the job, in a token of its own so it can be revoked alone. **An agent with `write` can write any tag in the catalog**, including ones fed by connectors, and a reading at an existing time replaces the recorded one, unless its token is [limited to tags starting with a prefix](server.md#1-make-tokens) (`write:derived/`, say): then `write_readings`, `define_tag` and `delete_tag` say so in their descriptions, and a call naming another tag is a tool error, with nothing written. The limit is on writes: the agent still reads every tag. Without `--tokens` every tool is offered.
+
+## Connect Claude Code
+
+With the server on HTTPS and a [read token](server.md#1-make-tokens) in `read.token`:
+
+```sh
+claude mcp add --transport http vajradb https://historian.example.com:8650/mcp \
+  --header "Authorization: Bearer $(cat read.token)"
+```
+
+For writes, use a `write` or `admin` token instead (see [Which token](#which-token)). If the certificate comes from a private CA, tell Claude Code (a Node.js program) to trust it: start it with `NODE_EXTRA_CA_CERTS=ca.pem`. On one machine without tokens, `claude mcp add --transport http vajradb http://127.0.0.1:8650/mcp` is enough.
+
+Then ask: "Which tags does VajraDB have?", "What was the average of TI-101 per hour yesterday?". `/mcp` in Claude Code lists the server and its tools.
+
+## Stdio clients
+
+A client that only launches local servers (a command it runs, talking on standard input and output) runs `vajradb-cli mcp`, which relays to the server over HTTP or HTTPS. It takes `--server`, `--ca`, and the token from `--token-file` or the `VAJRADB_TOKEN` variable, as the [command-line tool](cli.md#mcp) does. With Claude Code:
+
+```sh
+claude mcp add vajradb -- vajradb-cli mcp --server https://historian.example.com:8650 \
+  --ca ca.pem --token-file /home/me/.config/vajradb/agent.token
+```
+
+Or in a client's JSON configuration:
+
+```json
+{
+  "mcpServers": {
+    "vajradb": {
+      "command": "vajradb-cli",
+      "args": ["mcp", "--server", "https://historian.example.com:8650", "--ca", "/etc/vajradb/ca.pem"],
+      "env": { "VAJRADB_TOKEN": "the agent's token" }
+    }
+  }
+}
+```
+
+Give paths in full: the client may start it in any directory. The tools, their answers and the role they need are the server's; the relay adds nothing. A request the server cannot answer (unreachable, a refused token) gets an error that says why.
+
+## Other MCP clients
+
+Any client that speaks the Streamable HTTP transport connects with the URL and the header. Many take a JSON file like this one (Claude Code's `.mcp.json` format, which expands `${VAJRADB_TOKEN}` from the environment):
+
+```json
+{
+  "mcpServers": {
+    "vajradb": {
+      "type": "http",
+      "url": "https://historian.example.com:8650/mcp",
+      "headers": { "Authorization": "Bearer ${VAJRADB_TOKEN}" }
+    }
+  }
+}
+```
+
+The server is stateless: it answers each request with one JSON body, keeps no session and offers no event stream (`GET /mcp` is `405`). It speaks protocol revisions 2024-11-05 to 2026-07-28. By hand, a tool call is one POST:
+
+```sh
+curl -s --cacert ca.pem https://historian.example.com:8650/mcp \
+  -H "Authorization: Bearer $(cat read.token)" \
+  -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+  -H 'MCP-Protocol-Version: 2025-11-25' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call",
+       "params":{"name":"recorded","arguments":{"tag":"TI-101","start":"2026-01-31T08:00:00Z","end":"2026-01-31T09:00:00Z","limit":100}}}'
+```
+
+## Security
+
+- Without `--tokens`, anyone who can reach the server can query it over MCP, as over HTTP; the server listens on `127.0.0.1` unless told otherwise, and warns at start when it is told to listen beyond it without tokens.
+- With `--tokens`, every request needs a token of any role (`401` without one); with `--tls-cert` and `--tls-key`, `/mcp` is served over HTTPS only.
+- A request from a web browser (one with an `Origin` header) is refused (`403`), so a web page cannot use an agent's access. On a loopback address the server also refuses a `Host` other than `localhost`, `127.0.0.1` or `::1`, against DNS rebinding.
+- An agent can read every tag, and with a `write` token write any tag, or only those under a prefix if the token is limited to them. Give it a token of its own with the lowest role that does the job, so it can be revoked alone.

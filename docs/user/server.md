@@ -1,0 +1,453 @@
+# Running the server
+
+`vajradb-server` is the historian: it takes readings over HTTP, makes each batch durable before it answers, seals readings into archive files periodically, and answers the historian queries over HTTP with JSON, and, when turned on, over [SQL](sql.md). Opened in a browser, its address shows a [web page](web.md) for browsing tags and their trends.
+
+## Start it
+
+```sh
+vajradb-server --dir data
+```
+
+| Option | Default | |
+|---|---|---|
+| `--dir` | `data` | Data directory (see [Data on disk](data-on-disk.md)); the server holds a lock on it while it runs, and refuses one another process holds |
+| `--listen` | `127.0.0.1:8650` | Address and port to serve HTTP on |
+| `--seal-every` | `600` | Seconds between seals: when readings move from the write-ahead log into compressed archive files ([Sealing](data-on-disk.md#sealing)) |
+| `--format` | `vortex` | File format for new archive files: `vortex` or `parquet` |
+| `--unit` | the directory's; `ms` for a new one | Unit of the timestamps, `s`, `ms`, `us` or `ns`, set once when the data directory is created (see [Time unit](#time-unit)) |
+| `--tokens` | none | File of the API tokens it accepts (see [Authentication and TLS](#authentication-and-tls)); without it there is no authentication |
+| `--tls-cert`, `--tls-key` | none | Certificate chain and private key (PEM files) to serve HTTPS with instead of HTTP, and Flight SQL over TLS |
+| `--flight` | none (off) | Address and port to serve [SQL over Arrow Flight SQL](sql.md) on, `127.0.0.1:8651` say |
+| `--threads` | one per CPU core | Worker threads answering requests (see [Threads](#threads)) |
+| `--max-ahead` | `600` | Seconds a reading may be ahead of the server's clock; a batch with one further ahead is refused (see [Writing readings](#writing-readings)). `0` takes any time |
+
+It prints `listening on ADDRESS` once it is ready. Ctrl-C or SIGTERM stops it: it finishes the requests in flight, seals, and exits. If it is killed or the machine loses power instead, it replays its write-ahead log on the next start, so no acknowledged reading is lost.
+
+Without `--tokens` the API has no authentication, so the default address only accepts connections from the same machine. Before listening on any other address, set up [authentication and TLS](#authentication-and-tls); started on another address without `--tokens`, the server logs a `WARNING` at start.
+
+### Threads
+
+The server answers requests on a pool of worker threads, one per CPU core by default, started whatever the load. Disk work and queries run on further threads, started as needed and ended after 10 seconds idle, so an idle server holds none of them. One server rarely needs `--threads`. Running many servers on one machine does: each would start a thread per core (25 on a 24-core machine, so 25,000 for 1,000 servers, nearly all idle). Give each `--threads 1` or `2`: a server's throughput depends little on its worker threads.
+
+### As a systemd service
+
+See [Install](install.md#as-systemd-services) for the unit file. Running as a Windows service is planned.
+
+### In a container
+
+Each release publishes an image of the server for x86_64 and aarch64, `ghcr.io/vajradb/vajradb` (tagged with the version, and `latest`). It runs as a non-root user (uid 65532) with its data directory in a volume at `/data`:
+
+```sh
+docker run -d --name vajradb -p 127.0.0.1:8650:8650 -v vajradb-data:/data ghcr.io/vajradb/vajradb
+curl localhost:8650/tags
+```
+
+Inside the container the server listens on `0.0.0.0:8650`, every address, since a published port arrives from outside the container. Without `--tokens` that means anyone who can reach the published port can read and write everything, so the example publishes it on `127.0.0.1` only. To publish it on a network other machines share, give it [tokens and a certificate](#authentication-and-tls): options after the image name are added to the defaults (`--dir /data --listen 0.0.0.0:8650`).
+
+```sh
+docker run -d --name vajradb -p 8650:8650 -v vajradb-data:/data -v /etc/vajradb:/etc/vajradb:ro \
+  ghcr.io/vajradb/vajradb --tokens /etc/vajradb/tokens \
+  --tls-cert /etc/vajradb/cert.pem --tls-key /etc/vajradb/key.pem
+```
+
+The files must be readable by uid 65532. `docker stop` sends SIGTERM, so the server seals before it exits; give it time to (`docker stop -t 60`) if a seal takes long.
+
+## Authentication and TLS
+
+With `--tokens`, every request needs a bearer token, and each token has a role that says what it may do. With `--tls-cert` and `--tls-key`, the server speaks HTTPS only, so tokens and data are encrypted on the network. Use both whenever the server listens beyond `127.0.0.1`.
+
+On a loopback address (`127.0.0.1`, the default, or `[::1]`), the server answers only requests addressed to `localhost`, `127.x.x.x` or `[::1]`, and refuses others with `403`. This keeps web pages open in a browser on the same machine from reaching it under another host name. A host name of your own that points at 127.0.0.1 is refused too: use `localhost` or the address.
+
+| Role | May |
+|---|---|
+| `read` | Query: `GET /tags`, `/browse`, `/server`, `/metrics`, `/snapshot`, `/recorded`, `/interpolated`, `/plot`, `/time-weighted`, `/stats`, `/wide`, [`/subscribe`](#subscribing-to-new-readings), [SQL](sql.md) and [MCP](mcp.md) (`/mcp`) |
+| `write` | What `read` may, and write readings (all tags, or [those starting with a prefix](#1-make-tokens)): `POST /points` and MCP's `write_readings`. For connectors and importers |
+| `admin` | What `write` may, and change and delete tags (their metadata too): `PUT /tags`, `DELETE /tags`, `POST /purge` and MCP's `define_tag`, `delete_tag` and `purge` |
+
+A request without a token, or with one the server does not know, gets `401 Unauthorized`; a known token whose role is too low gets `403 Forbidden`. Only the [web page](web.md)'s own files (`/` and `/ui/`) are served without a token: they hold no data, and the page asks for a token to read any.
+
+### 1. Make tokens
+
+`vajradb-cli token` makes a token (32 random bytes, in hex), writes it to a new file only its owner can read, and prints the line for the server's tokens file:
+
+```sh
+vajradb-cli token --role admin --name "ops team" ops.token >> /etc/vajradb/tokens
+vajradb-cli token --role write --name "mqtt line 1" mqtt.token >> /etc/vajradb/tokens
+vajradb-cli token --role read --name grafana grafana.token >> /etc/vajradb/tokens
+```
+
+Hand each token file to the client that uses it, and keep the tokens file with the server. The tokens file holds one token per line: the token's SHA-256 hash, its role and a name for people; blank lines and lines starting with `#` are skipped:
+
+```text
+# hash role name
+3f0a...e91c admin ops team
+b77d...04a2 write mqtt line 1
+```
+
+A `write` or `admin` token can be limited to the tags whose names start with a prefix, by adding `:PREFIX` to its role: it may then write readings and define and delete tags only for those. A batch with any other tag is refused whole with `403 Forbidden`, naming the tag, and nothing is written. The limit is on writes only: a limited token still reads every tag, as any token with its role does. To limit a token `vajradb-cli token` made, edit its line:
+
+```text
+b77d...04a2 write:plant/area1/ mqtt line 1
+9c41...7f3b admin:derived/ analytics agent
+```
+
+The prefix is plain text, compared character for character with no wildcards, so end it with the separator (`plant/area1/`, not `plant/area1`, which also matches `plant/area10/...`); it cannot hold spaces. A `read` token cannot be limited, and `write:` with no prefix is an error. Lines without a limit keep access to every tag, as before.
+
+It holds only hashes, so it does not reveal the tokens; still, keep it writable by root only, since whoever can change it can add a token. The server reads it at start: to add or revoke a token, change the file and restart the server. A file with an unreadable line, or with no tokens, stops the server at start with the line's number.
+
+### 2. Get a certificate
+
+Any certificate and key in PEM files work: from the plant's own CA, or from a public CA if the server has a public name. The certificate must name the host clients connect to (its DNS name or IP address). For a test, a self-signed one does:
+
+```sh
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 365 \
+  -subj /CN=historian -addext "subjectAltName=DNS:historian,IP:10.0.0.5" \
+  -keyout /etc/vajradb/key.pem -out /etc/vajradb/cert.pem
+```
+
+Clients then need that certificate (or the private CA's) as their CA file. Keep the key readable by the server's user only. Certificates are read at start: restart the server after renewing one.
+
+### 3. Start the server
+
+```sh
+vajradb-server --dir /var/lib/vajradb --listen 0.0.0.0:8650 --tokens /etc/vajradb/tokens \
+  --tls-cert /etc/vajradb/cert.pem --tls-key /etc/vajradb/key.pem
+```
+
+### 4. Use the tokens
+
+Each client sends its token in an `Authorization: Bearer TOKEN` header, over `https://`:
+
+```sh
+curl --cacert /etc/vajradb/cert.pem -H "Authorization: Bearer $(cat grafana.token)" \
+  'https://historian:8650/snapshot?tag=plant%2Farea1%2FTI-101'
+```
+
+Flight SQL clients send the token the same way; see [SQL](sql.md) for Python and JDBC, and [Grafana](grafana.md) for dashboards. The [command-line tool](cli.md) takes `--ca` and `--token-file` (or the `VAJRADB_TOKEN` variable), and the [MQTT connector](mqtt.md#tls-and-logins) `--server-ca` and `--token-file`. Tokens and passwords are never taken on a command line, where other users of the machine can see them.
+
+## Tags
+
+A tag must be in the catalog before readings for it are accepted. See [Tags and compression](tags.md) for choosing the codec, `dev`, `step` and `max_gap`.
+
+```sh
+curl -X PUT localhost:8650/tags -H 'Content-Type: application/json' \
+  -d '{"tag": "plant/area1/TI-101", "codec": "swinging_door", "dev": 0.5, "step": 0.1, "max_gap": 60000}'
+curl localhost:8650/tags
+```
+
+`codec` is one of `swinging_door`, `pla`, `deadband` or `lossless` (which needs no `dev` or `step`). `max_gap`, the maximum time between stored points, is optional (default 0, none). Putting a tag that exists changes its settings; readings already received keep the old settings until the next seal.
+
+### Metadata
+
+A tag's `description`, `unit` (its engineering unit), `labels` (see [Names, paths and metadata](tags.md#names-paths-and-metadata)) and `stale_after` (see [Tags that stop updating](tags.md#tags-that-stop-updating)) go in the same request, with the settings or alone. Without `codec`, the settings stay as they are (`dev`, `step` and `max_gap` are refused) and the tag must exist (`404` if not). Each metadata field left out stays as it is; one given replaces it, `""`, `{}` or a `stale_after` of 0 clearing it. So putting a tag's settings again keeps its metadata:
+
+```sh
+curl -X PUT localhost:8650/tags -H 'Content-Type: application/json' \
+  -d '{"tag": "plant/area1/TI-101", "description": "Boiler 1 outlet temperature", "unit": "degC", "labels": {"area": "1", "kind": "boiler"}}'
+```
+
+`GET /tags` gives each tag's settings, and the metadata fields that are set.
+
+### Many tags in one request
+
+`PUT /tags` also takes a JSON array of such bodies, up to 10,000 of them in a body of at most 16 MiB (a larger body is refused with `413`). They are applied in order, so an entry sees the ones before it (a tag defined earlier in the array can take metadata alone after), and all in one transaction: every entry is checked first, the token's tag prefix too, and if one is refused nothing is changed, and the answer, with that entry's status (`400`, `403` or `404`), names it by its index from 0 and its tag:
+
+```sh
+curl -X PUT localhost:8650/tags -H 'Content-Type: application/json' \
+  -d '[{"tag": "plant/area1/TI-101", "codec": "lossless"}, {"tag": "plant/area1/TI-102", "codec": "pla", "dev": -1}]'
+# entry 1 ("plant/area1/TI-102"): dev must be finite and at least 0, not -1
+```
+
+A single object is answered as before. MCP's `define_tag` defines one tag at a time.
+
+### Finding tags
+
+`GET /tags?search=TEXT` finds the tags whose name, description, unit or labels (keys or values) contain `TEXT`, ignoring case; `path` keeps only the tags under a path. It answers as MCP's `find_tags` does: an object with the `tags` found, as `GET /tags` gives them, by name, and `truncated`, true if more than `limit` matched (default 100, at most 10000; narrow the text or the path). Any of `search`, `path` or `limit` makes this answer; `GET /tags` with none of them lists every tag, as above.
+
+```sh
+curl 'localhost:8650/tags?search=pump&path=plant%2Farea1'
+# {"tags":[{"tag":"plant/area1/pump3/flow",...},{"tag":"plant/area1/pump3/speed",...}],"truncated":false}
+```
+
+### Finding stale tags
+
+`GET /tags?stale=true` lists the tags that stopped updating: those whose current value is older than their `stale_after`, or that never had one (see [Tags that stop updating](tags.md#tags-that-stop-updating)). Each comes with `last`, the time of its current value, null if it has none. With `stale_after=AGE` (in the directory's unit), every tag not updated within `AGE` is listed instead, whether it has a `stale_after` or not. It combines with `search`, `path` and `limit`, and answers as [Finding tags](#finding-tags) does:
+
+```sh
+curl 'localhost:8650/tags?stale=true&path=plant%2Farea1'
+# {"tags":[{"tag":"plant/area1/FT-102",...,"stale_after":60000,"last":1767225600000}],"truncated":false}
+curl 'localhost:8650/tags?stale=true&stale_after=3600000'   # not updated for an hour
+```
+
+The clock is the server's. Only the current values the server holds in memory are looked at, no archive file is read: a request costs one in-memory lookup per tag in the catalog; writes wait for that pass, and the request waits for a seal in progress. `stale_after` without `stale=true`, or below 0, is refused (`400`).
+
+### Browsing
+
+`GET /browse?path=plant/area1` lists what is directly beneath a path (tag names are paths separated by `/`): the `paths` one level down, each with the number of `tags` anywhere under it, then the `tags` directly in it, as `GET /tags` gives them. Without `path`, the root. `limit` caps the paths and tags together (paths first), and `truncated` is true if it left some out:
+
+```sh
+curl 'localhost:8650/browse?path=plant%2Farea1'
+# {"paths":[{"path":"plant/area1/pump3","tags":2}],"tags":[{"tag":"plant/area1/state",...}],"truncated":false}
+```
+
+### Deleting a tag
+
+```sh
+curl -X DELETE 'localhost:8650/tags?tag=plant%2Farea1%2FTI-101'
+```
+
+answers `204 No Content` once the deletion is on disk, or `404` if there is no such tag. The tag leaves the catalog, and at once every query, `/snapshot`, the [SQL](sql.md) tables and MCP stop answering for it; readings for it are refused, as for any unknown tag, so stop the connectors feeding it first. Its readings not yet sealed and its current value are dropped (the server seals every tag to do this). Its history stays in the archive files, unreachable: nothing is rewritten, so deleting frees no disk space until the history is [purged](#purging-deleted-tags), and the server offers no undelete. Putting the tag again starts it empty: queries answer only the readings written after, whatever their times. A deletion survives a restart or a crash right after it; a crash part way leaves the tag either as it was or deleted and defined again, empty, so if a delete fails, send it again. A stopped data directory is deleted from with [`vajradb-cli delete --dir`](cli.md#delete), the same way. See also [Data on disk](data-on-disk.md#deleted-tags).
+
+### Purging deleted tags
+
+```sh
+curl -X POST localhost:8650/purge
+# {"tags":["plant/area1/TI-101"],"files":12,"bytes":48213990}
+```
+
+removes deleted tags' history from disk for good, to get the space back or to show the data is gone, while the server runs (role `admin`; a token [limited to tags](#1-make-tokens) is refused with `403`, since a purge applies every tag's deletions). It answers once it is done: `tags`, the deleted tags whose history is gone; `files`, the archive files removed; `bytes`, the bytes freed (those files less the ones written in their place). With nothing deleted it changes nothing and answers `{"tags":[],"files":0,"bytes":0}`. No query answer changes, since deleted tags are already gone from every answer.
+
+It works in bounded steps, rewriting up to 256 MiB of archive files at a time, so it needs about that much free disk. Writes and queries go on while it runs, waiting only briefly between steps. A tag deleted while a purge runs is purged too. If the server stops or crashes part way, the next start finishes or undoes the step it was in, every other tag answering as before; send the purge again to finish it. A stopped data directory is purged with [`vajradb-cli purge --dir`](cli.md#purge), the same way.
+
+## Time unit
+
+Every timestamp in a data directory is a whole number in one unit since the Unix epoch (1970-01-01 UTC): seconds (`s`), milliseconds (`ms`), microseconds (`us`) or nanoseconds (`ns`). It is chosen when the directory is created, with `--unit` (milliseconds if not given), kept in the directory, and cannot change: starting the server on an existing directory with another `--unit` is an error naming both units. A directory created by a version from before units were recorded is in milliseconds.
+
+`GET /tags` gives the unit in its `vajradb-time-unit` header:
+
+```sh
+curl -si localhost:8650/tags | grep -i vajradb-time-unit
+# vajradb-time-unit: ms
+```
+
+The [MQTT](mqtt.md) and [OPC UA](opcua.md) connectors read it and send their times in it. Choose the unit for the finest times you need to tell apart: the connectors' times are milliseconds, so a server in seconds keeps one reading per tag per second (the last), and one in `us` or `ns` gets whole milliseconds from them. Nanoseconds reach only the years 1677 to 2262.
+
+## Writing readings
+
+`POST /points` takes a batch of readings, of one tag or many:
+
+```sh
+curl -X POST localhost:8650/points -H 'Content-Type: application/json' -d '[
+  {"tag": "plant/area1/TI-101", "t": 1000, "v": 21.37},
+  {"tag": "plant/area1/TI-101", "t": 1001, "v": 21.40, "q": 1073741824}
+]'
+```
+
+- `t` is a whole number in the server's [time unit](#time-unit), milliseconds since the Unix epoch unless the directory was created with another.
+- `q` is the [quality code](quality.md), 0 (Good) if left out.
+- The answer, `204 No Content`, comes once the batch is on disk.
+- Readings may come in any order. One not later than its tag's last reading is **late**: it is stored exactly (not compressed) and merged in when the tag is read, older than sealed readings or not. A late reading at a time that already has one replaces it; of two at one time, the last written wins.
+- If any reading in a batch is rejected (unknown tag, a value that is not a number), the whole batch is rejected with `400` and a message, and nothing is stored.
+- A reading more than `--max-ahead` (10 minutes by default) ahead of the server's clock is rejected the same way, the message naming it: from a device or connector whose clock is wrong, it would become the tag's current value, make every real reading after it late, and keep the tag from counting as stale. A connector splits the rejected batch to store its other readings, and logs, counts and drops the readings rejected alone. To store future times on purpose (forecasts, say), start the server with `--max-ahead 0`.
+- JSON cannot express NaN or infinity, so such values cannot be sent over this API.
+
+## Queries
+
+Every query takes the tag as `tag`, URL-encoded (`/` is `%2F`), and a time range `start` to `end`, both included. Points come back as `{"t": ..., "v": ..., "q": ...}`, `t` a whole number in the [time unit](#time-unit).
+
+`start` and `end` are each a whole number in the time unit or an RFC 3339 timestamp with `Z` or an offset (`2026-01-01T00:00:00Z`, `2026-01-01T01:00:00+01:00`; URL-encode `+` as `%2B`), converted exactly. A timestamp finer than the unit is rounded inwards (`start` up, `end` down), as in [SQL](sql.md) and [MCP](mcp.md): stored times are whole units, so the range holds exactly the points it would at the finer time, and a dashboard's millisecond times work in a directory in seconds. A time that is neither, or beyond the unit's range, is refused with `400` naming the parameter.
+
+| Query | Parameters | Answer |
+|---|---|---|
+| `GET /snapshot` | `tag` | The tag's current value |
+| `GET /recorded` | `tag`, `start`, `end`, optional `limit` | The stored points in the range; with `limit`, a page (below) |
+| `GET /interpolated` | `tag`, `start`, `end`, `interval` | The value at `start`, `start + interval`, ... up to `end` |
+| `GET /plot` | `tag`, `start`, `end`, `intervals` or `interval` | The range cut into `intervals` parts (one per pixel, say), or into parts at most `interval` wide; per part, the first and last point and the points with the smallest and largest value |
+| `GET /time-weighted` | `tag`, `start`, `end` | `average`, `integral` (value × time unit) and `duration`: the time covered |
+| `GET /wide` | `tag` (repeated), `start`, `end`, `interval`, optional `format` | Several tags on one grid: a row per time, each tag's value and quality ([below](#wide-tables)) |
+| `GET /stats` | `tag`, `start`, `end`, optional `interval` | Statistics of the range, or of each interval `interval` wide: averages, minimum and maximum with their times, count, range, standard deviation and the percentage Good ([below](#statistics-per-interval)) |
+
+```sh
+curl 'localhost:8650/interpolated?tag=plant%2Farea1%2FTI-101&start=1000&end=2000&interval=60'
+```
+
+```sh
+curl 'localhost:8650/recorded?tag=plant%2Farea1%2FTI-101&start=2026-01-01T00:00:00Z&end=2026-01-01T01:00:00Z'
+```
+
+**Several tags in one query.** `/recorded`, `/interpolated`, `/plot`, `/time-weighted` and `/stats` take up to 100 tags, `tag` repeated (`tag=a&tag=b`). With one tag the answer is as above; with several it is an object of those answers by tag, each exactly what the tag alone would answer:
+
+```sh
+curl 'localhost:8650/plot?tag=plant%2Farea1%2FTI-101&tag=plant%2Farea1%2FTI-102&start=1000&end=2000&intervals=100'
+# {"plant/area1/TI-101": [{"t": 1000, "v": 21.37, "q": 0}, ...], "plant/area1/TI-102": [...]}
+```
+
+A tag given twice is refused with `400`, and a tag not in the catalog with `404`, for the whole query. The bounds below count all the tags together: `/interpolated`'s and `/wide`'s values and `/plot`'s and `/stats`' intervals are summed over the tags, and `/recorded`'s `limit` times the number of tags is at most 1,000,000.
+
+How values are read:
+
+- **Between stored points** a value is interpolated linearly, or held from the earlier point for a `deadband` tag. Every value read this way is within the tag's `dev` of the reading at that time, except in the newest stretch, from the last point the codec has fixed to the current value, which is still open until the next seal.
+- **Quality.** A value read between two points has the worse of their qualities (for a held value, the earlier point's). Where that is Bad, `v` is `null` and the time counts in no average. Outside the stored points both `v` and `q` are `null`.
+- **Recorded and plot** return points as stored: for a Bad stretch of a tag that is not lossless, that is the stretch's first point with value 0.
+- **Bad values as null.** With `bad=null`, `/recorded`, `/plot` and `/snapshot` give a Bad stored point's `v` as `null`, as SQL and MCP do, so a chart breaks its line there instead of drawing it to 0; `t` and `q` are unchanged. `bad=stored`, the default, gives the value as stored. Any other value is refused with `400`.
+- **Late readings** read back exactly. For a tag that is not lossless, each also brings two points one time unit either side, holding the values read there before it arrived, so that no other reading moves.
+- **Snapshot** is the last reading received. After a restart, for a tag whose readings have all been sealed, it is the last point as stored: within `dev` of the reading.
+- A query returns at most 1,000,000 values.
+- **Plot by count or by width.** `/plot` takes either `intervals`, a count, or `interval`, a width in the time unit (Grafana's `${__interval_ms}` in a millisecond directory): the range is then cut into the fewest equal parts no wider than `interval`. Either way it makes 1 to 250,000 parts (so at most 1,000,000 points); both, neither, or a width that would make more parts is refused with `400`.
+- **Recorded in pages.** With `limit` (1 to 1,000,000), `/recorded` answers `{"points": [...], "next": t}`: the first `limit` points of the range, and `next`, the time of the first point left out, from which to ask for the next page (same `end`), or `null` when the range is done. Without `limit` the answer is the plain list of points. With several tags, each tag gets its own page of up to `limit` points and its own `next`: continue each tag whose `next` is not `null` from that time, alone or with the tags that share it. A query reads only the stored files its range needs, and a page only as far as it needs.
+
+```sh
+curl 'localhost:8650/recorded?tag=plant%2Farea1%2FTI-101&start=0&end=9223372036854775807&limit=100000'
+```
+
+### Statistics per interval
+
+`/stats` answers what an operator report needs, such as each hour's average, minimum and maximum over a week, in one query. Without `interval` it answers one row for the whole range; with it, the range is cut into intervals `interval` wide (a whole number in the time unit) from `start`, the last ending at `end` and narrower if the range does not divide evenly. An interval holds the stored points from its start up to, not including, its end; the last also holds the point at `end`. The intervals, all tags together, are at most 250,000; `start` after `end` is refused with `400`.
+
+```sh
+curl 'localhost:8650/stats?tag=plant%2Farea1%2FTI-101&start=2026-01-01T00:00:00Z&end=2026-01-08T00:00:00Z&interval=3600000'
+# [{"t": 1767225600000, "t_end": 1767229200000, "count": 412, "event_average": 21.4, "time_average": 21.38,
+#   "min": 20.9, "min_t": 1767226012000, "max": 22.1, "max_t": 1767228801000, "range": 1.2,
+#   "std_dev": 0.31, "percent_good": 100.0}, ...]
+```
+
+Each row is one interval, `t` to `t_end`, and two kinds of statistic, which differ for a compressed tag:
+
+- **Event-weighted, over the stored points** in the interval that are not Bad, each counted once whatever time it stands for. For a tag that is not lossless these are the points the codec kept, not every reading received, so they describe the stored series; each is within `dev` of its reading. `count` is how many there are; `event_average` their mean; `min` and `max` the smallest and largest value, with `min_t` the time of the first point holding the minimum and `max_t` of the last holding the maximum (as `/plot` picks them); `range` is `max - min`; `std_dev` the population standard deviation of their values (the root of the mean squared difference from `event_average`).
+- **Time-weighted, over the line read between stored points** (interpolated, or held for a `deadband` tag, as `/interpolated` reads it), from `t` to `t_end`. `time_average` is `/time-weighted`'s average over the interval: Bad stretches and time outside the stored points are left out. `percent_good` is the share of the interval, in percent, where the line's quality is Good: neither Uncertain nor Bad, and within the stored points.
+
+A statistic with nothing to cover is `null`: everything but `count` and `percent_good` in an interval without a stored point that is not Bad (`time_average` is `null` only if no time is covered), and `percent_good` in an interval of no width (`start` = `end`). The minimum and maximum are of stored points, so in an interval between two points the line's value at the interval's edges is not among them.
+
+### Wide tables
+
+Analysis and machine learning start from a table with one row per time and a column per tag. `/wide` gives it in one query: the tags (`tag` repeated, up to 100) at `start`, `start + interval`, ... up to `end`, each read exactly as `/interpolated` reads it (interpolated, or held for a `deadband` tag), at most 1,000,000 values (rows times tags). Each row has `t`, then per tag its value under the tag's name and its quality under the name with `.q`: the value is `null` where the quality is Bad, and both are `null` outside the tag's stored points.
+
+```sh
+curl 'localhost:8650/wide?tag=plant%2Farea1%2FTI-101&tag=plant%2Farea1%2FFQ-200&start=0&end=120000&interval=60000'
+# [{"t": 0, "plant/area1/TI-101": 21.4, "plant/area1/TI-101.q": 0, "plant/area1/FQ-200": null, "plant/area1/FQ-200.q": null}, ...]
+```
+
+With `format=csv` the answer is CSV (`text/csv`): a header `t,<tag>,<tag>.q,...` (a name holding a comma or quote quoted), then a line per time, a `null` left empty. Two columns may not share a name, so a tag named `t`, or `a` and `a.q` in one query, is refused with `400`. [`vajradb-cli export --wide`](cli.md#wide-tables) writes the same table to a CSV or Parquet file of any length.
+
+The same queries, and ordinary SQL on top of them, are available over [Arrow Flight SQL](sql.md), and to AI agents over [MCP](mcp.md). [Grafana](grafana.md) charts them over either.
+
+## Subscribing to new readings
+
+`GET /subscribe` (role `read`) keeps the connection open and sends each new reading of the tags asked for as it is written, as [server-sent events](https://html.spec.whatwg.org/multipage/server-sent-events.html): plain HTTP that passes through proxies, read by a browser's `EventSource` or any HTTP client. A dashboard, a model scoring each new value or another system copying a tag no longer has to poll.
+
+| Parameter | |
+|---|---|
+| `tag` | A tag to follow; repeat it for several. A tag not in the catalog is refused with `404` |
+| `path` | Follow every tag whose name starts with it (`plant/area1/`), those defined later too |
+| `after` | Optional cursor: a time (a whole number in the [time unit](#time-unit) or RFC 3339). The stored points after it come first |
+
+At least one `tag` or a `path` is needed. Each event is one reading, its data a JSON object:
+
+```sh
+curl -N -H "Authorization: Bearer $(cat dashboard.token)" \
+  'localhost:8650/subscribe?path=plant%2Farea1%2F&after=1767225600000'
+```
+
+```text
+event: recorded
+data: {"tag":"plant/area1/TI-101","t":1767225601000,"v":21.37,"q":0}
+
+event: reading
+data: {"tag":"plant/area1/TI-101","t":1767225660000,"v":21.40,"q":0}
+
+event: reading
+data: {"tag":"plant/area1/TI-101","t":1767225630000,"v":21.38,"q":0,"late":true}
+```
+
+- **`reading`**: a reading as written, sent only once it is on disk (after the write is acknowledged), in the order written. A [late](#writing-readings) one has `"late": true`. A value that is not a number is `null`.
+- **`recorded`**: with `after`, first each tag's stored points after the cursor, as `/recorded` gives them (thinned by the tag's codec once sealed, late readings merged in), tag by tag; then the live `reading`s, none of them twice. To pick up where a lost connection left off, subscribe again with `after` set to the last time received (the smallest, over several tags: points of a tag at or before its own last time come again, so drop those). A late reading at or before the cursor that was written while away is not sent again; `/recorded` has it. A cursor covers at most 100 tags (`400` beyond), and at most 100,000 points per tag: beyond that the subscription is dropped (below), and the points are read with `/recorded` in pages first.
+- **`dropped`**: the subscription ends, its data a message saying why: the client fell 65,536 readings behind (a slow client never holds up writes), or its catch-up was too long. Subscribe again from a cursor.
+
+A comment line is sent every 15 seconds while there are no readings, so proxies keep the connection open. When the server stops, subscriptions end; a browser's `EventSource` reconnects by itself, without a cursor.
+
+## How the server runs
+
+`GET /server` (role `read`) says how the server runs, for a person or an agent explaining the setup, or why recent readings are not in archive files yet:
+
+```sh
+curl localhost:8650/server
+```
+
+```json
+{"version": "0.3.0", "unit": "ms", "seal_every": 600, "format": "vortex",
+ "max_ahead": 600, "flight": "127.0.0.1:8651", "tls": false, "tokens": false,
+ "bytes": 18734120, "data_files": 42, "late_files": 3, "summary_files": 45,
+ "last_seal": 1765190400000}
+```
+
+| Field | |
+|---|---|
+| `version` | The server's version |
+| `unit` | The data directory's [time unit](#time-unit) |
+| `seal_every` | `--seal-every`: seconds between seals. Readings are answered from the write-ahead log until a seal puts them in archive files |
+| `last_seal` | When the last seal since the server started ended, in the time unit since the Unix epoch; `null` before the first |
+| `format` | `--format`: the file format of new archive files |
+| `max_ahead` | `--max-ahead`: seconds a reading may be ahead of the server's clock before its batch is refused; `0` with the check off |
+| `flight` | The address [Flight SQL](sql.md) listens on, `null` when it is off |
+| `tls`, `tokens` | Whether the server speaks HTTPS, and whether every request needs a token |
+| `bytes` | The data directory's size, every file in it counted |
+| `data_files`, `late_files`, `summary_files` | Archive files: one data file per seal, a late file per seal that had [late readings](#writing-readings) until a compaction folds them in, and a summary file beside each (see [Data on disk](data-on-disk.md)) |
+
+It never gives a path or a secret: not the data directory, nor the tokens file, certificate or key. The options change only on the command line, with a restart. Agents get the same answer from MCP's `server` tool.
+
+## Monitoring
+
+`GET /metrics` (role `read`) answers in the [Prometheus](https://prometheus.io) text format, for Prometheus or any tool that scrapes it (Grafana Agent, VictoriaMetrics, Datadog, ...):
+
+```sh
+curl localhost:8650/metrics
+```
+
+The connectors report their own state as tags, not metrics: see the health tags of the [MQTT](mqtt.md#health-tags), [OPC UA](opcua.md#health-tags) and [Modbus](modbus.md#health-tags) connectors.
+
+```text
+# HELP vajradb_write_points_total Points in write requests, accepted or refused.
+# TYPE vajradb_write_points_total counter
+vajradb_write_points_total{outcome="accepted"} 1250000
+vajradb_write_points_total{outcome="refused"} 3
+...
+```
+
+| Metric | |
+|---|---|
+| `process_cpu_seconds_total`, `process_resident_memory_bytes`, `process_virtual_memory_bytes`, `process_threads`, `process_open_fds`, `process_max_fds`, `process_start_time_seconds` | The server process, with the standard names. Linux only for now: elsewhere they are left out |
+| `vajradb_volume_free_bytes`, `vajradb_volume_size_bytes` | The volume holding the data directory: bytes free for the server's user, and its size (Unix) |
+| `vajradb_archive_files{kind}`, `vajradb_archive_bytes{kind}` | Archive files and their bytes, by `kind`: `data`, `late` and `summary` (see [Data on disk](data-on-disk.md)) |
+| `vajradb_archive_summary_memory_bytes` | An estimate of the memory the archive's summaries take; it grows with the readings stored |
+| `vajradb_tags` | Tags defined in the catalog |
+| `vajradb_stale_tags` | Tags with a [`stale_after`](tags.md#tags-that-stop-updating) not updated within it, or never. Counted at each scrape that finds the store free; a scrape during a seal gives the count of the scrape before |
+| `vajradb_snapshot_tags`, `vajradb_snapshot_unsealed_readings` | Tags with a current value, and readings written since the last seal (in the write-ahead log, waiting for a seal) |
+| `vajradb_write_requests_total{outcome}`, `vajradb_write_points_total{outcome}` | Write requests (`POST /points` and MCP's `write_readings`) and their points, `accepted` or `refused` (invalid, not allowed for the token, or failed) |
+| `vajradb_wal_write_duration_seconds` | Histogram: time to append an accepted write to the write-ahead log and sync it to disk, which a write waits for |
+| `vajradb_seal_duration_seconds`, `vajradb_seal_failures_total`, `vajradb_seal_files_written_total`, `vajradb_seal_bytes_written_total`, `vajradb_last_seal_timestamp_seconds` | Seals: how long they took (a histogram, its `_count` the number of seals), failures, the archive files they wrote (merged files included) and their bytes, and when the last one since the start ended (Unix time, 0 before the first) |
+| `vajradb_compaction_*` | The same for [compactions](#writing-readings) |
+| `vajradb_http_request_duration_seconds{route,method,status}` | Histogram of HTTP requests, by route (as the server names it, `/points`; `unmatched` for none), method and status class (`2xx`, `4xx`, ...), until their answer's headers; `_count` counts them. Refused requests (401) are counted too |
+| `vajradb_flight_request_duration_seconds{method,code}` | Histogram of [Flight SQL](sql.md) calls, by gRPC method (`GetFlightInfo`, `DoGet`, ...) and gRPC status code (0 for OK, 16 for a missing token), until their answer starts streaming |
+| `vajradb_mcp_tool_call_duration_seconds{tool,outcome}` | Histogram of [MCP](mcp.md) tool calls, by tool and outcome (`ok`, or `error` for a tool error) |
+
+The histograms' buckets run from 0.5 ms to 10 s. Rates come from the counters, as usual: `rate(vajradb_write_points_total{outcome="accepted"}[5m])` is the readings written per second.
+
+A scrape is cheap enough to run every few seconds: it reads counters kept in memory, a few files under `/proc/self` and the volume's free space, and does not walk the data directory or wait for a seal or a query (the archive's files are listed once after each seal or compaction, not at each scrape).
+
+A Prometheus scrape config, for a server with tokens and TLS (give a token with the `read` role in a file, see [Make tokens](#1-make-tokens)):
+
+```yaml
+scrape_configs:
+  - job_name: vajradb
+    scrape_interval: 15s
+    scheme: https
+    authorization:
+      credentials_file: /etc/prometheus/vajradb.token
+    tls_config:
+      ca_file: /etc/prometheus/vajradb-ca.pem
+    static_configs:
+      - targets: ["historian:8650"]
+```
+
+Without tokens and TLS, leave out `scheme`, `authorization` and `tls_config`. Alerts worth having: the volume running out of space (`vajradb_volume_free_bytes`), seals failing (`increase(vajradb_seal_failures_total[1h]) > 0`) or not happening (`time() - vajradb_last_seal_timestamp_seconds` well past `--seal-every`), refused writes (`rate(vajradb_write_points_total{outcome="refused"}[5m]) > 0`), which a connector with a misconfigured tag causes, and tags that stopped updating, which a failed device or connector causes; `GET /tags?stale=true` then names them:
+
+```yaml
+groups:
+  - name: vajradb
+    rules:
+      - alert: VajraDBStaleTags
+        expr: vajradb_stale_tags > 0
+        for: 5m
+        annotations:
+          summary: "{{ $value }} tags stopped updating: GET /tags?stale=true lists them"
+```
