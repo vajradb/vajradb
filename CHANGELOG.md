@@ -2,6 +2,18 @@
 
 What changed in each release of VajraDB, newest first. Releases are downloaded from [Releases](https://github.com/vajradb/vajradb/releases); the [user guide](https://vajradb.github.io/docs/) describes the current one.
 
+## 0.4.1 - 2026-12-12
+
+VajraDB 0.4.1 adds `--version` to every program. Nothing else changes, and upgrading from 0.4.0 needs no steps: install the new programs or images in place of the old ones.
+
+### New
+
+- **`--version`** (or `-V`) on `vajradb-server`, `vajradb-mqtt`, `vajradb-opcua`, `vajradb-modbus` and `vajradb-cli` prints the program's name and version, such as `vajradb-server 0.4.1`; `vajradb-cli version` too.
+
+### Install
+
+See [Install](https://vajradb.github.io/docs/user/install/). Container images: `ghcr.io/vajradb/vajradb:0.4.1`, `vajradb-mqtt`, `vajradb-opcua` and `vajradb-modbus`.
+
 ## 0.4.0 - 2026-12-12
 
 VajraDB 0.4.0 is the first release published as binaries and container images only. It is free to use under the [PolyForm Internal Use License 1.0.0](https://github.com/vajradb/vajradb/blob/main/LICENSE.md) with [additional permissions](https://github.com/vajradb/vajradb/blob/main/PERMISSIONS.md): in your own operations, production included, for personal use, learning or evaluation, or as a contractor for someone who does. Selling it, redistributing it or offering it to others as a service is not allowed. Each archive and image carries these terms, the [notices](https://github.com/vajradb/vajradb/blob/main/NOTICE.md) and the licences of the open-source components it contains.
