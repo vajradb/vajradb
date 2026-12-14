@@ -46,6 +46,7 @@ vajradb-opcua --endpoint opc.tcp://plc1:4840/ --nodes nodes.tsv --buffer /var/li
 | `--security-mode` | `None` | `None`, `Sign` (messages signed) or `SignAndEncrypt` (signed and encrypted) |
 | `--security-policy` | `Basic256Sha256` with `Sign` or `SignAndEncrypt` | `Basic256Sha256`, `Aes128_Sha256_RsaOaep` or `Aes256_Sha256_RsaPss`; the older, deprecated policies are not offered |
 | `--pki` | `pki` in the buffer directory | The connector's certificate folders (below) |
+| `--server-cert` | | Trust the OPC UA server's certificate in this file (DER or PEM), with `Sign` or `SignAndEncrypt` (below) |
 | `--user` | | Log in with this user name |
 | `--password-file` | the `VAJRADB_OPCUA_PASSWORD` variable | File holding `--user`'s password; a password is never taken on the command line, where other users of the machine would see it |
 | `--user-cert`, `--user-key` | | Log in with this X.509 user certificate (DER or PEM) and its private key (PEM) instead of a user name |
@@ -67,7 +68,9 @@ With security other than None, or a login, the connector first asks the OPC UA s
 OPC UA server opc.tcp://plc1:4840/: its certificate is not trusted. It is in /var/lib/vajradb-opcua/pki/rejected/PLC1 [3f2a...].der: check it is the server's (thumbprint 3f2a...), then move it to /var/lib/vajradb-opcua/pki/trusted to trust it
 ```
 
-Compare the thumbprint with the one the OPC UA server shows for its own certificate, move the file to `trusted/` (keeping its name), and start the connector again. The certificate must also name the host in `--endpoint` and be within its validity dates. The connector reads the server's certificate when it starts: if the server changes its certificate while the connector runs, reconnecting fails and is logged until the connector is restarted, which then refuses the new certificate as above until it is trusted.
+Compare the thumbprint with the one the OPC UA server shows for its own certificate, move the file to `trusted/` (keeping its name), and start the connector again. The certificate must also name the host in `--endpoint` and be within its validity dates. If the server changes its certificate while the connector runs, the connector sees it when reconnecting fails: a new certificate already in `trusted/` is taken at once, with a new session (`it presents a new certificate, which is trusted; connecting with it`), and an untrusted one stops the connector with the same error as at start, the certificate saved in `rejected/`, until it is trusted.
+
+**Trusting the server from a file.** Where certificates are provisioned ahead, by configuration management or in a container, give the server's certificate with `--server-cert FILE` instead: the connector checks it is the certificate the server presents, puts it in `trusted/`, and connects with no refused first run. If the server presents another certificate, the connector stops, naming both: `it presents a certificate with thumbprint 9c41..., not the one in --server-cert /etc/vajradb/plc1.der (thumbprint 3f2a...)`.
 
 **Trusting the connector.** Most OPC UA servers likewise refuse a client certificate they do not know: the first session fails and the connector stops (`session refused (BadCertificateUntrusted); if it does not trust the connector's certificate .../pki/own/cert.der, trust it on the server`), and the server puts the connector's certificate in its own rejected list. Trust it there (in the server's configuration tool, or by moving it to the server's trusted certificates), then start the connector again.
 
@@ -184,7 +187,7 @@ Every minute (`--health-ms`), the connector writes its own state as readings of 
 
 | Tag under `_vajradb/connector/NAME/` | |
 |---|---|
-| `endpoint/connected` | 1 while connected to the OPC UA server; else 0, Bad with the status code the client stack gave for the lost or failed connection (`BadNotConnected`, `0x808A0000`, before the first connection) |
+| `endpoint/connected` | 1 while connected to the OPC UA server; else 0, Bad with the status code the client stack gave for the lost or failed connection (`BadNotConnected`, `0x808A0000`, before the first connection, also while a connector with security waits for the server to answer) |
 | `readings/received` | Readings received and put in the buffer, since the connector started |
 | `readings/sent` | Readings the server has taken, the health readings among them, since the connector started |
 | `readings/dropped` | Readings dropped because the buffer was full, since the connector started |
