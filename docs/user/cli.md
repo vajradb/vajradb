@@ -37,7 +37,7 @@ Parquet written by other tools (pyarrow, pandas, Polars, DuckDB, Spark) imports 
 | Option | Default | |
 |---|---|---|
 | `--tag` | the file's name without its extension | The tag; only with a single file |
-| `--codec` | | `swinging_door`, `pla`, `deadband` or `lossless`: define the tag (or change its settings) before importing. Without it the tag must already exist |
+| `--codec` | | `swinging_door`, `pla`, `deadband` or `lossless`: define the tag (or change its settings) before importing; through a server, 1,000 tags per `PUT /tags` request. Without it the tag must already exist |
 | `--dev` | 0 | The error bound |
 | `--step` | the largest power of ten no bigger than `dev / 4` | The grid step (see [Tags and compression](tags.md)) |
 | `--max-gap` | 0 (none) | The maximum time between stored points, in the file's time unit (see [Tags and compression](tags.md)) |
@@ -103,6 +103,7 @@ A Bad value is empty, so training data never takes a Bad reading's stored 0 for 
 ```sh
 vajradb-cli metadata metadata.tsv
 vajradb-cli metadata --dir ./data metadata.tsv
+vajradb-cli metadata --dry-run metadata.tsv
 ```
 
 Sets tags' [metadata](tags.md#names-paths-and-metadata) on a server, or with `--dir` in a stopped data directory, from a file, a line per tag: the tag, its description and its unit, separated by tabs, then optionally a label per column, `key=value`. Blank lines and lines starting with `#` are skipped. An empty field, and no labels, leave the tag's as they are; labels given replace its labels. [`vajradb-opcua browse --metadata`](opcua.md#browse-a-server-for-its-nodes) writes such a file.
@@ -116,6 +117,8 @@ plant/area1/TI-101		degC
 The whole file is checked first: a line without a tag, a tag listed twice, or a label without `=` stops it, naming the line, before anything is sent. Tags not in the server's catalog are skipped and named; the others are set through `PUT /tags`, 1,000 tags per request, so it needs an `admin` token (limited to tags, it may set only those).
 
 With `--dir`, it works on a stopped data directory instead, for setting one up before the server first starts (define the tags first, with `import --dir --codec`): the directory is locked as `import --dir` locks it, so it refuses while a server has it, and it must already exist. It sets the metadata as `PUT /tags` would, and skips and names the tags not in the catalog the same way. Before writing, it also checks every tag's new metadata as the catalog will (no control characters; see [Names, paths and metadata](tags.md#names-paths-and-metadata)), so a refused line writes nothing; through a server, a request the server refuses changes none of its 1,000 tags, but the requests before it are already applied.
+
+`--dry-run` makes every check the same way, through a server or with `--dir`, writes nothing, and prints what would change, as `settings --dry-run` does.
 
 ## compact
 
@@ -201,6 +204,7 @@ Each file is a tag, named after the file as `import` names it. Without files it 
 ```sh
 vajradb-cli settings suggested.jsonl
 vajradb-cli settings --dir ./data suggested.jsonl
+vajradb-cli settings --dry-run suggested.jsonl
 ```
 
 Sets tags' settings on a server, or with `--dir` in a stopped data directory, from a file of `PUT /tags` bodies, one per line, as `suggest --out` writes them: `tag`, `codec`, `dev`, `step` and optionally `max_gap` (in the server's or directory's time unit). Blank lines are skipped.
@@ -211,6 +215,19 @@ Sets tags' settings on a server, or with `--dir` in a stopped data directory, fr
 ```
 
 The whole file is checked first: a line that is not such a body (a metadata field too), an unknown codec, settings the catalog refuses (see [Tags and compression](tags.md)) or a tag listed twice stops it, naming the line, before anything is set. Each tag keeps its `max_gap` unless its line sets one; a tag not in the catalog is defined (with `max_gap` 0 unless set). Through a server it goes through `PUT /tags`, 1,000 tags per request, each applied whole or not at all, so it needs an `admin` token. With `--dir`, the directory is locked as `import --dir` locks it, so it refuses while a server has it, and it must already exist. Readings already stored keep their settings; new settings apply from the next seal.
+
+`--dry-run` makes every check the same way (through a server, [`PUT /tags?dry_run=true`](server.md#trying-a-change-first), so the token's tag prefix too), writes nothing, and prints what would change: `new`, `changed` or `unchanged` and the tag, then a line per field that would change, its old and new value as JSON (`null` when unset), and `dry run: nothing written` at the end:
+
+```text
+changed TI-101
+  dev: 0.5 -> 0.2
+new FI-7
+  codec: null -> "pla"
+  dev: null -> 2.0
+  max_gap: null -> 60000
+  step: null -> 0.1
+dry run: nothing written
+```
 
 ## token
 

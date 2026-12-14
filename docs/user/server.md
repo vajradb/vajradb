@@ -160,6 +160,22 @@ curl -X PUT localhost:8650/tags -H 'Content-Type: application/json' \
 
 A single object is answered as before. MCP's `define_tag` defines one tag at a time.
 
+### Trying a change first
+
+`PUT /tags?dry_run=true` checks the body exactly as `PUT /tags` does (the token's tag prefix, the codec, the bound, the metadata, every entry of an array, refused with the same status and message) but changes nothing, and answers `200` with what it would do: an array with an entry per entry of the body, in order, each with the `tag`, `change` (`new`, `changed` or `unchanged`) and `fields`, each field that would change with its `old` and `new` value as `GET /tags` gives them (`null` when unset, and every `old` of a new tag):
+
+```sh
+curl -X PUT 'localhost:8650/tags?dry_run=true' -H 'Content-Type: application/json' \
+  -d '[{"tag": "plant/area1/TI-101", "codec": "swinging_door", "dev": 0.2, "step": 0.1, "max_gap": 60000}, {"tag": "plant/area1/TI-102", "codec": "lossless"}]'
+```
+
+```json
+[{"tag": "plant/area1/TI-101", "change": "changed", "fields": {"dev": {"old": 0.5, "new": 0.2}}},
+ {"tag": "plant/area1/TI-102", "change": "new", "fields": {"codec": {"old": null, "new": "lossless"}, "dev": {"old": null, "new": 0.0}, "max_gap": {"old": null, "new": 0}, "step": {"old": null, "new": 0.0}}}]
+```
+
+An entry sees the ones before it, as when applied. Nothing is held between the dry run and the change: another change made in between is what the real request applies to. MCP's `define_tag` takes `dry_run` too, and [`vajradb-cli settings` and `metadata`](cli.md#settings) `--dry-run`.
+
 ### Finding tags
 
 `GET /tags?search=TEXT` finds the tags whose name, description, unit or labels (keys or values) contain `TEXT`, ignoring case; `path` keeps only the tags under a path. It answers as MCP's `find_tags` does: an object with the `tags` found, as `GET /tags` gives them, by name, and `truncated`, true if more than `limit` matched (default 100, at most 10000; narrow the text or the path). Any of `search`, `path` or `limit` makes this answer; `GET /tags` with none of them lists every tag, as above.
