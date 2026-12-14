@@ -1,6 +1,6 @@
 # The command-line tool
 
-`vajradb-cli` does admin and offline work: importing CSV series, exporting tags as plain files, loading tag metadata and settings from files, compacting a stopped data directory, deleting a tag in one or purging deleted tags' history from it, looking inside archive files, and measuring compression.
+`vajradb-cli` does admin and offline work: importing CSV series, exporting tags as plain files, loading tag metadata and settings from files, compacting a stopped data directory, renaming or deleting a tag in one, purging deleted tags' history from it, looking inside archive files, and measuring compression.
 
 ```sh
 vajradb-cli COMMAND [OPTIONS]
@@ -134,7 +134,15 @@ Folds the late readings of a stopped data directory into its archive (see [Data 
 vajradb-cli delete --dir data --tag plant/area1/TI-101
 ```
 
-Deletes a tag in a stopped data directory, exactly as [`DELETE /tags`](server.md#deleting-a-tag) does on a running server: it seals what the directory's snapshot holds, hides the tag's history in the archive, drops its current value, then removes it from the catalog. A server started on the directory afterwards answers as after a delete through the API, and defining the tag again starts it empty. A tag not in the catalog is an error naming it, and nothing changes. It takes the directory's lock, as `compact` does, and `--format vortex|parquet` picks the format of the file the seal writes.
+Deletes a tag in a stopped data directory, exactly as [`DELETE /tags`](server.md#deleting-a-tag) does on a running server: it seals what the directory's snapshot holds, sets the tag's history apart in the archive, drops its current value, then removes it from the catalog. A server started on the directory afterwards answers as after a delete through the API, and defining the tag again starts it empty. A tag not in the catalog is an error naming it, and nothing changes. It takes the directory's lock, as `compact` does, and `--format vortex|parquet` picks the format of the file the seal writes.
+
+## rename
+
+```sh
+vajradb-cli rename --dir data --tag plant/area1/TI-101 --to plant/area2/TI-101
+```
+
+Renames a tag in a stopped data directory, exactly as [`POST /tags/rename`](server.md#renaming-a-tag) does on a running server: its history, current value, settings and metadata follow it to the new name, and no reading is rewritten. A tag not in the catalog, or a new name that is not valid or is already a tag, is an error naming it, and nothing changes. It takes the directory's lock, as `compact` does.
 
 ## purge
 

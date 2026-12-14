@@ -62,7 +62,7 @@ On a loopback address (`127.0.0.1`, the default, or `[::1]`), the server answers
 |---|---|
 | `read` | Query: `GET /tags`, `/browse`, `/server`, `/metrics`, `/snapshot`, `/recorded`, `/interpolated`, `/plot`, `/time-weighted`, `/stats`, `/wide`, [`/subscribe`](#subscribing-to-new-readings), [SQL](sql.md) and [MCP](mcp.md) (`/mcp`) |
 | `write` | What `read` may, and write readings (all tags, or [those starting with a prefix](#1-make-tokens)): `POST /points` and MCP's `write_readings`. For connectors and importers |
-| `admin` | What `write` may, and change and delete tags (their metadata too): `PUT /tags`, `DELETE /tags`, `POST /purge` and MCP's `define_tag`, `delete_tag` and `purge` |
+| `admin` | What `write` may, and change and delete tags (their metadata too): `PUT /tags`, `DELETE /tags`, `POST /tags/rename`, `POST /purge` and MCP's `define_tag`, `rename_tag`, `delete_tag` and `purge` |
 
 A request without a token, or with one the server does not know, gets `401 Unauthorized`; a known token whose role is too low gets `403 Forbidden`. Only the [web page](web.md)'s own files (`/` and `/ui/`) are served without a token: they hold no data, and the page asks for a token to read any.
 
@@ -212,7 +212,15 @@ curl 'localhost:8650/browse?path=plant%2Farea1'
 curl -X DELETE 'localhost:8650/tags?tag=plant%2Farea1%2FTI-101'
 ```
 
-answers `204 No Content` once the deletion is on disk, or `404` if there is no such tag. The tag leaves the catalog, and at once every query, `/snapshot`, the [SQL](sql.md) tables and MCP stop answering for it; readings for it are refused, as for any unknown tag, so stop the connectors feeding it first. Its readings not yet sealed and its current value are dropped (the server seals every tag to do this). Its history stays in the archive files, unreachable: nothing is rewritten, so deleting frees no disk space until the history is [purged](#purging-deleted-tags), and the server offers no undelete. Putting the tag again starts it empty: queries answer only the readings written after, whatever their times. A deletion survives a restart or a crash right after it; a crash part way leaves the tag either as it was or deleted and defined again, empty, so if a delete fails, send it again. A stopped data directory is deleted from with [`vajradb-cli delete --dir`](cli.md#delete), the same way. See also [Data on disk](data-on-disk.md#deleted-tags).
+answers `204 No Content` once the deletion is on disk, or `404` if there is no such tag. The tag leaves the catalog, and at once every query, `/snapshot`, the [SQL](sql.md) tables and MCP stop answering for it; readings for it are refused, as for any unknown tag, so stop the connectors feeding it first. Its readings not yet sealed and its current value are dropped (the server seals every tag to do this). Its history stays in the archive files, unreachable: nothing is rewritten, so deleting frees no disk space until the history is [purged](#purging-deleted-tags), and the server offers no undelete. Putting the tag again starts it empty: queries answer only the readings written after, whatever their times. A deletion survives a restart or a crash right after it; a crash part way leaves the tag either as it was or deleted, so if a delete fails, send it again. A stopped data directory is deleted from with [`vajradb-cli delete --dir`](cli.md#delete), the same way. See also [Data on disk](data-on-disk.md#deleted-tags).
+
+### Renaming a tag
+
+```sh
+curl -X POST 'localhost:8650/tags/rename?tag=plant%2Farea1%2FTI-101&to=plant%2Farea2%2FTI-101'
+```
+
+answers `204 No Content` once the rename is on disk: the tag's history, current value, settings and metadata are under the new name at once, in every query, `/snapshot`, the [SQL](sql.md) tables and MCP, and the old name is gone, as for a tag never defined: readings for it are refused, so point the connectors feeding it at the new name. It answers `404` if there is no such tag, `409` if the new name is already a tag, and `400` for a name that is not valid; nothing changes then. Renaming is quick whatever the tag's history, as no reading is moved or rewritten. A rename survives a restart or a crash right after it. A stopped data directory's tags are renamed with [`vajradb-cli rename --dir`](cli.md#rename). A [token limited to tags](#1-make-tokens) may rename only from and to names under its prefix.
 
 ### Purging deleted tags
 
