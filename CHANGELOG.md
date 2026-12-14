@@ -2,6 +2,26 @@
 
 What changed in each release of VajraDB, newest first. Releases are downloaded from [Releases](https://github.com/vajradb/vajradb/releases); the [user guide](https://vajradb.github.io/docs/) describes the current one.
 
+## 0.5.0 - 2026-12-13
+
+VajraDB 0.5.0 keeps writes flowing while the server seals, lets you try a tag change before applying it, and makes secure OPC UA connections easier to provision and keep running. Upgrading from 0.4.x needs no steps: install the new programs or images in place of the old ones; data directories, options and the HTTP API are unchanged.
+
+### New
+
+- **Try a tag change first.** `PUT /tags?dry_run=true`, the MCP tool `define_tag` with `dry_run`, and `vajradb-cli settings` and `metadata` with `--dry-run` make every check a real change makes and answer, per tag, whether it is new, changed or unchanged, with each field's old and new value. Nothing is written. See [Running the server](https://vajradb.github.io/docs/user/server/), "Trying a change first".
+- **Trust an OPC UA server's certificate from a file.** `vajradb-opcua --server-cert FILE` (DER or PEM), with `Sign` or `SignAndEncrypt`, trusts that certificate once the server presents it, so a provisioned connector connects on its first run. A server presenting a different certificate is refused, naming both thumbprints. See [OPC UA](https://vajradb.github.io/docs/user/opcua/), "Trusting the server".
+
+### Improved
+
+- **Writes and queries no longer wait for a seal.** The server holds them up only briefly as a seal starts and ends, not while it compresses readings and writes files: under a tenth of a second at 100,000 tags, and about half a second at a million tags, where writes used to wait several seconds.
+- **A secure OPC UA connector follows a server whose certificate changes.** If the new certificate is already trusted, the connector reconnects with it without a restart; if not, it stops with the same error it gives at start, the certificate in `rejected/` for you to review.
+- **A secure OPC UA connector reports while it waits for its server.** Its health tags are written from the start, so `endpoint/connected` reads 0 until the server answers.
+- **Faster imports of many new tags.** `vajradb-cli import --codec` through a server defines tags 1,000 per request instead of one at a time.
+
+### Install
+
+See [Install](https://vajradb.github.io/docs/user/install/). Container images: `ghcr.io/vajradb/vajradb:0.5.0`, `vajradb-mqtt`, `vajradb-opcua` and `vajradb-modbus`.
+
 ## 0.4.2 - 2026-12-13
 
 VajraDB 0.4.2 is a security update for the OPC UA connector. Upgrade `vajradb-opcua` if it connects with `--security-mode Sign` or `SignAndEncrypt`; nothing else changes, and upgrading from 0.4.0 or 0.4.1 needs no steps.
