@@ -12,7 +12,7 @@ data/
 
 One process at a time opens a data directory: the server while it runs, or `vajradb-cli` with `--dir` while the server is stopped. It holds a lock on the `lock` file, which the operating system releases when the process ends, however it ends; a second process exits with an error naming the directory. Deleting the `lock` file does not unlock it, and it never needs deleting.
 
-A data directory written by VajraDB 0.4 or later opens in every later release as it is, with no migration step. A directory written by 0.3 or earlier does not open in 0.4 or later: export it with `vajradb-cli export --dir` of the release that wrote it, then `vajradb-cli import --dir` the export into a new directory with the new release ([The command-line tool](cli.md)). Going back to an older release after a newer one has written to the directory is not supported, so back it up before upgrading if you might.
+A data directory written by VajraDB 0.6 or later opens in every later release as it is, with no migration step. A directory written by 0.5 or earlier does not open in 0.6 or later: export it with `vajradb-cli export --dir` of the release that wrote it, then `vajradb-cli import --dir` the export into a new directory with the new release ([The command-line tool](cli.md)). Going back to an older release after a newer one has written to the directory is not supported, so back it up before upgrading if you might.
 
 ## Other files in the directory
 
@@ -44,7 +44,7 @@ The server also tidies the archive on its own, between seals: late readings are 
 
 ## Deleted tags
 
-[Deleting a tag](server.md#deleting-a-tag) hides its history at once, but its readings stay on disk until a purge: [`POST /purge`](server.md#purging-deleted-tags) on a running server, or [`vajradb-cli purge --dir`](cli.md#purge) on a stopped directory, removes them for good. A purge runs in bounded steps, so the extra disk it needs stays small, and a purge stopped part way carries on when run again. Tools that read the archive files directly still see a deleted tag's readings until it is purged.
+[Deleting a tag](server.md#deleting-a-tag) hides its history at once (a tag defined again with the same name starts empty), but its readings stay on disk until a purge: [`POST /purge`](server.md#purging-deleted-tags) on a running server, or [`vajradb-cli purge --dir`](cli.md#purge) on a stopped directory, removes them for good. A purge runs in bounded steps, so the extra disk it needs stays small, and a purge stopped part way carries on when run again. Tools that read the archive files directly still see a deleted tag's readings until it is purged.
 
 ## Backups
 
@@ -56,9 +56,9 @@ The archive's files are in [Vortex](https://github.com/vortex-data/vortex) or [P
 
 | Column | Type | Content |
 |---|---|---|
-| `tag` | text | Tag name |
+| `id` | 32-bit unsigned integer | The tag's id: a number the server gives each tag when it is defined, never given to another tag |
 | `t` | 64-bit integer | Timestamp, in the directory's time unit |
 | `v` | 64-bit integer | The value, as a whole number decoded with the summary file beside it |
 | `q` | 32-bit unsigned integer | [Quality code](quality.md) |
 
-To read your data with other tools, use [`vajradb-cli export`](cli.md#export): it writes every tag, or the ones named, as plain `(tag, t, value, quality)` Parquet or CSV, with values decoded exactly and late readings merged in, as the server reads them. The archive's file layout may change between releases, keeping old files readable; for anything long-lived, prefer the export command or the server's query API over reading the archive files directly.
+To read your data by tag name with other tools, use [`vajradb-cli export`](cli.md#export): it writes every tag, or the ones named, as plain `(tag, t, value, quality)` Parquet or CSV, with values decoded exactly and late readings merged in, as the server reads them. The archive's file layout may change between releases, keeping old files readable; for anything long-lived, prefer the export command or the server's query API over reading the archive files directly.

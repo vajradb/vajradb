@@ -25,7 +25,7 @@ vajradb-server --version
 
 To upgrade, stop the services, install the new programs the same way and start them again. Let a connector's buffer drain before upgrading the connector: the buffer is not promised to carry across versions.
 
-**What a version number promises.** Releases follow [Semantic Versioning](https://semver.org) for the programs' options, the HTTP API, the SQL tables and table functions, and the data directory. While the version is 0.x, a release that breaks any of these raises the minor version (0.3 to 0.4) and says so in its notes; a patch release (0.5.0 to 0.3.1) can always be installed over the last one. A data directory written by 0.4 or later opens in every later release, with no migration step; going back to an older release after an upgrade is not promised. The MCP tools' names and answers, log messages and the output of `vajradb-cli inspect`, `bench` and `suggest` are not promised yet.
+**What a version number promises.** Releases follow [Semantic Versioning](https://semver.org) for the programs' options, the HTTP API, the SQL tables and table functions, and the data directory. While the version is 0.x, a release that breaks any of these raises the minor version (0.3 to 0.4) and says so in its notes; a patch release (0.5.0 to 0.3.1) can always be installed over the last one. A data directory written by 0.6 or later opens in every later release, with no migration step (0.6 does not open one written by 0.5 or earlier: export it and import it, see [Data on disk](data-on-disk.md)); going back to an older release after an upgrade is not promised. The MCP tools' names and answers, log messages and the output of `vajradb-cli inspect`, `bench` and `suggest` are not promised yet.
 
 ## As systemd services
 
