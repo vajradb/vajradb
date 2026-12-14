@@ -2,6 +2,22 @@
 
 What changed in each release of VajraDB, newest first. Releases are downloaded from [Releases](https://github.com/vajradb/vajradb/releases); the [user guide](https://vajradb.github.io/docs/) describes the current one.
 
+## 0.4.2 - 2026-12-13
+
+VajraDB 0.4.2 is a security update for the OPC UA connector. Upgrade `vajradb-opcua` if it connects with `--security-mode Sign` or `SignAndEncrypt`; nothing else changes, and upgrading from 0.4.0 or 0.4.1 needs no steps.
+
+### Security
+
+- **OPC UA encrypted sessions.** The RSA implementation `vajradb-opcua` used for signed and encrypted sessions was open to a timing attack that could, over many sessions, reveal the connector's private key (RUSTSEC-2023-0071, the Marvin attack). 0.4.2 uses a fixed implementation. A connector using security None (the default) was not affected. If a connector ran with Sign or SignAndEncrypt where an attacker could observe its sessions, consider replacing its certificate: delete `own/cert.der` and `private/private.pem` under its `--pki` folder, start 0.4.2 to make new ones, and trust the new certificate on the OPC UA server.
+
+### Improved
+
+- **OPC UA connections.** The OPC UA library update brings its own fixes: the server's certificate is checked before a user's password is encrypted for it, readings lost when a connection drops are sent again once it returns, and reconnecting is more reliable.
+
+### Install
+
+See [Install](https://vajradb.github.io/docs/user/install/). Container images: `ghcr.io/vajradb/vajradb:0.4.2`, `vajradb-mqtt`, `vajradb-opcua` and `vajradb-modbus`.
+
 ## 0.4.1 - 2026-12-12
 
 VajraDB 0.4.1 adds `--version` to every program. Nothing else changes, and upgrading from 0.4.0 needs no steps: install the new programs or images in place of the old ones.
