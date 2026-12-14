@@ -4,7 +4,7 @@
 
 The server serves a page for looking at the data in a browser: open the server's address, `http://127.0.0.1:8650/` by default. It browses and searches the tags, shows a tag's description, unit, labels, settings and current value, draws its trend over a time range, lists its recorded values, and downloads them as CSV. It only reads: it changes nothing on the server.
 
-It is built into `vajradb-server` and always on, at `/`, with its script and stylesheet under `/ui/`. It reads everything through the [HTTP API](server.md), the same requests any other client makes. Its code is open source, under the Apache License 2.0: [vajradb/vajradb-web](https://github.com/vajradb/vajradb-web).
+It is built into `vajradb-server` and always on, at `/`, with its script and stylesheet under `/ui/`. It reads everything through the [HTTP API](server.md), the same requests any other client makes. Its code is open source, under the Apache License 2.0: [vajradb/vajradb-web-ui](https://github.com/vajradb/vajradb-web-ui).
 
 ## Tokens
 
