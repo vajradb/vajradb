@@ -9,7 +9,7 @@ Each tag says how far a stored value may stray from what the sensor reported. Va
 
 ## Status
 
-VajraDB 0.4 is the current release: the historian server, MQTT, OPC UA and Modbus connectors and a command-line tool.
+VajraDB 0.6 is the current release: the historian server, MQTT, OPC UA and Modbus connectors and a command-line tool.
 
 | Part | State |
 |---|---|

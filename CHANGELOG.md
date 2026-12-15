@@ -2,6 +2,31 @@
 
 What changed in each release of VajraDB, newest first. Releases are downloaded from [Releases](https://github.com/vajradb/vajradb/releases); the [user guide](https://vajradb.github.io/docs/) describes the current one.
 
+## 0.6.0 - 2026-12-15
+
+VajraDB 0.6.0 runs a million tags on one server in about 2 GB of memory, a third of what 0.5 needed, opens in under a second, browses and searches millions of tags in milliseconds, and answers plots and statistics over a year quickly. It adds renaming a tag, a guide to sizing disk and memory, and a redesigned web page.
+
+**Upgrading from 0.5.x:** a data directory written by 0.5 or earlier does not open with 0.6; the server and `vajradb-cli` refuse it with a message. To keep its history, export it with the 0.5 `vajradb-cli export --dir`, then import the export into a new directory with the 0.6 `vajradb-cli import --dir`. Options and the HTTP API are otherwise unchanged. A directory written by 0.6 opens in every later release.
+
+### New
+
+- **Rename a tag.** `POST /tags/rename?tag=…&to=…` (role `admin`), the MCP tool `rename_tag` and `vajradb-cli rename --dir` give a tag a new name. Its history, current value, settings and metadata follow it at once, and no reading is rewritten. See [Running the server](https://vajradb.github.io/docs/user/server/), "Renaming a tag".
+- **A guide to sizing disk and memory.** Disk per tag per year from its update rate and bound, with worked examples; memory by number of tags; how to measure your own data with `suggest` and `bench`; and the metrics to watch. See [Sizing disk and memory](https://vajradb.github.io/docs/user/sizing/).
+- **`--index-cache MB`** sets how much memory the server keeps for finding recently queried tags' history (256 MB by default).
+
+### Improved
+
+- **Much less memory with many tags.** A million tags written and sealed every 10 minutes for a week held about 1.9 GB, at most 2.3 GB, where 0.5 needed about 6 GB and more as the archive grew. Memory now stays about level as readings are stored, and a server only answering queries holds about 0.2 KB per tag.
+- **Opens in under a second.** A week of a million tags opens in about 0.9 s and 82 MB.
+- **Browsing and search stay fast at any size.** `/browse`, `/tags?search=`, MCP's `browse` and `find_tags`, and the web page's search answer in milliseconds at ten million tags, where they took seconds, with the same answers. Defining many tags at once takes longer (about 10 s for a million new tags in batches) and the catalog file is about twice the size.
+- **Long plots and statistics answer faster.** Over months or a year, `/plot`, `/time-weighted` and `/stats` (and their SQL and MCP counterparts) read about as much as the intervals asked for need, rather than everything stored in the range: a time-weighted average over a year of a one-second tag in about 3 ms, from 30. `/stats` counts, minimum, maximum, range and percentage Good are unchanged; averages and the standard deviation can differ in the last digits, as the time-weighted average already could.
+- **A redesigned web page.** The tag's current value large with a quality badge and its age, labels as chips, settings under **Details**; the range as one row of buttons with **Custom**, the range's minimum, average, maximum and share Good; buttons to go back, copy the trend's link and download CSV; a taller trend with Bad stretches hatched; light and dark; **Ctrl K** to search; **Live** while new readings arrive. See [The web page](https://vajradb.github.io/docs/user/web/).
+- **`vajradb_snapshot_tags`** now counts the tags written since the server started, and `vajradb_archive_summary_memory_bytes` stays about level as readings are stored.
+
+### Install
+
+See [Install](https://vajradb.github.io/docs/user/install/). Container images: `ghcr.io/vajradb/vajradb:0.6.0`, `vajradb-mqtt`, `vajradb-opcua` and `vajradb-modbus`.
+
 ## 0.5.0 - 2026-12-13
 
 VajraDB 0.5.0 keeps writes flowing while the server seals, lets you try a tag change before applying it, and makes secure OPC UA connections easier to provision and keep running. Upgrading from 0.4.x needs no steps: install the new programs or images in place of the old ones; data directories, options and the HTTP API are unchanged.

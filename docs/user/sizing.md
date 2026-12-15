@@ -67,9 +67,9 @@ The server's memory grows with the number of tags and with the readings it has s
 | 100,000 | 160 MB |
 | 1,000,000 | 180 MB |
 
-Writing and sealing takes more: a million tags, each written once per seal and sealed every 10 minutes for a week, took about 1.8 GB, at most 2.3 GB.
+Writing and sealing takes more: a million tags, each written once per seal and sealed every 10 minutes for a week, took about 1.9 GB, at most 2.3 GB.
 
-Plan for about 2.5 KB per tag on a server that writes and seals, and 0.2 KB per tag for one that only answers queries, plus up to `--index-cache` (256 MB by default) as tags are queried. Memory stays about level as readings are stored: over that week, the million tags held steady at about 1.8 GB from the first day on.
+Plan for about 2.5 KB per tag on a server that writes and seals, and 0.2 KB per tag for one that only answers queries, plus up to `--index-cache` (256 MB by default) as tags are queried. Memory stays about level as readings are stored: over that week, the million tags held steady at about 1.9 GB from the first day on.
 
 Lossless tags also keep each reading not yet sealed in memory, about 20 to 40 bytes each: 10,000 lossless tags read every second, sealed every 600 s, hold about 120 to 240 MB of them. A tag stored to a bound keeps only the points its bound keeps.
 

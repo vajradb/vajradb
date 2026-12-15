@@ -40,7 +40,7 @@ The server seals every `--seal-every` seconds (600 by default; [Running the serv
 
 The default suits most sites. `/metrics` reports seals and their failures, and `GET /server` the last seal ([Monitoring](server.md#monitoring)).
 
-The server also tidies the archive on its own, between seals: late readings are folded into the files they belong to, and small files are combined into larger ones. Queries answer the same before and after, writes and queries go on while it runs, and a server stopped part way finishes or undoes it the next time it opens the directory. [`vajradb-cli compact --dir`](cli.md#compact) folds in late readings in a stopped directory on demand.
+The server also tidies the archive on its own, between seals: late readings are folded into the files they belong to, small files are combined into larger ones, and long stretches of history get coarser summaries, so a plot or statistics over months answer quickly. Queries answer the same before and after, writes and queries go on while it runs, and a server stopped part way finishes or undoes it the next time it opens the directory. [`vajradb-cli compact --dir`](cli.md#compact) folds in late readings in a stopped directory on demand.
 
 ## Deleted tags
 
