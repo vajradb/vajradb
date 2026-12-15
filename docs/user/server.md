@@ -435,7 +435,7 @@ vajradb_write_points_total{outcome="refused"} 3
 | `vajradb_archive_summary_memory_bytes` | An estimate of the memory the archive's summaries take; it grows with the readings stored |
 | `vajradb_tags` | Tags defined in the catalog |
 | `vajradb_stale_tags` | Tags with a [`stale_after`](tags.md#tags-that-stop-updating) not updated within it, or never. Counted at each scrape that finds the store free; a scrape during a seal gives the count of the scrape before |
-| `vajradb_snapshot_tags`, `vajradb_snapshot_unsealed_readings` | Tags with a current value, and readings written since the last seal (in the write-ahead log, waiting for a seal) |
+| `vajradb_snapshot_tags`, `vajradb_snapshot_unsealed_readings` | Tags written since the server started, and readings written since the last seal (in the write-ahead log, waiting for a seal) |
 | `vajradb_write_requests_total{outcome}`, `vajradb_write_points_total{outcome}` | Write requests (`POST /points` and MCP's `write_readings`) and their points, `accepted` or `refused` (invalid, not allowed for the token, or failed) |
 | `vajradb_wal_write_duration_seconds` | Histogram: time to append an accepted write to the write-ahead log and sync it to disk, which a write waits for |
 | `vajradb_seal_duration_seconds`, `vajradb_seal_failures_total`, `vajradb_seal_files_written_total`, `vajradb_seal_bytes_written_total`, `vajradb_last_seal_timestamp_seconds` | Seals: how long they took (a histogram, its `_count` the number of seals), failures, the archive files they wrote (merged files included) and their bytes, and when the last one since the start ended (Unix time, 0 before the first) |
