@@ -1,0 +1,93 @@
+# Sizing disk and memory
+
+How much disk and memory a server needs depends on how many tags it keeps, how often they change, and how tightly each is stored. This page gives figures to plan with, how to measure them on your own data, and what to watch once the server runs. The figures were measured with VajraDB 0.6 on one machine; treat them as a starting point, not a promise.
+
+## Disk
+
+A tag's disk per year is roughly
+
+```text
+readings per year × bytes per reading
+```
+
+where bytes per reading depends on the tag's [error bound](tags.md#the-error-bound) and on how noisy its values are: a tag stored to a bound keeps only the points it needs and stores them compactly, so a reading often costs a small fraction of a byte; a lossless tag keeps every reading exactly. A reading a second is 31.5 million readings a year.
+
+### Worked examples
+
+Twenty tags of each kind, a day of readings, stored in a data directory and measured on disk once the server had combined its files:
+
+| Tag | Readings | Stored | Bytes per reading | Disk per tag per day | Per year |
+|---|---|---|---|---|---|
+| A temperature read every second, two decimals, noise about 0.05 | 86,400 a day | `swinging_door`, `dev` 0.2 (as `suggest` proposes) | 0.08 | 7 KB | 2.5 MB |
+| The same tag | 86,400 a day | `lossless` | 0.64 | 56 KB | 20 MB |
+| A tank level read every minute, one decimal | 1,440 a day | `swinging_door`, `dev` 1 | under 0.6 | under 1 KB | under 0.3 MB |
+
+So 10,000 such one-second tags at that bound need about 25 GB a year, and losslessly about 200 GB.
+
+The most recent readings take more room until the server combines their files: right after a day of seals at the default interval, the same tags took about 2.2 times as much stored to a bound and 1.2 times as much lossless. Plan for the year's figure plus room for the last few days at about twice their size, and keep a margin besides: on a full volume the server can neither take readings nor seal them.
+
+### The write-ahead log
+
+Readings not yet sealed are kept in `snapshot/`, about 24 bytes each, and the log is emptied at each seal; while a seal runs, the next readings start a new log beside it. So the log needs about
+
+```text
+readings per second × --seal-every × 24 bytes × 2
+```
+
+10,000 tags read every second, sealed every 600 s (the default), need about 290 MB for it. A shorter `--seal-every` keeps it smaller.
+
+### Late readings
+
+A late reading, one not after its tag's current value (a backfill, or a connector catching up out of order; see [Sealing](data-on-disk.md#sealing)), is stored exactly, as a lossless tag's reading is, until the server folds it into the files it belongs to. A backfill of old data costs about what the same readings would cost lossless, for a while; once folded in, they cost what the tag's bound gives.
+
+### Measure your own data
+
+Export a stretch of a tag as CSV (`timestamp,value`, from your current system or with [`vajradb-cli export`](cli.md#export)) and run [`suggest`](cli.md#suggest) or [`bench`](cli.md#bench) on it:
+
+```sh
+vajradb-cli suggest TI-101.csv
+```
+
+```
+TI-101: 86400 readings, noise 0.0484: swinging_door dev 0.2 step 0.01
+       dev      step      door    B/pt       pla    B/pt  deadband    B/pt  parquet
+  lossless         -     86400   0.653                                        4.364
+    0.2000      0.01      3879   0.100       242   0.038      1649   0.059    0.208
+```
+
+`B/pt` is bytes per reading for that one series on its own: multiply it by the tag's readings per year. For a short or slow series, a day of a one-minute tag, the figure is high because it carries a file's fixed cost alone; in a data directory many tags share each file. Use at least a day of readings, and the bound you mean to use: a tighter bound or a noisier signal keeps more points.
+
+## Memory
+
+The server's memory grows with the number of tags and with the readings it has stored. Measured over HTTP with every tag written once per seal, then the directory opened and queried:
+
+| Tags | Opened, serving queries |
+|---|---|
+| 10,000 | 60 MB |
+| 100,000 | 160 MB |
+| 1,000,000 | 2.6 GB |
+
+Writing and sealing takes more: a million tags, each written once per seal and sealed every 10 minutes for a week, took about 6 GB, at most 6.5 GB.
+
+Plan for about 6 KB per tag on a server that writes and seals, and 3 KB per tag for one that only answers queries. Memory grows with the readings stored and levels off as the server combines its files: over that week, the million tags held steady at about 6 GB from the second day on.
+
+Lossless tags also keep each reading not yet sealed in memory, about 20 to 40 bytes each: 10,000 lossless tags read every second, sealed every 600 s, hold about 120 to 240 MB of them. A tag stored to a bound keeps only the points its bound keeps.
+
+These figures are the server process alone. Leave memory to spare for the operating system to cache recently read files: repeated queries over the same tags and ranges are then answered without reading the disk.
+
+Queries add little: a tag's history is read from disk as it is asked for. An HTTP answer is built in memory before it is sent, so on a small server ask for long ranges in pages (`limit`) or with `/plot` and `/stats`; SQL answers are streamed.
+
+## What to watch
+
+[`GET /metrics`](server.md#monitoring) reports what this page estimates, so you can check the plan against the running server:
+
+| Metric | Watch for |
+|---|---|
+| `vajradb_volume_free_bytes`, `vajradb_volume_size_bytes` | Free space on the data directory's volume: alert well before it runs out |
+| `vajradb_archive_bytes{kind}` | The archive's size, by kind of file: its growth per day, against the disk plan |
+| `vajradb_archive_summary_memory_bytes` | The memory the archive takes for the readings stored, which grows with them |
+| `process_resident_memory_bytes` | The server's memory in all |
+| `vajradb_snapshot_unsealed_readings` | Readings waiting for the next seal: the write-ahead log's size is about 24 bytes each |
+| `vajradb_tags` | Tags defined |
+
+`GET /server` gives the data directory's size and file counts too ([How the server runs](server.md#how-the-server-runs)).
