@@ -65,11 +65,11 @@ The server's memory grows with the number of tags and with the readings it has s
 |---|---|
 | 10,000 | 60 MB |
 | 100,000 | 160 MB |
-| 1,000,000 | 2.0 GB |
+| 1,000,000 | 180 MB |
 
-Writing and sealing takes more: a million tags, each written once per seal and sealed every 10 minutes for a week, took about 6 GB, at most 6.4 GB.
+Writing and sealing takes more: a million tags, each written once per seal and sealed every 10 minutes for a week, took about 1.8 GB, at most 2.3 GB.
 
-Plan for about 6 KB per tag on a server that writes and seals, and 2 KB per tag for one that only answers queries. Memory grows with the readings stored and levels off as the server combines its files: over that week, the million tags held steady at about 6 GB from the second day on.
+Plan for about 2.5 KB per tag on a server that writes and seals, and 0.2 KB per tag for one that only answers queries, plus up to `--index-cache` (256 MB by default) as tags are queried. Memory stays about level as readings are stored: over that week, the million tags held steady at about 1.8 GB from the first day on.
 
 Lossless tags also keep each reading not yet sealed in memory, about 20 to 40 bytes each: 10,000 lossless tags read every second, sealed every 600 s, hold about 120 to 240 MB of them. A tag stored to a bound keeps only the points its bound keeps.
 
@@ -85,7 +85,7 @@ Queries add little: a tag's history is read from disk as it is asked for. An HTT
 |---|---|
 | `vajradb_volume_free_bytes`, `vajradb_volume_size_bytes` | Free space on the data directory's volume: alert well before it runs out |
 | `vajradb_archive_bytes{kind}` | The archive's size, by kind of file: its growth per day, against the disk plan |
-| `vajradb_archive_summary_memory_bytes` | The memory the archive takes for the readings stored, which grows with them |
+| `vajradb_archive_summary_memory_bytes` | The memory the archive takes to find the readings stored, at most about `--index-cache` more than a few bytes per tag |
 | `process_resident_memory_bytes` | The server's memory in all |
 | `vajradb_snapshot_unsealed_readings` | Readings waiting for the next seal: the write-ahead log's size is about 24 bytes each |
 | `vajradb_tags` | Tags defined |

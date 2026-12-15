@@ -20,6 +20,7 @@ vajradb-server --dir data
 | `--flight` | none (off) | Address and port to serve [SQL over Arrow Flight SQL](sql.md) on, `127.0.0.1:8651` say |
 | `--threads` | one per CPU core | Worker threads answering requests (see [Threads](#threads)) |
 | `--max-ahead` | `600` | Seconds a reading may be ahead of the server's clock; a batch with one further ahead is refused (see [Writing readings](#writing-readings)). `0` takes any time |
+| `--index-cache` | `256` | Megabytes of memory kept for where recently queried tags' history is stored, so asking for them again reads less from disk. More helps a server whose dashboards read many tags; the history itself is never held in memory |
 
 It prints `listening on ADDRESS` once it is ready. Ctrl-C or SIGTERM stops it: it finishes the requests in flight, seals, and exits. If it is killed or the machine loses power instead, it replays its write-ahead log on the next start, so no acknowledged reading is lost.
 
@@ -432,7 +433,7 @@ vajradb_write_points_total{outcome="refused"} 3
 | `process_cpu_seconds_total`, `process_resident_memory_bytes`, `process_virtual_memory_bytes`, `process_threads`, `process_open_fds`, `process_max_fds`, `process_start_time_seconds` | The server process, with the standard names. Linux only for now: elsewhere they are left out |
 | `vajradb_volume_free_bytes`, `vajradb_volume_size_bytes` | The volume holding the data directory: bytes free for the server's user, and its size (Unix) |
 | `vajradb_archive_files{kind}`, `vajradb_archive_bytes{kind}` | Archive files and their bytes, by `kind`: `data`, `late` and `summary` (see [Data on disk](data-on-disk.md)) |
-| `vajradb_archive_summary_memory_bytes` | An estimate of the memory the archive's summaries take; it grows with the readings stored |
+| `vajradb_archive_summary_memory_bytes` | An estimate of the memory the archive's index takes: where the stored readings are, and the recently read tags' share of it, up to `--index-cache` |
 | `vajradb_tags` | Tags defined in the catalog |
 | `vajradb_stale_tags` | Tags with a [`stale_after`](tags.md#tags-that-stop-updating) not updated within it, or never. Counted at each scrape that finds the store free; a scrape during a seal gives the count of the scrape before |
 | `vajradb_snapshot_tags`, `vajradb_snapshot_unsealed_readings` | Tags written since the server started, and readings written since the last seal (in the write-ahead log, waiting for a seal) |
