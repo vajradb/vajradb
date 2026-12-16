@@ -42,6 +42,7 @@ Parquet written by other tools (pyarrow, pandas, Polars, DuckDB, Spark) imports 
 | `--step` | the largest power of ten no bigger than `dev / 4` | The grid step (see [Tags and compression](tags.md)) |
 | `--max-gap` | 0 (none) | The maximum time between stored points, in the file's time unit (see [Tags and compression](tags.md)) |
 | `--batch` | 10000 | Readings per request, and per batch read from a file |
+| `--parallel` | | Read each file once, every file at the same time (below) |
 | `--max-ahead` | 600 | Seconds a time may be ahead of this computer's clock: a file with a time further ahead is refused with its line, and nothing is written, as the server refuses such readings (see [Writing readings](server.md#writing-readings)). `0` turns the check off, for a deliberate import of future times; into a server, start it with `--max-ahead 0` too |
 | `--unit` | the unit an exported file names, else the server's or directory's | The unit of the file's times: `s`, `ms`, `us` or `ns`. Times (and `--max-gap`) are converted to the server's or existing directory's unit exactly; a time that would lose precision (`1500` us into milliseconds) or not fit in 64 bits (seconds past the year 2262 into nanoseconds) is refused with its file and line, never rounded, and nothing of that import is written. A new directory (`--dir`) is created in it, or without it in the unit the first exported file names, else in milliseconds (see [Time unit](server.md#time-unit)) |
 
@@ -57,6 +58,23 @@ With `--dir DIR` instead of a server, `import` writes the data directory itself,
 vajradb-cli import --dir data --codec lossless FQ-200.csv FQ-201.csv
 vajradb-server --dir data
 ```
+
+### Many files at once
+
+With `--parallel`, `import` reads each file once, as it comes, and all the files at the same time, each on a thread of its own, so a large history loads on every core and a CSV file may be a pipe from another program (standard input is `/dev/stdin`):
+
+```sh
+vajradb-cli settings --dir data settings.jsonl
+vajradb-cli import --dir data --parallel <(gen --part 0/2) <(gen --part 1/2)
+```
+
+- Each tag's readings must all be in one file, in increasing time. Into a directory, a tag found in a second file is refused.
+- The tags must be in the catalog already, so `--codec` is not taken: define them first with [`settings`](#settings), which also creates a new directory.
+- Each line is checked as it is read, not in a pass before, so a bad line, an unknown tag or a time too far ahead stops the import, naming its file and line, and the readings before it are kept, sealed into the directory or stored by the server. Fix the file and import the rest from after the last reading kept.
+- Into a directory, each file's readings not yet sealed into it are kept in a log in the temporary directory (`TMPDIR`, `/tmp` by default): up to about a million readings, about 25 MB, per file at a time. So the temporary directory needs about 25 MB free for each file given, 400 MB for 16 files. Each log is removed when its file is done.
+- **If the import is stopped part way**, killed or by a power cut, the directory holds every reading sealed before that, which is all of them but up to about a million a file, and opens as usual: a server serves it and an import can go on with it. The readings not yet sealed are lost, and their log stays in the temporary directory as a folder named `vajradb-import-…`, which can be deleted. Running the same import again works: the readings the directory already holds are stored a second time as [late readings](server.md#writing-readings), which read back the same (a lossless tag's exactly, a compressed tag's within its `dev`) but take more disk. To avoid that, delete the directory and load it again from the start (`settings`, then `import`), or start each file after the last reading its tags have in the directory (as `export --dir` shows it).
+- Through a server, each file's batches are sent as `POST /points` requests side by side.
+- It prints the readings written, and offline the tags, instead of a line per tag.
 
 ## export
 
@@ -222,7 +240,7 @@ Sets tags' settings on a server, or with `--dir` in a stopped data directory, fr
 {"tag":"FI-7","codec":"pla","dev":2,"step":0.1,"max_gap":60000}
 ```
 
-The whole file is checked first: a line that is not such a body (a metadata field too), an unknown codec, settings the catalog refuses (see [Tags and compression](tags.md)) or a tag listed twice stops it, naming the line, before anything is set. Each tag keeps its `max_gap` unless its line sets one; a tag not in the catalog is defined (with `max_gap` 0 unless set). Through a server it goes through `PUT /tags`, 1,000 tags per request, each applied whole or not at all, so it needs an `admin` token. With `--dir`, the directory is locked as `import --dir` locks it, so it refuses while a server has it, and it must already exist. Readings already stored keep their settings; new settings apply from the next seal.
+The whole file is checked first: a line that is not such a body (a metadata field too), an unknown codec, settings the catalog refuses (see [Tags and compression](tags.md)) or a tag listed twice stops it, naming the line, before anything is set. Each tag keeps its `max_gap` unless its line sets one; a tag not in the catalog is defined (with `max_gap` 0 unless set). Through a server it goes through `PUT /tags`, 1,000 tags per request, each applied whole or not at all, so it needs an `admin` token. With `--dir`, the directory is locked as `import --dir` locks it, so it refuses while a server has it; a directory that does not exist is created, in milliseconds (a `--dry-run` needs it to exist). Readings already stored keep their settings; new settings apply from the next seal.
 
 `--dry-run` makes every check the same way (through a server, [`PUT /tags?dry_run=true`](server.md#trying-a-change-first), so the token's tag prefix too), writes nothing, and prints what would change: `new`, `changed` or `unchanged` and the tag, then a line per field that would change, its old and new value as JSON (`null` when unset), and `dry run: nothing written` at the end:
 
