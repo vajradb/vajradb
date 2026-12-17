@@ -2,6 +2,20 @@
 
 What changed in each release of VajraDB, newest first. Releases are downloaded from [Releases](https://github.com/vajradb/vajradb/releases); the [user guide](https://vajradb.github.io/docs/) describes the current one.
 
+## 0.7.1 - 2026-12-16
+
+VajraDB 0.7.1 fixes the server's memory while many tags are written over HTTP.
+
+**Upgrading from 0.7.0:** install it over 0.7.0; nothing else changes. Options, the HTTP API and the data directory are as they were.
+
+### Fixed
+
+- **The server gives memory back after each seal.** Writing many tags over HTTP, the server kept the memory of every seal's peak and grew to several times what it used: about 22 GB for a million tags at a plant's typical rates. The same load now holds about 1.9 GB, and up to about 4.4 GB while a seal runs. See [Sizing disk and memory](https://vajradb.github.io/docs/user/sizing/).
+
+### Install
+
+See [Install](https://vajradb.github.io/docs/user/install/). Container images: `ghcr.io/vajradb/vajradb:0.7.1`, `vajradb-mqtt`, `vajradb-opcua` and `vajradb-modbus`.
+
 ## 0.7.0 - 2026-12-16
 
 VajraDB 0.7.0 loads a large history on every core, from files or straight from a program through a pipe, and keeps its data directory tidy with many tags writing often: far fewer files, and files and memory that grow with the readings stored rather than with how long the server has run.
