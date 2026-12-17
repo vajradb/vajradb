@@ -435,7 +435,7 @@ vajradb_write_points_total{outcome="refused"} 3
 | `vajradb_archive_files{kind}`, `vajradb_archive_bytes{kind}` | Archive files and their bytes, by `kind`: `data`, `late` and `summary` (see [Data on disk](data-on-disk.md)) |
 | `vajradb_archive_summary_memory_bytes` | An estimate of the memory the archive's index takes: where the stored readings are, and the recently read tags' share of it, up to `--index-cache` |
 | `vajradb_tags` | Tags defined in the catalog |
-| `vajradb_stale_tags` | Tags with a [`stale_after`](tags.md#tags-that-stop-updating) not updated within it, or never. Counted at each scrape that finds the store free; a scrape during a seal gives the count of the scrape before |
+| `vajradb_stale_tags` | Tags with a [`stale_after`](tags.md#tags-that-stop-updating) not updated within it, or never. Counted at each scrape |
 | `vajradb_snapshot_tags`, `vajradb_snapshot_unsealed_readings` | Tags written since the server started, and readings written since the last seal (in the write-ahead log, waiting for a seal) |
 | `vajradb_write_requests_total{outcome}`, `vajradb_write_points_total{outcome}` | Write requests (`POST /points` and MCP's `write_readings`) and their points, `accepted` or `refused` (invalid, not allowed for the token, or failed) |
 | `vajradb_wal_write_duration_seconds` | Histogram: time to append an accepted write to the write-ahead log and sync it to disk, which a write waits for |

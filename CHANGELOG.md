@@ -2,6 +2,24 @@
 
 What changed in each release of VajraDB, newest first. Releases are downloaded from [Releases](https://github.com/vajradb/vajradb/releases); the [user guide](https://vajradb.github.io/docs/) describes the current one.
 
+## 0.7.2 - 2026-12-17
+
+VajraDB 0.7.2 keeps writes flowing while the server is scraped for metrics, and uses less memory while it seals.
+
+**Upgrading from 0.7.x:** install it over 0.7.0 or 0.7.1; nothing else changes. Options, the HTTP API and the data directory are as they were.
+
+### Fixed
+
+- **Scraping `/metrics` no longer holds writes back.** Counting stale tags for `vajradb_stale_tags` made every write sent during a scrape wait, about 0.3 s at a million tags, so a server scraped every second stalled writes that long every second. `vajradb_stale_tags` is now counted at every scrape, during a seal too. `GET /tags?stale=true`, MCP's `find_tags` with `stale`, and SQL's `tags` and `snapshot` tables no longer hold writes back either. At a million tags, writes while a seal runs now wait at most about 0.3 s. See [Data on disk](https://vajradb.github.io/docs/user/data-on-disk/).
+
+### Improved
+
+- **Less memory while a seal runs.** A million tags written over HTTP peak at about 2.4 GB while a seal runs, from 3.0 GB, and seals take about a tenth less time. What is stored is unchanged. See [Sizing disk and memory](https://vajradb.github.io/docs/user/sizing/).
+
+### Install
+
+See [Install](https://vajradb.github.io/docs/user/install/). Container images: `ghcr.io/vajradb/vajradb:0.7.2`, `vajradb-mqtt`, `vajradb-opcua` and `vajradb-modbus`.
+
 ## 0.7.1 - 2026-12-16
 
 VajraDB 0.7.1 fixes the server's memory while many tags are written over HTTP.
