@@ -2,6 +2,26 @@
 
 What changed in each release of VajraDB, newest first. Releases are downloaded from [Releases](https://github.com/vajradb/vajradb/releases); the [user guide](https://vajradb.github.io/docs/) describes the current one.
 
+## 0.7.0 - 2026-12-16
+
+VajraDB 0.7.0 loads a large history on every core, from files or straight from a program through a pipe, and keeps its data directory tidy with many tags writing often: far fewer files, and files and memory that grow with the readings stored rather than with how long the server has run.
+
+**Upgrading from 0.6.x:** install it over 0.6; a data directory written by 0.6 opens as it is, with no migration step. Options and the HTTP API are unchanged.
+
+### New
+
+- **Import many files at once.** `vajradb-cli import --parallel` reads every file at the same time, each on a thread of its own, into a stopped data directory (`--dir`) or a server. A file may be a pipe, so readings can come straight from a program that generates or converts them. Into a directory on a 24-core machine it loads about 20 million readings a second, against about 2 million without `--parallel`. Each tag's readings must all be in one file, and the tags must be defined first. See [The command-line tool](https://vajradb.github.io/docs/user/cli/), "Many files at once".
+
+### Improved
+
+- **`vajradb-cli settings --dir` creates a new data directory** instead of refusing one that does not exist, so tags can be defined before an import. `--dry-run` still needs the directory to exist.
+- **Far fewer files with many readings.** A data directory written at high reading rates holds about a fourteenth of the files it did: 93 instead of 659 after a week at 100,000 tags writing 0.04 readings a tag a second, for about 36 MB more memory.
+- **Steady with millions of tags writing often.** With very many tags each writing often, the server could fall behind keeping its files in order, so files and memory kept growing for as long as it ran. It now keeps up at ten million tags. Directories written by 0.6 are tidied the same way as they are written to.
+
+### Install
+
+See [Install](https://vajradb.github.io/docs/user/install/). Container images: `ghcr.io/vajradb/vajradb:0.7.0`, `vajradb-mqtt`, `vajradb-opcua` and `vajradb-modbus`.
+
 ## 0.6.0 - 2026-12-15
 
 VajraDB 0.6.0 runs a million tags on one server in about 2 GB of memory, a third of what 0.5 needed, opens in under a second, browses and searches millions of tags in milliseconds, and answers plots and statistics over a year quickly. It adds renaming a tag, a guide to sizing disk and memory, and a redesigned web page.
