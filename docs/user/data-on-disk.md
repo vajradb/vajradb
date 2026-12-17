@@ -36,7 +36,7 @@ The server seals every `--seal-every` seconds (600 by default; [Running the serv
 
 - **Shorter** keeps the log, and the unsealed readings the server holds in memory, small, and a restart after a crash replays less of the log.
 - **Longer** writes fewer, larger files.
-- **Writes and queries go on while a seal runs**, waiting only briefly as it starts and as it ends: under 0.1 s each at 100,000 tags, and about a quarter of a second (at most about 0.3 s) at a million tags with a reading each.
+- **Writes and queries go on while a seal runs**, waiting only briefly as it starts and as it ends: under 0.1 s at 100,000 tags; at a million tags, over a week of the [public benchmark](https://github.com/vajradb/vajradb-benchmarks/blob/main/RESULTS.md), writes sent while a seal ran answered in 1 ms at the median, 0.23 s at the 99th percentile and at most 0.4 s.
 
 The default suits most sites. `/metrics` reports seals and their failures, and `GET /server` the last seal ([Monitoring](server.md#monitoring)).
 

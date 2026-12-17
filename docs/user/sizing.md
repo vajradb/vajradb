@@ -1,6 +1,6 @@
 # Sizing disk and memory
 
-How much disk and memory a server needs depends on how many tags it keeps, how often they change, and how tightly each is stored. This page gives figures to plan with, how to measure them on your own data, and what to watch once the server runs. The figures were measured with VajraDB 0.6 on one machine; treat them as a starting point, not a promise.
+How much disk and memory a server needs depends on how many tags it keeps, how often they change, and how tightly each is stored. This page gives figures to plan with, how to measure them on your own data, and what to watch once the server runs. The disk examples were measured with VajraDB 0.6 and the memory figures with the public benchmark on 0.7 ([vajradb-benchmarks](https://github.com/vajradb/vajradb-benchmarks), where its [results](https://github.com/vajradb/vajradb-benchmarks/blob/main/RESULTS.md) say how to repeat each run); treat them as a starting point, not a promise.
 
 ## Disk
 
@@ -59,17 +59,18 @@ TI-101: 86400 readings, noise 0.0484: swinging_door dev 0.2 step 0.01
 
 ## Memory
 
-The server's memory grows with the number of tags and with the readings it has stored. Measured over HTTP with every tag written once per seal, then the directory opened and queried:
+The server's memory grows with the number of tags and, more slowly, with the readings it has stored. Measured with the public benchmark: a plant's typical rates (a reading every 25 seconds a tag on average, with bursts) written over HTTP, a seal every 10 minutes of readings, then the directory opened and queried:
 
-| Tags | Opened, serving queries |
-|---|---|
-| 10,000 | 60 MB |
-| 100,000 | 160 MB |
-| 1,000,000 | 180 MB |
+| Tags | Writing and sealing, mean / peak | Opened | After queries |
+|---|---|---|---|
+| 10,000, 64 seals | 123 / 204 MB | 39 MB | 55 MB |
+| 100,000, 64 seals | 404 / 698 MB | 42 MB | 59 MB |
+| 1,000,000, 64 seals | 1.6 / 3.5 GB | 77 MB | 355 MB |
+| 1,000,000, a week | 2.2 / 4.5 GB | 163 MB | 324 MB |
 
-Writing and sealing takes more. A million tags written over HTTP at a plant's typical rates (a reading every 25 seconds a tag on average, with bursts), sealed every 10 minutes of readings, held about 1.2 to 1.9 GB, and about 1 GB more while a seal ran. A million tags each written once per seal, sealed every 10 minutes for a week, took about 1.9 GB, at most 2.3 GB.
+Over the week at a million tags, the server held 1.3 to 1.9 GB through the first half and 1.4 to 3.1 GB through the second, and its peaks came as seals ran.
 
-Plan for about 2.5 KB per tag on a server that writes and seals, with room for about 1 KB per tag more while a seal runs, and 0.2 KB per tag for one that only answers queries, plus up to `--index-cache` (256 MB by default) as tags are queried. Memory stays about level as readings are stored: over that week, the million tags held steady at about 1.9 GB from the first day on.
+Plan for about 2.5 KB per tag on a server that writes and seals, with room for up to 4.5 KB per tag at its peak, and 0.2 KB per tag for one that only answers queries, plus up to `--index-cache` (256 MB by default) as tags are queried.
 
 Lossless tags also keep each reading not yet sealed in memory, about 20 to 40 bytes each: 10,000 lossless tags read every second, sealed every 600 s, hold about 120 to 240 MB of them. A tag stored to a bound keeps only the points its bound keeps.
 
