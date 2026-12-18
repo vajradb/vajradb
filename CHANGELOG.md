@@ -2,6 +2,25 @@
 
 What changed in each release of VajraDB, newest first. Releases are downloaded from [Releases](https://github.com/vajradb/vajradb/releases); the [user guide](https://vajradb.github.io/docs/) describes the current one.
 
+## 0.7.3 - 2026-12-18
+
+VajraDB 0.7.3 keeps writes flowing while a seal runs and when a server first opens, and holds less memory over a long run.
+
+**Upgrading from 0.7.x:** install it over 0.7.0, 0.7.1 or 0.7.2; nothing else changes. Options, the HTTP API and the data directory are as they were.
+
+### Fixed
+
+- **Writes no longer wait while a seal starts and ends.** At a million tags, writes sent while a seal ran answered in up to about 0.3 s on 0.7.2. They now answer in a few milliseconds, under 0.05 s at most. See [Data on disk](https://vajradb.github.io/docs/user/data-on-disk/).
+- **Writes no longer wait while a server's first window of readings is written.** After the server opened, writes at a million tags took about a quarter of a second each for the first half minute. They now answer as fast as later writes.
+
+### Improved
+
+- **Less memory over a long run.** The server's memory climbs much less through a week of writing. A million tags at a plant's typical rates, written over HTTP for a week, averaged about 1.6 GB and peaked at about 3.7 GB, against 2.3 GB and 4.6 GB on 0.7.2 on the same machine. See [Sizing disk and memory](https://vajradb.github.io/docs/user/sizing/).
+
+### Install
+
+See [Install](https://vajradb.github.io/docs/user/install/). Container images: `ghcr.io/vajradb/vajradb:0.7.3`, `vajradb-mqtt`, `vajradb-opcua` and `vajradb-modbus`.
+
 ## 0.7.2 - 2026-12-17
 
 VajraDB 0.7.2 keeps writes flowing while the server is scraped for metrics, and uses less memory while it seals.
