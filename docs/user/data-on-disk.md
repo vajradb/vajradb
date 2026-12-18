@@ -36,7 +36,7 @@ The server seals every `--seal-every` seconds (600 by default; [Running the serv
 
 - **Shorter** keeps the log, and the unsealed readings the server holds in memory, small, and a restart after a crash replays less of the log.
 - **Longer** writes fewer, larger files.
-- **Writes and queries go on while a seal runs**, waiting only briefly as it starts and as it ends: at a million tags, writes sent while a seal ran answered in 1 ms at the median and in under 0.05 s at most.
+- **Writes and queries go on while a seal runs**, waiting only briefly as it starts and as it ends: at a million tags, writes sent while a seal ran answered in 1 ms at the median, in under 25 ms at the 99th percentile and in about 0.1 s at most.
 
 The default suits most sites. `/metrics` reports seals and their failures, and `GET /server` the last seal ([Monitoring](server.md#monitoring)).
 

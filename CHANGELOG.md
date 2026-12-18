@@ -10,7 +10,7 @@ VajraDB 0.7.3 keeps writes flowing while a seal runs and when a server first ope
 
 ### Fixed
 
-- **Writes no longer wait while a seal starts and ends.** At a million tags, writes sent while a seal ran answered in up to about 0.3 s on 0.7.2. They now answer in a few milliseconds, under 0.05 s at most. See [Data on disk](https://vajradb.github.io/docs/user/data-on-disk/).
+- **Writes no longer wait while a seal starts and ends.** At a million tags, writes sent while a seal ran answered in up to 0.4 to 0.7 s on 0.7.2. They now answer in under 25 ms at the 99th percentile, and in about 0.1 s at most. See [Data on disk](https://vajradb.github.io/docs/user/data-on-disk/).
 - **Writes no longer wait while a server's first window of readings is written.** After the server opened, writes at a million tags took about a quarter of a second each for the first half minute. They now answer as fast as later writes.
 
 ### Improved

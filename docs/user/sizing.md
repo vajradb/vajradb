@@ -63,12 +63,12 @@ The server's memory grows with the number of tags and, more slowly, with the rea
 
 | Tags | Writing and sealing, mean / peak | Opened | After queries |
 |---|---|---|---|
-| 10,000, 64 seals | 123 / 204 MB | 39 MB | 55 MB |
-| 100,000, 64 seals | 404 / 698 MB | 42 MB | 59 MB |
-| 1,000,000, 64 seals | 1.6 / 3.5 GB | 77 MB | 355 MB |
-| 1,000,000, a week | 2.2 / 4.5 GB | 163 MB | 324 MB |
+| 10,000, 64 seals | 70 / 146 MB | 39 MB | 47 MB |
+| 100,000, 64 seals | 165 / 433 MB | 42 MB | 50 MB |
+| 1,000,000, 64 seals | 1.2 / 2.4 GB | 71 MB | 83 MB |
+| 1,000,000, a week | 1.7 / 4.5 GB | 76 MB | 130 MB |
 
-Over the week at a million tags, the server held 1.3 to 1.9 GB through the first half and 1.4 to 3.1 GB through the second, and its peaks came as seals ran.
+Over the week at a million tags, the server held 0.7 to 1.0 GB through the first half and 0.4 to 2.0 GB through the second, and its peaks came as seals ran, highest in the last third.
 
 Plan for about 2.5 KB per tag on a server that writes and seals, with room for up to 4.5 KB per tag at its peak, and 0.2 KB per tag for one that only answers queries, plus up to `--index-cache` (256 MB by default) as tags are queried.
 
