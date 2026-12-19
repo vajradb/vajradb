@@ -2,6 +2,20 @@
 
 What changed in each release of VajraDB, newest first. Releases are downloaded from [Releases](https://github.com/vajradb/vajradb/releases); the [user guide](https://vajradb.github.io/docs/) describes the current one.
 
+## 0.7.5 - 2026-12-19
+
+VajraDB 0.7.5 fixes background maintenance that could run forever on a large data directory.
+
+**Upgrading from 0.7.x:** install it over 0.7.0 to 0.7.4; nothing else changes. Options, the HTTP API and the data directory are as they were.
+
+### Fixed
+
+- **Background maintenance always ends.** In a data directory that a week of writing a million tags had filled, the reorganising of stored files that follows writing could come back to where it started and repeat forever: `vajradb-cli import --dir` into that directory never returned, and a server would keep rewriting the same files after its seals, using a core and disk writes for nothing. It now always ends; the import into such a directory returns, and nothing is lost either way. Upgrading is enough: the first maintenance after it finishes what was left.
+
+### Install
+
+See [Install](https://vajradb.github.io/docs/user/install/). Container images: `ghcr.io/vajradb/vajradb:0.7.5`, `vajradb-mqtt`, `vajradb-opcua` and `vajradb-modbus`.
+
 ## 0.7.4 - 2026-12-18
 
 VajraDB 0.7.4 opens a data directory faster, answers queries over many tags faster, and keeps its memory peak lower late in a long run.
