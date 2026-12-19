@@ -2,6 +2,24 @@
 
 What changed in each release of VajraDB, newest first. Releases are downloaded from [Releases](https://github.com/vajradb/vajradb/releases); the [user guide](https://vajradb.github.io/docs/) describes the current one.
 
+## 0.7.6 - 2026-12-19
+
+VajraDB 0.7.6 stores tags with the `swinging_door` codec in less disk, and keeps a server's memory bounded when readings arrive faster than it seals them.
+
+**Upgrading from 0.7.x:** install it over 0.7.0 to 0.7.5; nothing else changes. Options, the HTTP API and the data directory are as they were.
+
+### Improved
+
+- **`swinging_door` tags take less disk.** The codec keeps fewer points for the same bound, most of all for history loaded with `vajradb-cli import --dir`, which kept nearly three times the points a server kept for the same readings. Every reading stays within its tag's bound, as before. Readings already stored are unchanged; new seals and imports keep fewer points.
+
+### Fixed
+
+- **A server sent readings far faster than it seals no longer runs out of memory.** Sealing held every reading since the last seal in memory, so a backfill of hundreds of millions of readings through the API within one seal interval could need more memory to seal than the machine had, and a stop could fail. The server now seals sooner once the readings not yet sealed pile up past what a seal can hold in a few GB, and if they keep coming faster than it can seal, writes are answered when the seal in progress ends, so the sender slows to the server's pace. See [Sealing](https://vajradb.github.io/docs/user/data-on-disk/#sealing).
+
+### Install
+
+See [Install](https://vajradb.github.io/docs/user/install/). Container images: `ghcr.io/vajradb/vajradb:0.7.6`, `vajradb-mqtt`, `vajradb-opcua` and `vajradb-modbus`.
+
 ## 0.7.5 - 2026-12-19
 
 VajraDB 0.7.5 fixes background maintenance that could run forever on a large data directory.

@@ -32,11 +32,12 @@ A reading reaches the disk twice. When it arrives, it is written to the log in `
 
 Queries do not wait for a seal: they read the archive and the readings not yet sealed together, so a reading is in every answer as soon as its write is acknowledged.
 
-The server seals every `--seal-every` seconds (600 by default; [Running the server](server.md)), when it stops (Ctrl-C or SIGTERM), and before a deletion or a purge. `vajradb-cli import --dir`, `compact`, `delete` and `purge` seal a stopped directory too. Choosing the interval:
+The server seals every `--seal-every` seconds (600 by default; [Running the server](server.md)), when it stops (Ctrl-C or SIGTERM), and before a deletion or a purge. It also seals sooner when the readings not yet sealed pile up past what a seal can hold in a few GB of memory, as in a backfill through the API or with very many tags read every second: a seal's memory grows with the readings it stores, so this keeps it bounded however fast they come. `vajradb-cli import --dir`, `compact`, `delete` and `purge` seal a stopped directory too. Choosing the interval:
 
 - **Shorter** keeps the log, and the unsealed readings the server holds in memory, small, and a restart after a crash replays less of the log.
 - **Longer** writes fewer, larger files.
 - **Writes and queries go on while a seal runs**, waiting only briefly as it starts and as it ends: at a million tags, writes sent while a seal ran answered in 1 ms at the median, in under 25 ms at the 99th percentile and in about 0.1 s at most.
+- **Readings sent faster than the server can seal them slow the writes down**: once twice what starts an early seal is waiting, each write is answered only when the seal running ends, so the sender is held back to the pace the server stores at instead of the server's memory growing.
 
 The default suits most sites. `/metrics` reports seals and their failures, and `GET /server` the last seal ([Monitoring](server.md#monitoring)).
 

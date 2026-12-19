@@ -34,7 +34,7 @@ Readings not yet sealed are kept in `snapshot/`, about 24 bytes each, and the lo
 readings per second × --seal-every × 24 bytes × 2
 ```
 
-10,000 tags read every second, sealed every 600 s (the default), need about 290 MB for it. A shorter `--seal-every` keeps it smaller.
+10,000 tags read every second, sealed every 600 s (the default), need about 290 MB for it. A shorter `--seal-every` keeps it smaller. When the readings not yet sealed pile up past what a seal can hold in a few GB, as in a backfill or with very many tags read every second, the server seals sooner ([Sealing](data-on-disk.md#sealing)), which bounds the log and the memory a seal needs.
 
 ### Late readings
 
