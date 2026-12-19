@@ -2,6 +2,25 @@
 
 What changed in each release of VajraDB, newest first. Releases are downloaded from [Releases](https://github.com/vajradb/vajradb/releases); the [user guide](https://vajradb.github.io/docs/) describes the current one.
 
+## 0.7.4 - 2026-12-18
+
+VajraDB 0.7.4 opens a data directory faster, answers queries over many tags faster, and keeps its memory peak lower late in a long run.
+
+**Upgrading from 0.7.x:** install it over 0.7.0 to 0.7.3; nothing else changes. Options, the HTTP API and the data directory are as they were.
+
+### Fixed
+
+- **Opening a data directory is fast again.** 0.7.3 took longer than 0.7.2 to open a large directory, and the first queries after it were slower. 0.7.4 opens faster than either.
+
+### Improved
+
+- **Queries over many tags are faster.** `/wide`, and `wide` through SQL and MCP and `vajradb-cli export --wide`, read their tags several at once, the first query after the server opens most of all.
+- **A lower memory peak late in a long run.** Through a week of writing, the server's highest memory is lower, most of all in the second half of the week, where it was set. See [Sizing disk and memory](https://vajradb.github.io/docs/user/sizing/).
+
+### Install
+
+See [Install](https://vajradb.github.io/docs/user/install/). Container images: `ghcr.io/vajradb/vajradb:0.7.4`, `vajradb-mqtt`, `vajradb-opcua` and `vajradb-modbus`.
+
 ## 0.7.3 - 2026-12-18
 
 VajraDB 0.7.3 keeps writes flowing while a seal runs and when a server first opens, and holds less memory over a long run.
