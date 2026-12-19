@@ -24,12 +24,12 @@ VajraDB 0.7.4 opens a data directory faster, answers queries over many tags fast
 
 ### Fixed
 
-- **Opening a data directory is fast again.** 0.7.3 took longer than 0.7.2 to open a large directory, and the first queries after it were slower. 0.7.4 opens faster than either.
+- **Opening a data directory is fast again.** 0.7.3 took longer than 0.7.2 to open a large directory, and the first queries after it were slower. 0.7.4 opens faster than either: the directory of a week of a million tags in 0.9 s, where 0.7.3 took 6.2 s.
 
 ### Improved
 
-- **Queries over many tags are faster.** `/wide`, and `wide` through SQL and MCP and `vajradb-cli export --wide`, read their tags several at once, the first query after the server opens most of all.
-- **A lower memory peak late in a long run.** Through a week of writing, the server's highest memory is lower, most of all in the second half of the week, where it was set. See [Sizing disk and memory](https://vajradb.github.io/docs/user/sizing/).
+- **Queries over many tags are faster.** `/wide`, and `wide` through SQL and MCP and `vajradb-cli export --wide`, read their tags several at once, the first query after the server opens most of all. A `/wide` of 100 tags over 64 seals of a million tags took 96 ms (x86_64) and 32 ms (ARM) on hosted runners, where 0.7.3 took 116 and 686 ms.
+- **A lower memory peak late in a long run.** Through a week of writing a million tags, the server's highest memory was 3.6 GB, where 0.7.3's was 4.5 GB, and its mean 1.5 GB against 1.7 GB. See [Sizing disk and memory](https://vajradb.github.io/docs/user/sizing/), and the [benchmark's results for 0.7.4](https://github.com/vajradb/vajradb-benchmarks/blob/main/results/0.7.4/README.md), which say how to repeat each run.
 
 ### Install
 
