@@ -14,17 +14,17 @@ where bytes per reading depends on the tag's [error bound](tags.md#the-error-bou
 
 ### Worked examples
 
-Twenty tags of each kind, a day of readings, stored in a data directory and measured on disk once the server had combined its files:
+Measured on disk: the one-second rows over a week of a thousand such tags, loaded both through a server and with `vajradb-cli import --dir`, each row the larger of the two (the [benchmark's results](https://github.com/vajradb/vajradb-benchmarks/blob/main/results/0.7.6/README.md#disk-per-tag-2026-12-19) give both, and how to repeat them):
 
 | Tag | Readings | Stored | Bytes per reading | Disk per tag per day | Per year |
 |---|---|---|---|---|---|
-| A temperature read every second, two decimals, noise about 0.05 | 86,400 a day | `swinging_door`, `dev` 0.2 (as `suggest` proposes) | 0.08 | 7 KB | 2.5 MB |
-| The same tag | 86,400 a day | `lossless` | 0.64 | 56 KB | 20 MB |
+| A temperature read every second, two decimals, noise about 0.05 | 86,400 a day | `swinging_door`, `dev` 0.2 (as `suggest` proposes) | 0.025 | 2.2 KB | 0.8 MB |
+| The same tag | 86,400 a day | `lossless` | 1.14 | 98 KB | 36 MB |
 | A tank level read every minute, one decimal | 1,440 a day | `swinging_door`, `dev` 1 | under 0.6 | under 1 KB | under 0.3 MB |
 
-So 10,000 such one-second tags at that bound need about 25 GB a year, and losslessly about 200 GB.
+So 10,000 such one-second tags at that bound need about 8 GB a year, and losslessly about 360 GB.
 
-The most recent readings take more room until the server combines their files: right after a day of seals at the default interval, the same tags took about 2.2 times as much stored to a bound and 1.2 times as much lossless. Plan for the year's figure plus room for the last few days at about twice their size, and keep a margin besides: on a full volume the server can neither take readings nor seal them.
+The most recent readings can take more room for a while after they are sealed, until the server has reorganised its stored files. Plan for the year's figure plus room for the last few days at about twice their size, and keep a margin besides: on a full volume the server can neither take readings nor seal them.
 
 ### The write-ahead log
 
