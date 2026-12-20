@@ -54,7 +54,7 @@ The catalog:
 
 | Method | Answer |
 |---|---|
-| `tags()` | Every tag: `tag`, `codec`, `dev`, `step`, `max_gap`, `description`, `unit`, `labels` (a map), `stale_after` |
+| `tags()` | Every tag: `tag`, `codec`, `dev`, `step`, `max_gap`, `description`, `unit`, `labels` (a map), `stale_after`, `retention` (the tag's own period, null when it takes the server's) |
 | `find_tags(search, path=None, limit=None)` | The tags whose name, description, unit or labels contain `search`, ignoring case, under `path`; at most `limit` (default 100), with a warning if more match. With `stale=True`, only [stale tags](server.md#finding-stale-tags) (or, with `stale_after=AGE`, those not updated within `AGE`), with `last`, their current value's time |
 | `browse(path=None)` | What is directly beneath `path`: a dict of `paths` (a table of `path` and the number of `tags` under it), `tags` (a table as `tags()` gives) and `truncated` |
 
@@ -84,7 +84,7 @@ db.write(df)  # a DataFrame with columns tag, t, v (and q)
 
 The readings go in requests of 10,000, each stored whole or refused whole, as [`POST /points`](server.md#writing-readings) stores a batch: if one is refused, the requests before it are stored. NaN and infinity cannot be sent.
 
-`define(tag, ...)` defines a tag or changes it (role `admin`), as [`PUT /tags`](server.md#tags) does: with `codec` (and `dev`, `step`, `max_gap` as it needs) its settings, and its metadata, `description`, `unit` (the engineering unit), `labels` (a dict) and `stale_after`; metadata left out stays as it is.
+`define(tag, ...)` defines a tag or changes it (role `admin`), as [`PUT /tags`](server.md#tags) does: with `codec` (and `dev`, `step`, `max_gap` as it needs) its settings, and its metadata, `description`, `unit` (the engineering unit), `labels` (a dict), `stale_after` and `retention` (how long its history is kept, see [Keeping history for a set time](server.md#keeping-history-for-a-set-time)); metadata left out stays as it is.
 
 ```python
 db.define("plant/area1/TI-101", codec="swinging_door", dev=0.5, step=0.1,

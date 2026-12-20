@@ -2,6 +2,28 @@
 
 What changed in each release of VajraDB, newest first. Releases are downloaded from [Releases](https://github.com/vajradb/vajradb/releases); the [user guide](https://vajradb.github.io/docs/) describes the current one.
 
+## 0.7.8 - 2026-12-20
+
+VajraDB 0.7.8 can keep history for a set time, and answers values at their step's decimals.
+
+**Upgrading from 0.7.x:** install it over 0.7.0 to 0.7.7; options, the HTTP API and the data directory are as they were. Once a tag has a retention period of its own, the data directory no longer opens in earlier releases.
+
+### Added
+
+- **Retention: keep history for a set time.** Set a period for the whole data directory (`PUT /retention`, or `vajradb-cli retention`) and, where a tag needs another, for that tag (`retention` in `PUT /tags`, MCP's `define_tag` and `vajradb-cli settings` files; 0 keeps everything). From the moment a reading is older than its period, by the server's clock, no query answers it, and the server frees its disk on its own while it runs; `vajradb-cli retention --dir` frees it at once in a stopped data directory. `GET /server` gives the directory's period, and `GET /tags` and SQL's `tags` table a tag's own. See [Keeping history for a set time](https://vajradb.github.io/docs/user/server/#keeping-history-for-a-set-time).
+
+### Fixed
+
+- **Values come back at their step's decimals.** A tag stored with a step of 0.01 answered 490.21 as `490.21000000000004` through the HTTP API, SQL, MCP, exports and the web page; it now answers 490.21, within the tag's bound as before. Readings already stored read back the same way.
+
+### Changed
+
+- The OPC UA connector is built on the published release of its OPC UA library; nothing changes in how it runs.
+
+### Install
+
+See [Install](https://vajradb.github.io/docs/user/install/). Container images: `ghcr.io/vajradb/vajradb:0.7.8`, `vajradb-mqtt`, `vajradb-opcua` and `vajradb-modbus`.
+
 ## 0.7.7 - 2026-12-19
 
 VajraDB 0.7.7 makes history loaded offline take less disk.
