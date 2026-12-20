@@ -21,7 +21,7 @@ The server speaks the [Model Context Protocol](https://modelcontextprotocol.io) 
 | `wide` | `tags` (1 to 100), `start`, `end`, `interval`, `limit` | As [`GET /wide`](server.md#wide-tables): a row per time of `t` and each tag's value and `.q` quality, at most `limit` rows and at most 10,000 values, and `next` |
 | `sql` | `query`, `limit` | The query's `rows` as objects, at most `limit`, and `truncated`, true if there were more |
 | `write_readings` (`write`) | `readings`: a list of `tag`, `t`, `v`, `q` (default 0, Good) | `written`, how many |
-| `define_tag` (`admin`) | `tag`, `codec`, `dev`, `step`, `max_gap`, `description`, `unit`, `labels`, `stale_after` (without `codec`: the metadata alone, of a tag that exists), optional `dry_run` | `defined`, the tag; with `dry_run` true, nothing changed and what would: `tag`, `change` (`new`, `changed` or `unchanged`) and `fields`, each field that would change with its `old` and `new` value |
+| `define_tag` (`admin`) | `tag`, `codec`, `dev`, `step`, `max_gap`, `description`, `unit`, `labels`, `stale_after`, `retention` (without `codec`: the metadata alone, of a tag that exists), optional `dry_run` | `defined`, the tag; with `dry_run` true, nothing changed and what would: `tag`, `change` (`new`, `changed` or `unchanged`) and `fields`, each field that would change with its `old` and `new` value |
 | `rename_tag` (`admin`) | `tag`, `to` | `renamed`, the old name, and `to`, the new one |
 | `delete_tag` (`admin`) | `tag` | `deleted`, the tag |
 | `purge` (`admin`) | | `tags`, the deleted tags purged; `files`, archive files removed; `bytes`, bytes freed |

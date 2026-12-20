@@ -176,6 +176,21 @@ purged 1 deletion (plant/area1/TI-101): 12 files removed, 48213990 bytes freed
 
 It seals first, and folds in late readings as [`compact`](#compact) does where deleted tags have them. Every other tag answers exactly as before, while it runs and after; if it is stopped part way (killed, or the power fails), the next open of the directory finishes or undoes the step it was in, and running it again carries on from there. A name deleted, purged and defined again starts empty. A directory with nothing deleted (such as one from 0.1) is left exactly as it is, and it prints `nothing to purge`. It takes the directory's lock, as `compact` does, and `--format vortex|parquet` picks the format of the files it writes. There is no undo: back up the directory first if you might want the data.
 
+## retention
+
+```sh
+vajradb-cli retention --dir data 31536000000
+vajradb-cli retention --server http://historian:8650 31536000000
+```
+
+Sets how long the data directory keeps its tags' history, a whole number in its time unit (0 keeps everything): every query then treats readings older than that, by the clock, as never recorded (see [Keeping history for a set time](server.md#keeping-history-for-a-set-time); a tag's own period is set with `PUT /tags`). With `--dir`, on a stopped directory, it then removes the expired readings from disk at once (without a period, it removes those already expired by the period set) and prints the period, the files removed and the bytes freed:
+
+```text
+retention 31536000000 ms: 12 files removed, 48213990 bytes freed
+```
+
+Answers stay the same while it runs and after; if it is stopped part way, the next open of the directory finishes or undoes the step it was in, and running it again carries on. A directory where nothing has expired is left as it is. It takes the directory's lock, as `compact` does, and `--format vortex|parquet` picks the format of the files it writes. Without `--dir`, it sets a running server's period (`PUT /retention`, role `admin`), and the server removes expired readings on its own.
+
 ## inspect
 
 Prints a Vortex or Parquet file's schema and size. For an archive file, it also prints its bytes per stored point and, per tag, its count, first and last reading, minimum and maximum. Its output is for people and may change between releases.

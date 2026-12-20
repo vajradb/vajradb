@@ -47,6 +47,10 @@ The server also tidies the archive on its own, between seals: late readings are 
 
 [Deleting a tag](server.md#deleting-a-tag) hides its history at once (a tag defined again with the same name starts empty), but its readings stay on disk until a purge: [`POST /purge`](server.md#purging-deleted-tags) on a running server, or [`vajradb-cli purge --dir`](cli.md#purge) on a stopped directory, removes them for good. A purge runs in bounded steps, so the extra disk it needs stays small, and a purge stopped part way carries on when run again. Tools that read the archive files directly still see a deleted tag's readings until it is purged.
 
+## Expired history
+
+With a [retention period](server.md#keeping-history-for-a-set-time), readings older than it are answered by no query from the moment they expire, and the server removes them from disk on its own, in the background; how soon is not promised. [`vajradb-cli retention --dir`](cli.md#retention) removes them at once from a stopped directory. Tools that read the archive files directly may still see expired readings until they are removed.
+
 ## Backups
 
 Copy the whole directory with the server stopped. Files in `archive/` are never modified once written, but the server replaces some of them as it tidies the archive, so a copy taken while it runs can miss readings.

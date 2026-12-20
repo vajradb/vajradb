@@ -140,7 +140,7 @@ curl localhost:8650/tags
 
 ### Metadata
 
-A tag's `description`, `unit` (its engineering unit), `labels` (see [Names, paths and metadata](tags.md#names-paths-and-metadata)) and `stale_after` (see [Tags that stop updating](tags.md#tags-that-stop-updating)) go in the same request, with the settings or alone. Without `codec`, the settings stay as they are (`dev`, `step` and `max_gap` are refused) and the tag must exist (`404` if not). Each metadata field left out stays as it is; one given replaces it, `""`, `{}` or a `stale_after` of 0 clearing it. So putting a tag's settings again keeps its metadata:
+A tag's `description`, `unit` (its engineering unit), `labels` (see [Names, paths and metadata](tags.md#names-paths-and-metadata)), `stale_after` (see [Tags that stop updating](tags.md#tags-that-stop-updating)) and `retention` (see [Keeping history for a set time](#keeping-history-for-a-set-time)) go in the same request, with the settings or alone. Without `codec`, the settings stay as they are (`dev`, `step` and `max_gap` are refused) and the tag must exist (`404` if not). Each metadata field left out stays as it is; one given replaces it, `""`, `{}` or a `stale_after` of 0 clearing it. So putting a tag's settings again keeps its metadata:
 
 ```sh
 curl -X PUT localhost:8650/tags -H 'Content-Type: application/json' \
@@ -233,6 +233,21 @@ curl -X POST localhost:8650/purge
 removes deleted tags' history from disk for good, to get the space back or to show the data is gone, while the server runs (role `admin`; a token [limited to tags](#1-make-tokens) is refused with `403`, since a purge applies every tag's deletions). It answers once it is done: `tags`, the deleted tags whose history is gone; `files`, the archive files removed; `bytes`, the bytes freed (those files less the ones written in their place). With nothing deleted it changes nothing and answers `{"tags":[],"files":0,"bytes":0}`. No query answer changes, since deleted tags are already gone from every answer.
 
 It works in bounded steps, rewriting up to 256 MiB of archive files at a time, so it needs about that much free disk. Writes and queries go on while it runs, waiting only briefly between steps. A tag deleted while a purge runs is purged too. If the server stops or crashes part way, the next start finishes or undoes the step it was in, every other tag answering as before; send the purge again to finish it. A stopped data directory is purged with [`vajradb-cli purge --dir`](cli.md#purge), the same way.
+
+### Keeping history for a set time
+
+```sh
+curl -X PUT localhost:8650/retention -H 'Content-Type: application/json' \
+  -d '{"retention": 31536000000}'
+curl -X PUT localhost:8650/tags -H 'Content-Type: application/json' \
+  -d '{"tag": "plant/area1/TI-101", "retention": 0}'
+```
+
+sets how long history is kept: `PUT /retention` for every tag of the data directory, `retention` in `PUT /tags` for one tag, overriding the directory's (both role `admin`; a token [limited to tags](#1-make-tokens) is refused `PUT /retention` with `403`). A period is a whole number in the directory's [time unit](#time-unit) (365 days in milliseconds above); 0 keeps everything, the default. A tag's `retention` of 0 keeps its history whatever the directory's period; `null` gives it the directory's period back; left out, it stays as it is. `GET /tags` shows a tag's `retention` when it has its own, and [`GET /server`](#how-the-server-runs) the directory's.
+
+A reading has expired once it is older than the period by the server's clock. From that moment, every query treats it as never recorded: `/recorded`, `/interpolated`, `/plot`, `/time-weighted`, `/stats`, `/wide`, `/snapshot`, [SQL](sql.md), MCP, [subscriptions](#subscribing-to-new-readings) catching up and exports do not answer it, and nothing is interpolated across the cut-off (before the first reading kept, a tag has no value, as before its first reading ever). A tag whose current value has expired has none: `/snapshot` answers `404` and it counts as [stale](#finding-stale-tags). A reading written with a time already expired is accepted and never answered.
+
+The server removes expired readings from disk on its own, in the background, while writes and queries go on; how soon the disk shrinks is not promised, and no answer changes when it happens. [`vajradb-cli retention --dir`](cli.md#retention) does it at once to a stopped data directory. Tools reading the archive files directly may see expired readings until they are removed. Treat expired readings as gone: lengthening or removing a period later may bring back some of those not yet removed, and not the others.
 
 ## Time unit
 
@@ -392,7 +407,7 @@ curl localhost:8650/server
 {"version": "0.7.7", "unit": "ms", "seal_every": 600, "format": "vortex",
  "max_ahead": 600, "flight": "127.0.0.1:8651", "tls": false, "tokens": false,
  "bytes": 18734120, "data_files": 42, "late_files": 3, "summary_files": 45,
- "last_seal": 1765190400000}
+ "last_seal": 1765190400000, "retention": 0}
 ```
 
 | Field | |
@@ -406,6 +421,7 @@ curl localhost:8650/server
 | `flight` | The address [Flight SQL](sql.md) listens on, `null` when it is off |
 | `tls`, `tokens` | Whether the server speaks HTTPS, and whether every request needs a token |
 | `bytes` | The data directory's size, every file in it counted |
+| `retention` | The data directory's [retention period](#keeping-history-for-a-set-time), in its time unit; `0` keeps everything |
 | `data_files`, `late_files`, `summary_files` | Archive files: one data file per seal, a late file per seal that had [late readings](#writing-readings) until a compaction folds them in, and a summary file beside each (see [Data on disk](data-on-disk.md)) |
 
 It never gives a path or a secret: not the data directory, nor the tokens file, certificate or key. The options change only on the command line, with a restart. Agents get the same answer from MCP's `server` tool.

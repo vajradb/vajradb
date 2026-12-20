@@ -68,5 +68,7 @@ A tag whose device or connector failed quietly keeps its last value: its trend l
 
 `stale_after` is metadata, like the description: it never changes how the tag is stored, and it is set the same way, with `PUT /tags` or MCP's `define_tag`, with the settings or alone. Set it a few times longer than the tag's update rate, so one late reading does not flag it.
 
+A tag can also say how long its history is kept, `retention`, set the same way; see [Keeping history for a set time](server.md#keeping-history-for-a-set-time).
+
 Stale tags are listed by `GET /tags?stale=true` and MCP's `find_tags` ([Finding stale tags](server.md#finding-stale-tags)), shown in the [SQL](sql.md) `tags` table (`last`, `stale`), and counted in `/metrics` (`vajradb_stale_tags`, [Monitoring](server.md#monitoring)). A tag without `stale_after` is checked only when a request gives an age of its own.
 
