@@ -14,7 +14,7 @@ Choose `dev` from what the reading is worth, not from what the sensor reports: a
 
 The data can suggest a bound too: [`vajradb-cli suggest`](cli.md#suggest) measures a series' noise and proposes `dev` at about three times its standard deviation, with the compression it would give ([`vajradb-cli settings`](cli.md#settings) loads its suggestions; an agent asks MCP's `suggest_bound`). A bound below the noise stores the noise; one well above it may hide real changes, so check the suggestion against the instrument's accuracy.
 
-A tag also has a **step**: stored values are rounded to multiples of it, which makes them much cheaper to store. By default it is the largest power of ten no bigger than `dev / 4` (for `dev` = 0.5, a step of 0.1). Setting it to the sensor's resolution is also a good choice.
+A tag also has a **step**: stored values are rounded to multiples of it, which makes them much cheaper to store. By default it is the largest power of ten no bigger than `dev / 4` (for `dev` = 0.5, a step of 0.1). Setting it to the sensor's resolution is also a good choice. Values come back written at the step's decimals: with a step of 0.01, 490.21, never 490.21000000000004.
 
 ## Maximum time between stored points
 
