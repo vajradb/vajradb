@@ -2,6 +2,20 @@
 
 What changed in each release of VajraDB, newest first. Releases are downloaded from [Releases](https://github.com/vajradb/vajradb/releases); the [user guide](https://vajradb.github.io/docs/) describes the current one.
 
+## 0.7.7 - 2026-12-19
+
+VajraDB 0.7.7 makes history loaded offline take less disk.
+
+**Upgrading from 0.7.x:** install it over 0.7.0 to 0.7.6; nothing else changes. Options, the HTTP API and the data directory are as they were.
+
+### Fixed
+
+- **History loaded with `vajradb-cli import --dir` takes less disk.** An offline import could return with its data left in many small pieces that were never put together, so the directory took more disk than a server's holding the same readings. The import now finishes that work before it returns, in about the same time. Every reading stays within its tag's bound, as before. A directory imported with an earlier release keeps its size; import it again to get the saving.
+
+### Install
+
+See [Install](https://vajradb.github.io/docs/user/install/). Container images: `ghcr.io/vajradb/vajradb:0.7.7`, `vajradb-mqtt`, `vajradb-opcua` and `vajradb-modbus`.
+
 ## 0.7.6 - 2026-12-19
 
 VajraDB 0.7.6 stores tags with the `swinging_door` codec in less disk, and keeps a server's memory bounded when readings arrive faster than it seals them.
