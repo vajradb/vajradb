@@ -297,7 +297,7 @@ List `tag` as a *String* column too. Infinity returns one table with a `tag` col
 A [Bad](quality.md) stretch should show as a gap in a trend, not as a line to 0.
 
 - **Over SQL** this needs nothing: `value` is null where the quality is Bad, and Grafana breaks the line at a null (*Connect null values: Never*, the default). A table shows the `quality` column; `WHERE value IS NULL` lists the Bad points.
-- **Over HTTP**, `/interpolated` gives `null` where the quality is Bad, and `/recorded`, `/plot` and `/snapshot` do too with `bad=null`; without it they give the Bad point as stored, with value 0.
+- **Over HTTP**, `/interpolated` gives `null` where the quality is Bad, and so do `/recorded`, `/plot` and `/snapshot` (with `bad=stored` they give the Bad point as stored, with value 0). The `bad=null` in the queries above is the default since 0.8, and keeps them working against an older server.
 
 In a table, a value mapping or a threshold on `quality` (2147483648 and up) colours Bad rows.
 

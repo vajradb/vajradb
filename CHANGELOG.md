@@ -2,6 +2,35 @@
 
 What changed in each release of VajraDB, newest first. Releases are downloaded from [Releases](https://github.com/vajradb/vajradb/releases); the [user guide](https://vajradb.github.io/docs/) describes the current one.
 
+## 0.8.0 - 2026-12-21
+
+VajraDB 0.8.0 stores state and string tags, collects each OPC UA node and Modbus tag on its own schedule, lets connectors create the tags they read and discover OPC UA nodes while running, and gives the web page a light, dark or system theme.
+
+**Upgrading from 0.7.x:** install it over any 0.7 release; the options and the data directory are as they were. Two things change:
+
+- **A Bad value is `null` over HTTP by default.** `/recorded`, `/plot` and `/snapshot` now give a Bad reading's value as `null`, as SQL, MCP and `/interpolated` already did. A client that wants the stored value adds `bad=stored`. Use this release's `vajradb-cli` to export through a 0.8 server.
+- **Once you define a state set or a state or string tag, 0.7 no longer opens the data directory.** A directory without them still opens in 0.7.
+
+Upgrade the server before the connectors: a 0.8 connector creating tags needs a 0.8 server.
+
+### Added
+
+- **State and string tags.** A state tag takes its values from a named state set (`PumpState`: `Stopped`, `Running`, `Tripped`), written as names or codes and answered as names; a string tag takes any text, such as a batch or recipe name. Both keep every reading exactly. `PUT /states` defines and grows state sets and `GET /states` lists them. Every HTTP and MCP query answers names; SQL gains `text(tag, value)`. `vajradb-cli` imports, exports and defines them, the MQTT and OPC UA connectors send text, and the web page draws them as coloured bands. See [Tags and compression](https://vajradb.github.io/docs/user/tags/).
+- **Collection settings per tag.** The OPC UA node list and the Modbus register map take named schedules, so a fast loop and a slow tank level come from one source at their own rates and offsets, and `enabled=false` keeps a line without collecting it. OPC UA lines also take a deadband and a scale and offset. Every existing file reads and collects as before.
+- **Connectors create the tags they read.** `--create-tags`, or `--create-rules FILE` choosing a codec and bound by tag pattern, on `vajradb-mqtt`, `vajradb-opcua` and `vajradb-modbus`, with at most `--create-per-hour` new tags an hour. A connector needs only a `write` token limited to its tag prefix, and a tag someone has already defined keeps its settings.
+- **OPC UA discovery while running.** `vajradb-opcua --discover RULES` runs the browse rules at start, at an interval and on SIGHUP, and collects the variables they choose alongside the node list.
+- **Creating tags without changing existing ones.** `POST /tags/create` takes the body of `PUT /tags` and defines only the tags not yet defined, for an `admin` token or a `write` token limited to a prefix; `vajradb-cli settings --create-only` uses it.
+- **A light, dark or system theme on the web page**, chosen in its header and kept in the browser.
+
+### Changed
+
+- **A Bad value is `null` over HTTP by default** (see Upgrading above).
+- **`vajradb-mqtt` sends a JSON string payload as text** instead of dropping it: a string tag stores it, and a numeric tag refuses it, counted as refused.
+
+### Install
+
+See [Install](https://vajradb.github.io/docs/user/install/). Container images: `ghcr.io/vajradb/vajradb:0.8.0`, `vajradb-mqtt`, `vajradb-opcua` and `vajradb-modbus`.
+
 ## 0.7.9 - 2026-12-20
 
 VajraDB 0.7.9 backs up a running server, restores and verifies backups, and serves a data directory read-only.

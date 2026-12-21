@@ -30,7 +30,7 @@ Times are in the data directory's [time unit](server.md) (`--unit`, milliseconds
 | `snapshot` | | Each tag's current value: `tag`, `t`, `value`, `quality` |
 
 - `t` is a timestamp in UTC, in the directory's unit; `quality`, `duration` and `max_gap` are 64-bit integers, `duration` and `max_gap` in the directory's unit; `value`, `average`, `integral`, `dev` and `step` are doubles. `quality` is the [quality code](quality.md).
-- **`value` is null where the quality is Bad**, so aggregates such as `avg(value)` and `count(value)` skip Bad values. Over HTTP, `recorded`, `plot` and `/snapshot` give a Bad stored point's value as stored (0) unless asked for `bad=null`; otherwise every value is the same as over HTTP, bit for bit, with the same error bound.
+- **`value` is null where the quality is Bad**, so aggregates such as `avg(value)` and `count(value)` skip Bad values. Over HTTP it is null too, unless asked for `bad=stored`; every value is the same as over HTTP, bit for bit, with the same error bound.
 - A [state or string tag](tags.md#states-and-text)'s `value` is its code, a whole number (null where Bad). `text(tag, value)` gives its name: the state's name or the string, null for a numeric tag. `time_weighted` and `stats` refuse such tags:
 
   ```sql
