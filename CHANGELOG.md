@@ -2,6 +2,24 @@
 
 What changed in each release of VajraDB, newest first. Releases are downloaded from [Releases](https://github.com/vajradb/vajradb/releases); the [user guide](https://vajradb.github.io/docs/) describes the current one.
 
+## 0.7.9 - 2026-12-20
+
+VajraDB 0.7.9 backs up a running server, restores and verifies backups, and serves a data directory read-only.
+
+**Upgrading from 0.7.x:** install it over 0.7.0 to 0.7.8; options, the HTTP API and the data directory are as they were, and a data directory this release has written still opens in 0.7.8.
+
+### Added
+
+- **Back up a running server.** `POST /backup` (role `admin`) or `vajradb-cli backup` writes a backup of the data directory into a new folder, named by its time, of a target folder you choose: every tag's history, settings and metadata as of the moment it starts, with a manifest of every file, and any extra files you name with `--with` (the tokens file, certificates, connectors' configuration). Writes, queries and the server's own work go on while it runs. `vajradb-cli backup --dir` backs up a stopped data directory. `GET /server` and `/metrics` report the last backup, to alert on. See [Backup and restore](https://vajradb.github.io/docs/user/backup/).
+- **Backups taken often stay small.** A backup into a target holding earlier backups takes the files they already hold from them and copies only what is new, and with no tag changed since the last backup it copies only the new readings; each backup is still complete on its own. `vajradb-cli backup prune --keep 7` or `--keep-for 30d` removes old ones. The user guide has an hourly systemd timer and a cron line.
+- **Restore and verify.** `vajradb-cli restore BACKUP DIR` writes a backup into a new or empty data directory, checking every file, and the server started on it answers as it did when the backup was taken. `vajradb-cli verify BACKUP` checks a backup where it is kept without restoring it. A backup taken by a release this one does not open is refused, naming the release.
+- **Snapshots with LVM, ZFS or a backup product.** `vajradb-cli backup hold` (`POST /backup/hold`) holds the data directory's files still while another tool takes a snapshot, and `backup release` lets the server go on; writes and queries are answered throughout, and the hold ends on its own after a timeout. The user guide has the LVM and ZFS steps.
+- **Read-only server.** `vajradb-server --read-only` serves a data directory without changing anything in it: a backup where it lies, a restored copy for a drill or an audit, or read-only media. Every query answers; writes and changes to tags are refused with `403`.
+
+### Install
+
+See [Install](https://vajradb.github.io/docs/user/install/). Container images: `ghcr.io/vajradb/vajradb:0.7.9`, `vajradb-mqtt`, `vajradb-opcua` and `vajradb-modbus`.
+
 ## 0.7.8 - 2026-12-20
 
 VajraDB 0.7.8 can keep history for a set time, and answers values at their step's decimals.
