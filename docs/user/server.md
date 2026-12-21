@@ -114,10 +114,11 @@ Any certificate and key in PEM files work: from the plant's own CA, or from a pu
 ```sh
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 365 \
   -subj /CN=historian -addext "subjectAltName=DNS:historian,IP:10.0.0.5" \
+  -addext basicConstraints=critical,CA:FALSE \
   -keyout /etc/vajradb/key.pem -out /etc/vajradb/cert.pem
 ```
 
-Clients then need that certificate (or the private CA's) as their CA file. Keep the key readable by the server's user only. Certificates are read at start: restart the server after renewing one.
+Clients then need that certificate (or the private CA's) as their CA file. `CA:FALSE` matters: without it, `openssl req -x509` makes a CA certificate, which `vajradb-cli` and the connectors refuse as a server's certificate (`CaUsedAsEndEntity`). Keep the key readable by the server's user only. Certificates are read at start: restart the server after renewing one.
 
 ### 3. Start the server
 

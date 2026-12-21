@@ -7,7 +7,9 @@
 
 Both work with a `read` token and TLS. SQL is the more flexible of the two (joins with the `tags` table, aggregates); the HTTP API needs no `--flight`. This page sets up both, from provisioning files you can copy, and a dashboard with a trend and a table from each.
 
-Tried with Grafana OSS 13.4.0 (the `grafana/grafana` image), its InfluxDB data source 13.2.0, Infinity 4.1.9 and VajraDB 0.1.2; the queries by interval width, with RFC 3339 times, several tags and `bad=null` with 0.2.0.
+![A Grafana trend panel over the SQL data source: two boiler temperatures on the left axis and a feedwater flow on the right, over a day, the first temperature's line broken for 45 minutes where its readings were Bad](../images/grafana-trend.png)
+
+Tried with Grafana OSS 13.4.0 (the `grafana/grafana` image), its InfluxDB data source 13.2.0, Infinity 4.1.9 and VajraDB 0.8.0.
 
 ## 1. The server
 
@@ -255,6 +257,21 @@ FROM snapshot s JOIN tags g USING (tag)
 WHERE s.tag LIKE 'plant/area1/%'
 ORDER BY s.tag
 ```
+
+A **table of statistics** over the dashboard's range uses `stats`, one call per tag, each joined with its row of `tags` for the description and unit:
+
+```sql
+SELECT g.description, g.unit, s.time_average, s.min, s.max, s.std_dev, s.percent_good
+FROM stats('plant/area1/TI-101', $__timeFrom, $__timeTo) s
+CROSS JOIN tags g WHERE g.tag = 'plant/area1/TI-101'
+UNION ALL
+SELECT g.description, g.unit, s.time_average, s.min, s.max, s.std_dev, s.percent_good
+FROM stats('plant/area1/TI-102', $__timeFrom, $__timeTo) s
+CROSS JOIN tags g WHERE g.tag = 'plant/area1/TI-102'
+ORDER BY description
+```
+
+![A Grafana table panel over the SQL data source: four tags' description, unit, time-weighted average, minimum, maximum, standard deviation and percentage of Good time over a day, one temperature at 96.7% Good](../images/grafana-stats.png)
 
 Three things the InfluxDB data source needs:
 
