@@ -47,7 +47,7 @@ Do not open a backup folder in place with the server or `--dir`: that changes it
 
 ## Backing up often, and keeping a few
 
-Back up into the same target folder each time. A backup there takes from the earlier backups every file they already hold, linking it rather than copying it again, and copies only what is new since; yet each backup is complete on its own: restoring or verifying one needs no other, and removing one never takes anything from the others. Most of a historian's files do not change once written, so after the first, a backup copies about what was written since the last one. The command prints how many files it took from earlier backups:
+Back up into the same target folder each time. A backup there takes from the earlier backups every file they already hold, linking it rather than copying it again, and copies only what is new since; yet each backup is complete on its own: restoring or verifying one needs no other, and removing one never takes anything from the others. Most of a historian's files do not change once written, so after the first, a backup copies about what was written since the last one. The tags (`catalog.redb`) are copied again only when one was defined, changed, renamed or deleted, or the retention set, since the newest backup in the target: with no tag changed, a backup copies only the new readings. The command prints how many files it took from earlier backups:
 
 ```text
 backed up to /srv/backups/20261220T111500Z: 190 files, 4191226104 bytes (183 files from earlier backups, 7311752 bytes copied, the rest hard-linked)
