@@ -23,7 +23,7 @@ token = open("analyst.token").read().strip()
 db = vajradb.Client("https://historian:8650", token=token, ca="/etc/vajradb/cert.pem")
 ```
 
-The token's [role](server.md#authentication-and-tls) decides what the client may do: `read` for queries and SQL, `write` to write readings, `admin` to define tags. A request the server refuses raises `vajradb.Error`, with the HTTP status as `status` and the server's message (`404: no tag "plant/area1/TI-999"`).
+The token's [role](server.md#authentication-and-tls) decides what the client may do: `read` for queries and SQL, `write` to write readings (and, limited to a prefix, to create tags under it), `admin` to define tags. A request the server refuses raises `vajradb.Error`, with the HTTP status as `status` and the server's message (`404: no tag "plant/area1/TI-999"`).
 
 ## Queries
 
@@ -92,6 +92,15 @@ The readings go in requests of 10,000, each stored whole or refused whole, as [`
 ```python
 db.define("plant/area1/TI-101", codec="swinging_door", dev=0.5, step=0.1,
           description="Boiler 1 outlet temperature", unit="degC", labels={"area": "1"})
+```
+
+`create_tags(tags)` defines the tags that are not yet defined and leaves the others exactly as they are, as [`POST /tags/create`](server.md#creating-tags-only) does: for an `admin` token, or a `write` token [limited to a prefix](server.md#1-make-tokens), which creates only under it. `tags` is a list of dicts with the keys `define` takes, each with `tag` and `codec`. It answers a table of `tag` and `created`, a row per dict: true if the tag was defined, false if it already was. The tags go in requests of 10,000, each created whole or refused whole.
+
+```python
+db.create_tags([
+    {"tag": "line2/TI-201", "codec": "swinging_door", "dev": 0.5, "unit": "degC"},
+    {"tag": "line2/FT-202", "codec": "lossless"},
+])
 ```
 
 `define_states(name, states)` defines a state set or changes it (role `admin`), as `PUT /states` does: `states` a dict of each state's name to its code. A state tag names it: `define(tag, codec="state", states=name)`; a string tag is `codec="string"`.

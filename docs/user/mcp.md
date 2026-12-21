@@ -21,6 +21,7 @@ The server speaks the [Model Context Protocol](https://modelcontextprotocol.io) 
 | `wide` | `tags` (1 to 100), `start`, `end`, `interval`, `limit` | As [`GET /wide`](server.md#wide-tables): a row per time of `t` and each tag's value and `.q` quality, at most `limit` rows and at most 10,000 values, and `next` |
 | `sql` | `query`, `limit` | The query's `rows` as objects, at most `limit`, and `truncated`, true if there were more |
 | `write_readings` (`write`) | `readings`: a list of `tag`, `t`, `v`, `q` (default 0, Good) | `written`, how many |
+| `create_tag` (`admin`, or `write` limited to a prefix) | as `define_tag`, `codec` required, no `dry_run` | `tag` and `created`: true if the tag was added, false if it was already defined and left as it was |
 | `define_tag` (`admin`) | `tag`, `codec`, `dev`, `step`, `max_gap`, `states` (with `codec` `state`), `description`, `unit`, `labels`, `stale_after`, `retention` (without `codec`: the metadata alone, of a tag that exists), optional `dry_run` | `defined`, the tag; with `dry_run` true, nothing changed and what would: `tag`, `change` (`new`, `changed` or `unchanged`) and `fields`, each field that would change with its `old` and `new` value |
 | `rename_tag` (`admin`) | `tag`, `to` | `renamed`, the old name, and `to`, the new one |
 | `delete_tag` (`admin`) | `tag` | `deleted`, the tag |
@@ -34,6 +35,8 @@ The first thirteen are the [HTTP queries](server.md#queries) and [SQL](sql.md) (
 - **Mistakes** (an unknown tag, a bad time, an SQL error) come back as tool errors the agent reads and can correct.
 
 `write_readings` and `define_tag` are [`POST /points` and `PUT /tags`](server.md#writing-readings) as tools: the same checks, and the same answer once on disk. `define_tag` with `dry_run` is [`PUT /tags?dry_run=true`](server.md#trying-a-change-first): every check, nothing written, so an agent can show the user what a change would do before making it. If any reading in a call is refused (a tag not in the catalog, a value that is not finite, a time finer than the unit), none is written. `t` is a whole number in the unit or an RFC 3339 timestamp. A [state or string tag](tags.md#states-and-text)'s `v` is written and answered as its state's name or its text, as over HTTP; state sets are defined over HTTP or with `vajradb-cli settings`. A reading at a time the tag already has replaces it, so writing the same readings twice changes nothing. Their annotations mark them as writes that may replace data, so a client asks before running them.
+
+`create_tag` is [`POST /tags/create`](server.md#creating-tags-only) as a tool: it adds a tag that is not in the catalog and leaves one that is exactly as it was, settings and metadata alike, so an agent can set up the tags it writes without the right to change anyone else's. It is offered to an `admin` token and to a `write` token limited to a prefix, which creates only under it; a `write` token covering every tag is not offered it. Its annotations mark it a write that changes no existing data and is idempotent (creating again changes nothing).
 
 `delete_tag` is [`DELETE /tags`](server.md#deleting-a-tag) as a tool: the tag leaves the catalog and its history, current value and unsealed readings are gone from every answer at once, and there is no undelete through the server. Its annotations mark it destructive and not idempotent (deleting a name again after it was defined again deletes the new history), and its description tells the agent to confirm with the user first.
 
@@ -49,9 +52,10 @@ The tools an agent is offered (`tools/list`) are the ones its token's role allow
 |---|---|---|
 | answer questions about the data | `read` | the queries |
 | also record readings (a backfill from a file, a derived value, an operator note as a tag) | `write` | and `write_readings` |
-| also set up, change, rename or delete tags, and purge deleted ones | `admin` | and `define_tag`, `rename_tag`, `delete_tag` and `purge` |
+| also create the tags it writes, under a prefix, without changing existing ones | `write` limited to a prefix (`write:derived/`) | and `create_tag` |
+| also set up, change, rename or delete tags, and purge deleted ones | `admin` | and `create_tag`, `define_tag`, `rename_tag`, `delete_tag` and `purge` |
 
-Give an agent the lowest role that does the job, in a token of its own so it can be revoked alone. **An agent with `write` can write any tag in the catalog**, including ones fed by connectors, and a reading at an existing time replaces the recorded one, unless its token is [limited to tags starting with a prefix](server.md#1-make-tokens) (`write:derived/`, say): then `write_readings`, `define_tag`, `rename_tag` and `delete_tag` say so in their descriptions, and a call naming another tag is a tool error, with nothing written. The limit is on writes: the agent still reads every tag. Without `--tokens` every tool is offered.
+Give an agent the lowest role that does the job, in a token of its own so it can be revoked alone. **An agent with `write` can write any tag in the catalog**, including ones fed by connectors, and a reading at an existing time replaces the recorded one, unless its token is [limited to tags starting with a prefix](server.md#1-make-tokens) (`write:derived/`, say): then `write_readings`, `create_tag`, `define_tag`, `rename_tag` and `delete_tag` say so in their descriptions, and a call naming another tag is a tool error, with nothing written. The limit is on writes: the agent still reads every tag. Without `--tokens` every tool is offered.
 
 ## Connect Claude Code
 
