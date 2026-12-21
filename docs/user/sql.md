@@ -25,17 +25,24 @@ Times are in the data directory's [time unit](server.md) (`--unit`, milliseconds
 | `plot(tag, start, end, intervals)` | 1 to 250,000 `intervals`, or an interval: their width | Per interval, the first, last, smallest and largest point: `t`, `value`, `quality` |
 | `time_weighted(tag, start, end)` | | One row: `average`, `integral` (value × time unit), `duration` (the time covered) |
 | `stats(tag, start, end)`, `stats(tag, start, end, interval)` | `interval` > 0, an interval or a whole number | One row for the range, or one per interval: `t`, `t_end`, `count`, `event_average`, `time_average`, `min`, `min_t`, `max`, `max_t`, `range`, `std_dev`, `percent_good`, as [`/stats`](server.md#statistics-per-interval) defines them |
+| `time_in_state(tag, start, end)`, `time_in_state(tag, start, end, interval)` | a state or string tag; `interval` as `stats`' | One row per state held or entered in the range, or in each interval, then one for Bad: `t`, `t_end`, `value` (the state's name or the string, null in the Bad row), `bad`, `time` (in the directory's unit) and `entries`, as [`/time-in-state`](server.md#time-in-state) defines them |
 | `wide(start, end, interval, tag, ...)` | `interval` > 0; one or more tags, at most 100 | Several tags on one grid, as [`/wide`](server.md#wide-tables): `t`, then per tag its value (null where Bad) as `"<tag>"` and quality as `"<tag>.q"` |
 | `tags` | | The catalog: `tag`, `codec`, `dev`, `step`, `max_gap`, the [metadata](tags.md#names-paths-and-metadata) `description`, `unit`, `labels` (a JSON object, keys sorted, such as `{"area":"1"}`) and `stale_after`, null where unset; `last`, the time of the tag's current value (null if none), and `stale`, whether it is [stale](tags.md#tags-that-stop-updating) by the server's clock as the query starts (null without `stale_after`); and `retention`, the tag's own [retention period](server.md#keeping-history-for-a-set-time) (null when it takes the directory's) |
 | `snapshot` | | Each tag's current value: `tag`, `t`, `value`, `quality` |
 
 - `t` is a timestamp in UTC, in the directory's unit; `quality`, `duration` and `max_gap` are 64-bit integers, `duration` and `max_gap` in the directory's unit; `value`, `average`, `integral`, `dev` and `step` are doubles. `quality` is the [quality code](quality.md).
 - **`value` is null where the quality is Bad**, so aggregates such as `avg(value)` and `count(value)` skip Bad values. Over HTTP it is null too, unless asked for `bad=stored`; every value is the same as over HTTP, bit for bit, with the same error bound.
-- A [state or string tag](tags.md#states-and-text)'s `value` is its code, a whole number (null where Bad). `text(tag, value)` gives its name: the state's name or the string, null for a numeric tag. `time_weighted` and `stats` refuse such tags:
+- A [state or string tag](tags.md#states-and-text)'s `value` is its code, a whole number (null where Bad). `text(tag, value)` gives its name: the state's name or the string, null for a numeric tag. `time_weighted` and `stats` refuse such tags, and `time_in_state` answers only them, its `value` the name itself:
 
   ```sql
   SELECT t, text('plant/area1/pump3/state', value) AS state
   FROM recorded('plant/area1/pump3/state', now() - interval '1 day', now())
+  ```
+
+  ```sql
+  SELECT value, time / 3600000.0 AS hours, entries
+  FROM time_in_state('plant/area1/pump3/state', now() - interval '1 day', now())
+  WHERE NOT bad
   ```
 
 - `interpolated` outside the stored points gives a row with `value` and `quality` both null, as over HTTP.

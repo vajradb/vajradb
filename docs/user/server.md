@@ -72,7 +72,7 @@ On a loopback address (`127.0.0.1`, the default, or `[::1]`), the server answers
 
 | Role | May |
 |---|---|
-| `read` | Query: `GET /tags`, `/states`, `/browse`, `/server`, `/metrics`, `/snapshot`, `/recorded`, `/interpolated`, `/plot`, `/time-weighted`, `/stats`, `/wide`, [`/subscribe`](#subscribing-to-new-readings), [SQL](sql.md) and [MCP](mcp.md) (`/mcp`) |
+| `read` | Query: `GET /tags`, `/states`, `/browse`, `/server`, `/metrics`, `/snapshot`, `/recorded`, `/interpolated`, `/plot`, `/time-weighted`, `/stats`, `/time-in-state`, `/wide`, [`/subscribe`](#subscribing-to-new-readings), [SQL](sql.md) and [MCP](mcp.md) (`/mcp`) |
 | `write` | What `read` may, and write readings (all tags, or [those starting with a prefix](#1-make-tokens)): `POST /points` and MCP's `write_readings`. For connectors and importers. Limited to a prefix, also [create tags](#creating-tags-only) under it: `POST /tags/create` and MCP's `create_tag` |
 | `admin` | What `write` may, and change and delete tags (their metadata too) and state sets: `PUT /tags`, `DELETE /tags`, `POST /tags/rename`, `PUT /states`, `POST /purge` and MCP's `define_tag`, `rename_tag`, `delete_tag` and `purge` |
 
@@ -333,7 +333,7 @@ curl -X POST localhost:8650/points -H 'Content-Type: application/json' -d '[
 
 ## Queries
 
-Every query takes the tag as `tag`, URL-encoded (`/` is `%2F`), and a time range `start` to `end`, both included. Points come back as `{"t": ..., "v": ..., "q": ...}`, `t` a whole number in the [time unit](#time-unit). A [state or string tag](tags.md#states-and-text)'s `v` is its state's name or its text, null where Bad, in every answer (`/wide` and `/subscribe` too); `/time-weighted` and `/stats` refuse such tags with `400`.
+Every query takes the tag as `tag`, URL-encoded (`/` is `%2F`), and a time range `start` to `end`, both included. Points come back as `{"t": ..., "v": ..., "q": ...}`, `t` a whole number in the [time unit](#time-unit). A [state or string tag](tags.md#states-and-text)'s `v` is its state's name or its text, null where Bad, in every answer (`/wide` and `/subscribe` too); `/time-weighted` and `/stats` refuse such tags with `400`, and [`/time-in-state`](#time-in-state) answers how long each state held.
 
 `start` and `end` are each a whole number in the time unit or an RFC 3339 timestamp with `Z` or an offset (`2026-01-01T00:00:00Z`, `2026-01-01T01:00:00+01:00`; URL-encode `+` as `%2B`), converted exactly. A timestamp finer than the unit is rounded inwards (`start` up, `end` down), as in [SQL](sql.md) and [MCP](mcp.md): stored times are whole units, so the range holds exactly the points it would at the finer time, and a dashboard's millisecond times work in a directory in seconds. A time that is neither, or beyond the unit's range, is refused with `400` naming the parameter.
 
@@ -346,6 +346,7 @@ Every query takes the tag as `tag`, URL-encoded (`/` is `%2F`), and a time range
 | `GET /time-weighted` | `tag`, `start`, `end` | `average`, `integral` (value × time unit) and `duration`: the time covered |
 | `GET /wide` | `tag` (repeated), `start`, `end`, `interval`, optional `format` | Several tags on one grid: a row per time, each tag's value and quality ([below](#wide-tables)) |
 | `GET /stats` | `tag`, `start`, `end`, optional `interval` | Statistics of the range, or of each interval `interval` wide: averages, minimum and maximum with their times, count, range, standard deviation and the percentage Good ([below](#statistics-per-interval)) |
+| `GET /time-in-state` | `tag`, `start`, `end`, optional `interval` | For a state or string tag, the time in each state and the entries into it, over the range or per interval ([below](#time-in-state)) |
 
 ```sh
 curl 'localhost:8650/interpolated?tag=plant%2Farea1%2FTI-101&start=1000&end=2000&interval=60'
@@ -355,14 +356,14 @@ curl 'localhost:8650/interpolated?tag=plant%2Farea1%2FTI-101&start=1000&end=2000
 curl 'localhost:8650/recorded?tag=plant%2Farea1%2FTI-101&start=2026-01-01T00:00:00Z&end=2026-01-01T01:00:00Z'
 ```
 
-**Several tags in one query.** `/recorded`, `/interpolated`, `/plot`, `/time-weighted` and `/stats` take up to 100 tags, `tag` repeated (`tag=a&tag=b`). With one tag the answer is as above; with several it is an object of those answers by tag, each exactly what the tag alone would answer:
+**Several tags in one query.** `/recorded`, `/interpolated`, `/plot`, `/time-weighted`, `/stats` and `/time-in-state` take up to 100 tags, `tag` repeated (`tag=a&tag=b`). With one tag the answer is as above; with several it is an object of those answers by tag, each exactly what the tag alone would answer:
 
 ```sh
 curl 'localhost:8650/plot?tag=plant%2Farea1%2FTI-101&tag=plant%2Farea1%2FTI-102&start=1000&end=2000&intervals=100'
 # {"plant/area1/TI-101": [{"t": 1000, "v": 21.37, "q": 0}, ...], "plant/area1/TI-102": [...]}
 ```
 
-A tag given twice is refused with `400`, and a tag not in the catalog with `404`, for the whole query. The bounds below count all the tags together: `/interpolated`'s and `/wide`'s values and `/plot`'s and `/stats`' intervals are summed over the tags, and `/recorded`'s `limit` times the number of tags is at most 1,000,000.
+A tag given twice is refused with `400`, and a tag not in the catalog with `404`, for the whole query. The bounds below count all the tags together: `/interpolated`'s and `/wide`'s values and `/plot`'s, `/stats`' and `/time-in-state`'s intervals are summed over the tags, and `/recorded`'s `limit` times the number of tags is at most 1,000,000.
 
 How values are read:
 
@@ -397,6 +398,23 @@ Each row is one interval, `t` to `t_end`, and two kinds of statistic, which diff
 - **Time-weighted, over the line read between stored points** (interpolated, or held for a `deadband` tag, as `/interpolated` reads it), from `t` to `t_end`. `time_average` is `/time-weighted`'s average over the interval: Bad stretches and time outside the stored points are left out. `percent_good` is the share of the interval, in percent, where the line's quality is Good: neither Uncertain nor Bad, and within the stored points.
 
 A statistic with nothing to cover is `null`: everything but `count` and `percent_good` in an interval without a stored point that is not Bad (`time_average` is `null` only if no time is covered), and `percent_good` in an interval of no width (`start` = `end`). The minimum and maximum are of stored points, so in an interval between two points the line's value at the interval's edges is not among them.
+
+### Time in state
+
+`/time-in-state` answers what a plant asks of a [state or string tag](tags.md#states-and-text): how long a pump was `Running` in each shift, how often it tripped, how long each recipe ran. It takes the range and `interval` as [`/stats`](#statistics-per-interval) does (one interval for the whole range without it, the same bounds), and answers a row per state held or entered in each interval, in the order of the state set's codes (a string tag's strings in the order first written), then one for Bad if there was any:
+
+```sh
+curl 'localhost:8650/time-in-state?tag=plant%2Farea1%2Fpump3%2Fstate&start=2026-01-01T06:00:00Z&end=2026-01-01T22:00:00Z&interval=28800000'
+# [{"t": 1767247200000, "t_end": 1767276000000, "value": "Stopped", "bad": false, "time": 1260000, "entries": 2},
+#  {"t": 1767247200000, "t_end": 1767276000000, "value": "Running", "bad": false, "time": 27360000, "entries": 2},
+#  {"t": 1767247200000, "t_end": 1767276000000, "value": "Tripped", "bad": false, "time": 180000, "entries": 1},
+#  {"t": 1767276000000, "t_end": 1767304800000, "value": "Running", "bad": false, "time": 28800000, "entries": 0}]
+```
+
+- **`time`** is how long the state held within `t` to `t_end`, in the time unit. A state holds from its reading until the next stored reading, whatever that is, and the tag's last reading holds until now: a pump running since 08:00 has run all of an 08:00 to 16:00 shift, though nothing was recorded after 08:00. Time before the tag's first reading, or after now, is in no state, so an interval's times add up to its width only where readings cover it.
+- **`entries`** counts the readings in the interval (from its start up to, not including, its end; the last also holds `end`) that change to the state: from another state, from Bad, or as the tag's first reading. A reading that repeats the state it follows enters nothing, and a state already held at the interval's start is not entered in it (`entries` 0, as in the second shift above).
+- **Bad** readings hold no state. Their time, and the readings that turn Bad, are counted apart, in a row with `bad` true and `value` null, so the states' times are only the time known. Uncertain readings count in their state.
+- An interval in which nothing was held or entered has no rows. A numeric tag is refused with `400`.
 
 ### Wide tables
 

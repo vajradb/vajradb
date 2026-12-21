@@ -73,6 +73,7 @@ User=vajradb
 StateDirectory=vajradb-mqtt
 ExecStart=/usr/local/bin/vajradb-mqtt --broker 127.0.0.1:1883 --server http://127.0.0.1:8650 \
   --topic plant/# --topic spBv1.0/# --buffer /var/lib/vajradb-mqtt
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 
 [Install]

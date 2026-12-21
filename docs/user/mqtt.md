@@ -14,6 +14,7 @@ vajradb-mqtt --broker 127.0.0.1:1883 --server http://127.0.0.1:8650 \
 | `--broker` | `127.0.0.1:1883` | MQTT broker, as `HOST:PORT` |
 | `--server` | `http://127.0.0.1:8650` | VajraDB server to send readings to, `http://` or `https://` |
 | `--topic` | `#` | Topic filter to subscribe to; repeat it for several |
+| `--map` | none | [Topic map](#the-topic-map): which plain topics are read, as which tags, and where each reading is in the payload; reread on SIGHUP |
 | `--client-id` | `vajradb-mqtt` | MQTT client id, which names the connector's session on the broker; give each connector on a broker its own, and keep it across restarts |
 | `--buffer` | `vajradb-mqtt-buffer` | Directory of the on-disk buffer (see [Delivery](#delivery)); give each connector its own |
 | `--buffer-mb` | `1024` | Largest the buffer grows while the server is unreachable, in megabytes |
@@ -35,7 +36,7 @@ It prints `subscribed on HOST:PORT` each time it has connected and subscribed, a
 
 ### As a systemd service
 
-See [Install](install.md#as-systemd-services) for the unit file. `systemctl stop` sends SIGTERM; the connector stops within a second or so, with nothing lost, and systemd reports a clean stop. It does not wait for the server: what the server has not taken stays in the buffer for the next start. Running as a Windows service is planned.
+See [Install](install.md#as-systemd-services) for the unit file. `systemctl reload` sends SIGHUP, which [rereads the topic map](#change-the-map-while-it-runs). `systemctl stop` sends SIGTERM; the connector stops within a second or so, with nothing lost, and systemd reports a clean stop. It does not wait for the server: what the server has not taken stays in the buffer for the next start. Running as a Windows service is planned.
 
 To keep the password and the token out of the unit file, put them in files readable by the service's user only and name them with `--password-file` and `--token-file`, or set the variables with systemd's `LoadCredential=` or an `EnvironmentFile=`.
 
@@ -61,7 +62,7 @@ Unless asked to (see [Creating tags](#creating-tags)), the connector creates no 
 
 | Style | Topic | Tag |
 |---|---|---|
-| Plain | `plant/area1/TI-101` | `plant/area1/TI-101` (the topic) |
+| Plain | `plant/area1/TI-101` | `plant/area1/TI-101` (the topic), or as the [topic map](#the-topic-map) says |
 | Sparkplug B, node metric | `spBv1.0/factory/NDATA/edge1`, metric `Uptime` | `factory/edge1/Uptime` |
 | Sparkplug B, device metric | `spBv1.0/factory/DDATA/edge1/plc1`, metric `Temperature` | `factory/edge1/plc1/Temperature` |
 
@@ -112,7 +113,54 @@ A topic outside `spBv1.0/` is a plain Unified Namespace topic, and its payload i
 - `quality` is an OPC UA status code, Good (0) if left out.
 - Other fields (units, descriptions) are ignored.
 
-Any other payload (text that is not JSON, an array, `null`, a timestamp as a date string) is skipped and counted as unreadable.
+Any other payload (text that is not JSON, an array, `null`, a timestamp as a date string) is skipped and counted as unreadable. For other shapes, and for tags named otherwise than by their topic, give a [topic map](#the-topic-map).
+
+## The topic map
+
+Gateways and brokers publish readings in shapes of their own: several readings in one message, a time as a date string or in seconds, the value under another name or deeper in an object. With `--map FILE`, a file says which plain topics are read, as which tags, and where in each JSON payload the readings are. Sparkplug B topics are read as before, whatever the map says.
+
+```sh
+vajradb-mqtt --topic '#' --map /etc/vajradb/mqtt-map.tsv --buffer /var/lib/vajradb-mqtt ...
+```
+
+One line per rule, `include` or `exclude`, then tab-separated `key=value` fields. The first line whose `topic` matches a message's topic decides: an `include` reads it, an `exclude` skips it. A message on a topic no line matches is skipped and counted (`readings/unmatched` in the [health tags](#health-tags), and in the connector's minute log line), so the map is also an allow list: end it with a bare `include` line to read every other topic as without a map. Blank lines and lines starting with `#` are skipped.
+
+```text
+# mqtt-map.tsv: the first line a topic matches decides
+exclude	topic=plant/test/#
+# plant/area1/TI-101: a flat value, kept under another name
+include	topic=plant/+/+	tag=site/{2}/{3}
+# a value with a date as its time
+include	topic=line1/+/pv	tag=line1/{2}	value=/pv	time=/ts	time_format=rfc3339
+# an array of readings, each naming its tag, as an IoT gateway sends them
+include	topic=iotgateway/+	tag=gw/{2}/{name}	readings=/values	name=/id	value=/v	time=/t	quality=/q
+# an object of readings sharing one time, as United Manufacturing Hub's older shape
+include	topic=umh/+	readings=
+# a value deep in a nested object, the time in seconds
+include	topic=sensors/+	tag=sensors/{2}/temp	value=/data/temp/value	time=/data/time	time_format=s
+```
+
+| Field | Default | |
+|---|---|---|
+| `topic=FILTER` | every topic | An MQTT topic filter: `+` is one level, `#` (last) any number of levels, none included |
+| `tag=TEMPLATE` | `{topic}`, or `{topic}/{name}` with `readings` | The tag: `{topic}` is the topic, `{N}` its Nth level from 1, `{-N}` its Nth from the end, `{name}` each reading's name (with `readings`). A line whose template names a level the topic does not have does not match it, so the next line may |
+| `readings=POINTER` | none: the payload is one reading | Where the message's readings are: an array, or an object (each member a reading, its key the reading's name). Empty for the payload itself |
+| `name=POINTER` | the member's key, or the index in an array | With `readings`: each reading's name, within it (a string or a number) |
+| `value=POINTER` | `/value` in an object, else the reading itself | The value |
+| `time=POINTER` | `/timestamp`, else `/timestamp_ms`, else the time received | The time |
+| `time_format=` | `ms` | How the time is written: `ms`, `s` (a fraction allowed), `us` or `ns` since the Unix epoch, or `rfc3339` (`2024-05-01T08:30:00.250Z`, or with an offset such as `+05:30`) |
+| `quality=POINTER` | `/quality`, else Good | The [quality](quality.md): an OPC UA status code, or `true` (Good) or `false` (Bad) |
+
+- **Pointers** are JSON pointers: `/data/temp/value` is the member `value` of `temp` of `data`; `/values/0` is an array's first element. With `readings`, they are looked up in each reading; `time` and `quality` are looked up in the whole message when the reading does not have them, so readings may share the message's time. In an object of readings, the members that are the message's time and quality (the `time` and `quality` given, or `/timestamp`, `/timestamp_ms` and `/quality` by default) are not readings.
+- **Values** are as for plain topics: numbers, `true`/`false` as 1 and 0, and strings as text for a [state or string tag](tags.md#states-and-text).
+- **A reading that cannot be read** (no value, a time not in the line's format, a quality that is not a code) is skipped and counted as unreadable; the message's other readings are kept. A payload that is not JSON counts as one unreadable.
+- **Subscribing** is still `--topic`: the map chooses among the messages the subscriptions bring.
+
+A map with a bad line is refused at start, naming the line (`line 3: unknown key "colour"`), and the connector does not start.
+
+### Change the map while it runs
+
+On SIGHUP (`kill -HUP <pid>`, or `systemctl reload vajradb-mqtt`) the connector rereads its map and applies it to the next message, logging `reloaded FILE: N lines`. A map that cannot be read, or has a bad line, is refused with the reason and the connector keeps the map it had (`keeping the map as it was`). Without `--map`, SIGHUP does nothing.
 
 ## Sparkplug B
 
@@ -137,7 +185,8 @@ Every minute (`--health-ms`), the connector writes its own state as readings of 
 | `readings/skipped` | Readings skipped because their tag is not in the server's catalog, since the connector started |
 | `readings/rejected` | Readings dropped before or without the server storing them: health readings its token may not write (403), or a time that does not fit the server's unit, since the connector started |
 | `readings/refused` | Readings the server refused one at a time (400, such as one too far ahead of its clock), found by splitting a refused batch, and dropped, since the connector started |
-| `readings/unreadable` | Messages and Sparkplug B metrics that could not be read, since the connector started |
+| `readings/unreadable` | Messages, readings in a message and Sparkplug B metrics that could not be read, since the connector started |
+| `readings/unmatched` | With a [topic map](#the-topic-map): messages on plain topics no line of the map matches, since the connector started |
 | `buffer/readings`, `buffer/bytes` | Readings in the buffer the server has not taken yet, and the bytes the buffer holds on disk |
 | `buffer/oldest_age_seconds` | How old the oldest reading in the buffer is, by its time; 0 when the buffer is empty |
 | `last_send_time` | When the server last took a batch, in seconds since the Unix epoch; written once one has been sent |

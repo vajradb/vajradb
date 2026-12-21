@@ -35,6 +35,7 @@ Each query takes one tag or a list of up to 100, and a range `start` to `end`, b
 | `interpolated(tags, start, end, interval)` | The value at `start`, `start + interval`, ... up to `end` |
 | `plot(tags, start, end, intervals=N)` or `interval=W` | Per part of the range, the first, last, smallest and largest point |
 | `time_weighted(tags, start, end)` | One row per tag: `average`, `integral` (value × time unit), `duration` |
+| `time_in_state(tag, start, end, interval=None)` | For a state or string tag, as [`/time-in-state`](server.md#time-in-state): a row per value held or entered per interval, `t`, `t_end`, `value`, `bad`, `time`, `entries` |
 | `snapshot(tags)` | Each tag's current value |
 | `wide(tags, start, end, interval)` | One table with a row per time on the grid and a column per tag, as [`GET /wide`](server.md#wide-tables) answers: `t`, then each tag's value under its name and quality under the name with `.q`. Read in pages, so no bound on the rows; `start` and `end` finer than the unit raise `ValueError` |
 
@@ -94,7 +95,17 @@ db.define("plant/area1/TI-101", codec="swinging_door", dev=0.5, step=0.1,
           description="Boiler 1 outlet temperature", unit="degC", labels={"area": "1"})
 ```
 
-`create_tags(tags)` defines the tags that are not yet defined and leaves the others exactly as they are, as [`POST /tags/create`](server.md#creating-tags-only) does: for an `admin` token, or a `write` token [limited to a prefix](server.md#1-make-tokens), which creates only under it. `tags` is a list of dicts with the keys `define` takes, each with `tag` and `codec`. It answers a table of `tag` and `created`, a row per dict: true if the tag was defined, false if it already was. The tags go in requests of 10,000, each created whole or refused whole.
+`define_tags(tags)` defines or changes many tags at once, each as `define` does, through [`PUT /tags` with a list](server.md#many-tags-in-one-request): `tags` is a list of dicts with the keys `define` takes, `tag` in each, or a table with those columns (a `pyarrow.Table`, a pandas or Polars DataFrame; a null is a key left out, and a map column is `labels`). The tags go in requests of 10,000, in order, each applied whole or refused whole: a refused one raises `vajradb.Error` naming the entry by its index in `tags`, and the requests before it stay applied.
+
+```python
+db.define_tags([
+    {"tag": "line2/TI-201", "codec": "swinging_door", "dev": 0.5, "step": 0.1, "unit": "degC"},
+    {"tag": "line2/FT-202", "codec": "lossless", "description": "Feed flow"},
+])
+db.define_tags(pandas.read_csv("tags.csv"))  # columns tag, codec, dev, step, unit, ...
+```
+
+`create_tags(tags)` defines the tags that are not yet defined and leaves the others exactly as they are, as [`POST /tags/create`](server.md#creating-tags-only) does: for an `admin` token, or a `write` token [limited to a prefix](server.md#1-make-tokens), which creates only under it. `tags` is as for `define_tags`, with `tag` and `codec` in each. It answers a table of `tag` and `created`, a row per dict: true if the tag was defined, false if it already was. The tags go in requests of 10,000, each created whole or refused whole.
 
 ```python
 db.create_tags([
