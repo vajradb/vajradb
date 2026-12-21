@@ -21,10 +21,21 @@ vajradb-server --dir data
 | `--threads` | one per CPU core | Worker threads answering requests (see [Threads](#threads)) |
 | `--max-ahead` | `600` | Seconds a reading may be ahead of the server's clock; a batch with one further ahead is refused (see [Writing readings](#writing-readings)). `0` takes any time |
 | `--index-cache` | `256` | Megabytes of memory kept for where recently queried tags' history is stored, so asking for them again reads less from disk. More helps a server whose dashboards read many tags; the history itself is never held in memory |
+| `--read-only` | off | Serve the data directory without changing it (see [Read-only](#read-only)) |
 
 It prints `listening on ADDRESS` once it is ready. Ctrl-C or SIGTERM stops it: it finishes the requests in flight, seals, and exits. If it is killed or the machine loses power instead, it replays its write-ahead log on the next start, so no acknowledged reading is lost.
 
 Without `--tokens` the API has no authentication, so the default address only accepts connections from the same machine. Before listening on any other address, set up [authentication and TLS](#authentication-and-tls); started on another address without `--tokens`, the server logs a `WARNING` at start.
+
+### Read-only
+
+```sh
+vajradb-server --dir /srv/backups/20261220T101500Z --read-only
+```
+
+With `--read-only` the server answers every query (HTTP, SQL, MCP, subscriptions to stored readings) and changes nothing in the data directory: it writes no file and seals nothing, so it serves a backup where it lies, a restored copy for a drill or an audit, or a directory on read-only media. Writes, tag definitions, renames, deletions, retention, purges, backups and holds are refused with `403` and a message saying the server is read-only (MCP's tools answer the same error; SQL takes queries only anyway). `GET /server` gives `"read_only": true`. Several read-only servers can serve one directory at once, but not beside a server writing to it: whichever starts second refuses to. Readings in the directory's write-ahead log (one copied from a running server) are answered too.
+
+A directory a crash left part way through tidying itself is refused: start the server on it once without `--read-only` (on a copy, if it must stay as it is), which finishes the work, then serve it read-only.
 
 ### Threads
 
@@ -234,6 +245,27 @@ removes deleted tags' history from disk for good, to get the space back or to sh
 
 It works in bounded steps, rewriting up to 256 MiB of archive files at a time, so it needs about that much free disk. Writes and queries go on while it runs, waiting only briefly between steps. A tag deleted while a purge runs is purged too. If the server stops or crashes part way, the next start finishes or undoes the step it was in, every other tag answering as before; send the purge again to finish it. A stopped data directory is purged with [`vajradb-cli purge --dir`](cli.md#purge), the same way.
 
+### Backing up
+
+```sh
+curl -X POST localhost:8650/backup -H 'Content-Type: application/json' \
+  -d '{"target": "/srv/backups", "with": ["/etc/vajradb/tokens"]}'
+# {"name":"20261220T101500Z","path":"/srv/backups/20261220T101500Z","files":186,"bytes":4183920412,"copied":0,"reused":0}
+```
+
+writes a backup of the data directory into a new folder of `target`, with the files and folders in `with` (role `admin`; a token [limited to tags](#1-make-tokens) is refused with `403`, since a backup holds every tag). Both are absolute paths on the server's machine, written and read as the server's user. It answers once the backup is on disk: its `name` and `path`, its `files` and `bytes`, of those the bytes `copied` rather than hard-linked, and the files `reused` from earlier backups in the target. Writes and queries go on while it runs. A second backup while one runs is refused with `409`. [`vajradb-cli backup`](cli.md#backup) does the same from the command line. What a backup holds and how to keep and restore one: [Backup and restore](backup.md).
+
+### Holding the directory for a snapshot
+
+```sh
+curl -X POST localhost:8650/backup/hold -H 'Content-Type: application/json' -d '{"timeout": 300}'
+# {"until":1766225700000}
+curl -X POST localhost:8650/backup/release
+# {"released":true}
+```
+
+`POST /backup/hold` seals, then holds the data directory's files still for a snapshot taken by another tool, answering once they are held (after any tidying already running has finished) with when the hold ends on its own: after `timeout` seconds (600 if left out, the body is optional), unless `POST /backup/release` ends it first. Meanwhile the server's tidying, purges, deletions and seals wait and writes go only to the write-ahead log; writes and queries are answered. `release` answers `{"released":false}` if no hold was on (its timeout may have ended it). Both need the role `admin` (a token [limited to tags](#1-make-tokens) is refused with `403`); a second hold while one is on answers `409`. `GET /server` gives `held_until` while one is on. See [Backup and restore](backup.md#backing-up-with-a-snapshot).
+
 ### Keeping history for a set time
 
 ```sh
@@ -406,8 +438,10 @@ curl localhost:8650/server
 ```json
 {"version": "0.7.8", "unit": "ms", "seal_every": 600, "format": "vortex",
  "max_ahead": 600, "flight": "127.0.0.1:8651", "tls": false, "tokens": false,
- "bytes": 18734120, "data_files": 42, "late_files": 3, "summary_files": 45,
- "last_seal": 1765190400000, "retention": 0}
+ "read_only": false, "bytes": 18734120, "data_files": 42, "late_files": 3, "summary_files": 45,
+ "last_seal": 1765190400000, "retention": 0,
+ "last_backup": {"time": 1765190100000, "ok": true, "bytes": 4183920412},
+ "held_until": null}
 ```
 
 | Field | |
@@ -421,6 +455,9 @@ curl localhost:8650/server
 | `flight` | The address [Flight SQL](sql.md) listens on, `null` when it is off |
 | `tls`, `tokens` | Whether the server speaks HTTPS, and whether every request needs a token |
 | `bytes` | The data directory's size, every file in it counted |
+| `last_backup` | The last [backup](#backing-up) since the server started: when it ended (in the time unit since the Unix epoch), whether it succeeded, and its bytes (0 if it failed); `null` before the first |
+| `held_until` | While the directory is [held for a snapshot](#holding-the-directory-for-a-snapshot), when the hold ends unless released, in the time unit since the Unix epoch; else `null` |
+| `read_only` | Whether the server was started [`--read-only`](#read-only) |
 | `retention` | The data directory's [retention period](#keeping-history-for-a-set-time), in its time unit; `0` keeps everything |
 | `data_files`, `late_files`, `summary_files` | Archive files: one data file per seal, a late file per seal that had [late readings](#writing-readings) until a compaction folds them in, and a summary file beside each (see [Data on disk](data-on-disk.md)) |
 
@@ -457,6 +494,7 @@ vajradb_write_points_total{outcome="refused"} 3
 | `vajradb_wal_write_duration_seconds` | Histogram: time to append an accepted write to the write-ahead log and sync it to disk, which a write waits for |
 | `vajradb_seal_duration_seconds`, `vajradb_seal_failures_total`, `vajradb_seal_files_written_total`, `vajradb_seal_bytes_written_total`, `vajradb_last_seal_timestamp_seconds` | Seals: how long they took (a histogram, its `_count` the number of seals), failures, the archive files they wrote (merged files included) and their bytes, and when the last one since the start ended (Unix time, 0 before the first) |
 | `vajradb_compaction_*` | The same for [compactions](#writing-readings) |
+| `vajradb_last_backup_timestamp_seconds`, `vajradb_last_backup_success`, `vajradb_last_backup_bytes` | The last [backup](#backing-up) since the server started: when it ended (Unix time), 1 if it succeeded and 0 if it failed, and its bytes; all 0 before the first |
 | `vajradb_http_request_duration_seconds{route,method,status}` | Histogram of HTTP requests, by route (as the server names it, `/points`; `unmatched` for none), method and status class (`2xx`, `4xx`, ...), until their answer's headers; `_count` counts them. Refused requests (401) are counted too |
 | `vajradb_flight_request_duration_seconds{method,code}` | Histogram of [Flight SQL](sql.md) calls, by gRPC method (`GetFlightInfo`, `DoGet`, ...) and gRPC status code (0 for OK, 16 for a missing token), until their answer starts streaming |
 | `vajradb_mcp_tool_call_duration_seconds{tool,outcome}` | Histogram of [MCP](mcp.md) tool calls, by tool and outcome (`ok`, or `error` for a tool error) |
@@ -480,7 +518,7 @@ scrape_configs:
       - targets: ["historian:8650"]
 ```
 
-Without tokens and TLS, leave out `scheme`, `authorization` and `tls_config`. Alerts worth having: the volume running out of space (`vajradb_volume_free_bytes`), seals failing (`increase(vajradb_seal_failures_total[1h]) > 0`) or not happening (`time() - vajradb_last_seal_timestamp_seconds` well past `--seal-every`), refused writes (`rate(vajradb_write_points_total{outcome="refused"}[5m]) > 0`), which a connector with a misconfigured tag causes, and tags that stopped updating, which a failed device or connector causes; `GET /tags?stale=true` then names them:
+Without tokens and TLS, leave out `scheme`, `authorization` and `tls_config`. Alerts worth having: the volume running out of space (`vajradb_volume_free_bytes`), seals failing (`increase(vajradb_seal_failures_total[1h]) > 0`) or not happening (`time() - vajradb_last_seal_timestamp_seconds` well past `--seal-every`), refused writes (`rate(vajradb_write_points_total{outcome="refused"}[5m]) > 0`), backups failing or not happening (`vajradb_last_backup_success == 0`, `time() - vajradb_last_backup_timestamp_seconds` past the backup schedule; a restart resets both), which a connector with a misconfigured tag causes, and tags that stopped updating, which a failed device or connector causes; `GET /tags?stale=true` then names them:
 
 ```yaml
 groups:

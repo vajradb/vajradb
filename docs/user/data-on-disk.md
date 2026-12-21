@@ -53,7 +53,7 @@ With a [retention period](server.md#keeping-history-for-a-set-time), readings ol
 
 ## Backups
 
-Copy the whole directory with the server stopped. Files in `archive/` are never modified once written, but the server replaces some of them as it tidies the archive, so a copy taken while it runs can miss readings.
+Back up with `vajradb-cli backup` or `POST /backup`, which work while the server runs: see [Backup and restore](backup.md). Files in `archive/` are never modified once written, but the server replaces some of them as it tidies the archive, so a copy of the directory taken file by file while it runs can miss readings, unless the server [holds it still](backup.md#backing-up-with-a-snapshot) meanwhile. A backup can be served where it lies with `vajradb-server --read-only`. While a backup is written, the directory holds a `backup.staging` folder, removed when it is done.
 
 ## Archive files
 

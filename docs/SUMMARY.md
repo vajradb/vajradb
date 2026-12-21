@@ -19,5 +19,6 @@
 - [Tags and compression](user/tags.md)
 - [Quality codes](user/quality.md)
 - [Data on disk](user/data-on-disk.md)
+- [Backup and restore](user/backup.md)
 - [Sizing disk and memory](user/sizing.md)
 

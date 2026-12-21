@@ -191,6 +191,57 @@ retention 31536000000 ms: 12 files removed, 48213990 bytes freed
 
 Answers stay the same while it runs and after; if it is stopped part way, the next open of the directory finishes or undoes the step it was in, and running it again carries on. A directory where nothing has expired is left as it is. It takes the directory's lock, as `compact` does, and `--format vortex|parquet` picks the format of the files it writes. Without `--dir`, it sets a running server's period (`PUT /retention`, role `admin`), and the server removes expired readings on its own.
 
+## backup
+
+```sh
+vajradb-cli backup --server https://historian:8650 --with /etc/vajradb/tokens /srv/backups
+vajradb-cli backup --dir data /srv/backups
+```
+
+Writes a backup of a server's data directory, or with `--dir` of a stopped one, into a new folder of the target, named by its time, with each `--with` file or folder (repeat it for several), and prints where, its files and bytes, how many files it took from earlier backups in the target, and how many bytes it copied rather than hard-linked:
+
+```text
+backed up to /srv/backups/20261220T101500Z: 186 files, 4183920412 bytes (0 files from earlier backups, 0 bytes copied, the rest hard-linked)
+```
+
+A backup into a target holding earlier backups takes the files they hold from them and copies only what is new; each backup stays complete on its own. A backup stopped part way leaves a `<name>.tmp` folder, which the next backup into the target removes.
+
+Through a server it is [`POST /backup`](server.md#backing-up): the server writes the backup, so the target and the `--with` paths are on its machine (a relative path is taken from the folder the command runs in), the token needs the `admin` role, and writes and queries go on meanwhile. With `--dir` it takes the directory's lock, as `compact` does, and seals what the directory's snapshot holds first. What a backup holds, how to keep it and how to restore it: [Backup and restore](backup.md).
+
+### backup hold and release
+
+```sh
+vajradb-cli backup hold --server https://historian:8650 --timeout 120
+vajradb-cli backup release --server https://historian:8650
+```
+
+Hold a running server's data directory still while another tool takes a snapshot of it, and let it go on after: [`POST /backup/hold` and `/backup/release`](server.md#holding-the-directory-for-a-snapshot), for pre- and post-snapshot scripts. The hold ends on its own after `--timeout` seconds (600 by default); `release` prints `released`, or `no hold was on` if the timeout came first. See [Backup and restore](backup.md#backing-up-with-a-snapshot).
+
+### backup prune
+
+```sh
+vajradb-cli backup prune --keep 7 /srv/backups
+vajradb-cli backup prune --keep-for 30d /srv/backups
+```
+
+Removes the backups in a target folder but the newest `--keep` and those taken less than `--keep-for` ago (`30d`, `12h`, `90m`, `3600s`; with both, a backup either keeps stays), always keeping the newest, and prints which it removed. Files a kept backup shares with a removed one stay. It works on the folder where the command runs. See [Backup and restore](backup.md#backing-up-often-and-keeping-a-few).
+
+## restore
+
+```sh
+vajradb-cli restore --with /srv/restored-config /srv/backups/20261220T101500Z data-new
+```
+
+Restores a [backup](#backup) into a new or empty data directory, checking every file against the backup's manifest; the directory then opens as the original did when the backup was taken. A file that does not match stops it, naming the file, and nothing is left in the directory. `--with` names the folder the backup's extra files go into; without it they are not restored. A backup taken by a release this one does not open is refused, naming the release. See [Backup and restore](backup.md#restoring).
+
+## verify
+
+```sh
+vajradb-cli verify /srv/backups/20261220T101500Z
+```
+
+Checks every file of a backup against its manifest, as `restore` does, without restoring it, and fails naming the files that do not match. See [Backup and restore](backup.md#verifying-a-backup).
+
 ## inspect
 
 Prints a Vortex or Parquet file's schema and size. For an archive file, it also prints its bytes per stored point and, per tag, its count, first and last reading, minimum and maximum. Its output is for people and may change between releases.
