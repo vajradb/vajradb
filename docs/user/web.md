@@ -12,6 +12,12 @@ Without `--tokens`, the page just works. With them (see [Authentication and TLS]
 
 The page and its files are served without a token: a browser cannot send a header when it opens a page, and they hold no data, only the code that asks for it. Every request for data needs the token as before. Serve the server over HTTPS (`--tls-cert`, `--tls-key`) whenever it is reached from other machines, or the token crosses the network in the clear.
 
+## Theme
+
+The menu at the top right, beside **Token**, picks the page's theme: **System** (the default) follows the operating system's light or dark setting, also when it changes while the page is open; **Light** and **Dark** keep that one. The choice is kept in the browser, for every tab of the page on that server, and applied before the page shows, so it never flashes the other theme.
+
+![The web page in the dark theme, showing tag plant/area1/boiler1/TI-101 and its six-hour trend on a dark background](../images/web-trend-dark.png)
+
 ## Tags
 
 The left side holds the tag tree: tag names are paths separated by `/` (see [Names, paths and metadata](tags.md#names-paths-and-metadata)), and each folder shows how many tags are under it and opens on a click. A folder with more than 1,000 entries shows the first 1,000; search to find the rest. Typing in **Search tags** lists the first 100 tags whose name, description, unit or labels contain the text, ignoring case.
