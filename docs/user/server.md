@@ -73,7 +73,7 @@ On a loopback address (`127.0.0.1`, the default, or `[::1]`), the server answers
 | Role | May |
 |---|---|
 | `read` | Query: `GET /tags`, `/states`, `/browse`, `/server`, `/metrics`, `/snapshot`, `/recorded`, `/interpolated`, `/plot`, `/time-weighted`, `/stats`, `/wide`, [`/subscribe`](#subscribing-to-new-readings), [SQL](sql.md) and [MCP](mcp.md) (`/mcp`) |
-| `write` | What `read` may, and write readings (all tags, or [those starting with a prefix](#1-make-tokens)): `POST /points` and MCP's `write_readings`. For connectors and importers |
+| `write` | What `read` may, and write readings (all tags, or [those starting with a prefix](#1-make-tokens)): `POST /points` and MCP's `write_readings`. For connectors and importers. Limited to a prefix, also [create tags](#creating-tags-only) under it: `POST /tags/create` |
 | `admin` | What `write` may, and change and delete tags (their metadata too) and state sets: `PUT /tags`, `DELETE /tags`, `POST /tags/rename`, `PUT /states`, `POST /purge` and MCP's `define_tag`, `rename_tag`, `delete_tag` and `purge` |
 
 A request without a token, or with one the server does not know, gets `401 Unauthorized`; a known token whose role is too low gets `403 Forbidden`. Only the [web page](web.md)'s own files (`/` and `/ui/`) are served without a token: they hold no data, and the page asks for a token to read any.
@@ -96,7 +96,7 @@ Hand each token file to the client that uses it, and keep the tokens file with t
 b77d...04a2 write mqtt line 1
 ```
 
-A `write` or `admin` token can be limited to the tags whose names start with a prefix, by adding `:PREFIX` to its role: it may then write readings and define and delete tags only for those. A batch with any other tag is refused whole with `403 Forbidden`, naming the tag, and nothing is written. The limit is on writes only: a limited token still reads every tag, as any token with its role does. To limit a token `vajradb-cli token` made, edit its line:
+A `write` or `admin` token can be limited to the tags whose names start with a prefix, by adding `:PREFIX` to its role: it may then write readings and define and delete tags only for those. A `write` token limited to a prefix may also [create](#creating-tags-only) the tags under it that are not defined, never changing one that is: what a connector creating its tags needs, without the right to change or delete the rest. A batch with any other tag is refused whole with `403 Forbidden`, naming the tag, and nothing is written. The limit is on writes only: a limited token still reads every tag, as any token with its role does. To limit a token `vajradb-cli token` made, edit its line:
 
 ```text
 b77d...04a2 write:plant/area1/ mqtt line 1
@@ -187,6 +187,22 @@ curl -X PUT 'localhost:8650/tags?dry_run=true' -H 'Content-Type: application/jso
 ```
 
 An entry sees the ones before it, as when applied. Nothing is held between the dry run and the change: another change made in between is what the real request applies to. MCP's `define_tag` takes `dry_run` too, and [`vajradb-cli settings` and `metadata`](cli.md#settings) `--dry-run`.
+
+### Creating tags only
+
+`POST /tags/create` takes the same body as `PUT /tags` (one object, or an array of up to 10,000) and defines only the tags that are not yet defined: a tag already in the catalog, or earlier in the array, is left exactly as it is, whatever the entry says. Every entry needs a `codec` (`400` without one). It answers `200` with an entry per entry of the body, in order, saying whether it created the tag:
+
+```sh
+curl -X POST localhost:8650/tags/create -H 'Content-Type: application/json' \
+  -H "Authorization: Bearer $(cat mqtt.token)" \
+  -d '[{"tag": "plant/area1/TI-101", "codec": "lossless"}, {"tag": "plant/area1/TI-102", "codec": "pla", "dev": 0.2}]'
+```
+
+```json
+[{"tag": "plant/area1/TI-101", "created": false}, {"tag": "plant/area1/TI-102", "created": true}]
+```
+
+It needs an `admin` token, or a `write` token [limited to a prefix](#1-make-tokens), and every entry's tag under the token's prefix, existing or not; otherwise the whole request is refused with `403`, naming the entry, and nothing is created. A `write` token that covers every tag cannot create tags: creating any tag at all is an administrator's right. Entries are checked and applied as `PUT /tags` applies them, all or none. The [connectors](mqtt.md#creating-tags) create their tags this way.
 
 ### Finding tags
 

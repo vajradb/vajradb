@@ -302,6 +302,7 @@ Each file is a tag, named after the file as `import` names it. Without files it 
 vajradb-cli settings suggested.jsonl
 vajradb-cli settings --dir ./data suggested.jsonl
 vajradb-cli settings --dry-run suggested.jsonl
+vajradb-cli settings --create-only suggested.jsonl
 ```
 
 Sets tags' settings on a server, or with `--dir` in a stopped data directory, from a file of `PUT /tags` bodies, one per line, as `suggest --out` writes them: `tag`, `codec`, `dev`, `step` and optionally `max_gap` and `retention` (in the server's or directory's time unit); `dev` and `step` may be left out for `lossless`, `state` and `string` tags, and a state tag names its set in `states`. A line may also define a [state set](tags.md#states-and-text), as a `PUT /states` body: `set` and `states`. Sets are defined before the tags, so a tag may name a set the file defines. Blank lines are skipped.
@@ -315,6 +316,8 @@ Sets tags' settings on a server, or with `--dir` in a stopped data directory, fr
 ```
 
 The whole file is checked first: a line that is not such a body (a metadata field too), an unknown codec, a set or settings the catalog refuses (see [Tags and compression](tags.md)) or a tag listed twice stops it, naming the line, before anything is set. Each tag keeps its `max_gap` and its [retention](server.md#keeping-history-for-a-set-time) unless its line sets them (a `retention` of `null` gives the tag the directory's period back, as in `PUT /tags`), and keeps its other metadata; a tag not in the catalog is defined (with `max_gap` 0 unless set). Through a server it goes through `PUT /tags`, 1,000 tags per request, each applied whole or not at all, so it needs an `admin` token. With `--dir`, the directory is locked as `import --dir` locks it, so it refuses while a server has it; a directory that does not exist is created, in milliseconds (a `--dry-run` needs it to exist). Readings already stored keep their settings; new settings apply from the next seal.
+
+`--create-only` defines only the tags not yet in the catalog and leaves every other tag exactly as it is, whatever its line says, then prints how many were created and kept. Through a server it goes through [`POST /tags/create`](server.md#creating-tags-only), so a `write` token limited to a prefix is enough for tags under it (state sets in the file still need an `admin` token). It is not taken with `--dry-run`.
 
 `--dry-run` makes every check the same way (through a server, [`PUT /tags?dry_run=true`](server.md#trying-a-change-first), so the token's tag prefix too), writes nothing, and prints what would change: `new`, `changed` or `unchanged` and the tag, then a line per field that would change, its old and new value as JSON (`null` when unset), and `dry run: nothing written` at the end:
 
