@@ -27,6 +27,9 @@ vajradb-mqtt --broker 127.0.0.1:1883 --server http://127.0.0.1:8650 \
 | `--token-file` | the `VAJRADB_TOKEN` variable | File holding the server's API token (a `write` token) |
 | `--name` | `vajradb-mqtt@HOST` | The connector's name in its [health tags](#health-tags), `_vajradb/connector/NAME/...`; give each connector on a machine its own, and keep it across restarts |
 | `--health-ms` | `60000` | How often it writes its health tags, in milliseconds; `0` for never |
+| `--create-tags` | off | Create the tags it reads that the server does not have, lossless; see [Creating tags](#creating-tags) |
+| `--create-rules` | none | File of rules choosing which tags to create and with what settings; implies `--create-tags` |
+| `--create-per-hour` | `100` | Most tags it creates in any hour |
 
 It prints `subscribed on HOST:PORT` each time it has connected and subscribed, and logs to standard error. If the broker goes away it reconnects every second. On SIGTERM or Ctrl-C it stops cleanly and exits 0 (see [Delivery](#delivery)).
 
@@ -54,13 +57,39 @@ VAJRADB_MQTT_PASSWORD=... vajradb-mqtt --broker broker.plant:8883 \
 
 ## Tags
 
-The connector never creates tags: a reading is stored only if its tag is in the server's [catalog](tags.md). Add the tags you want to keep, with their codec and error bound, before or while the connector runs. Readings of other tags are skipped: each such tag is logged once, and the counts are logged every minute. The connector reads the catalog when it sees a tag it does not know, at most every 10 seconds, so a newly added tag is picked up within about 10 seconds.
+Unless asked to (see [Creating tags](#creating-tags)), the connector creates no tags: a reading is stored only if its tag is in the server's [catalog](tags.md). Add the tags you want to keep, with their codec and error bound, before or while the connector runs. Readings of other tags are skipped: each such tag is logged once, and the counts are logged every minute. The connector reads the catalog when it sees a tag it does not know, at most every 10 seconds, so a newly added tag is picked up within about 10 seconds.
 
 | Style | Topic | Tag |
 |---|---|---|
 | Plain | `plant/area1/TI-101` | `plant/area1/TI-101` (the topic) |
 | Sparkplug B, node metric | `spBv1.0/factory/NDATA/edge1`, metric `Uptime` | `factory/edge1/Uptime` |
 | Sparkplug B, device metric | `spBv1.0/factory/DDATA/edge1/plc1`, metric `Temperature` | `factory/edge1/plc1/Temperature` |
+
+### Creating tags
+
+Where new topics should be kept without a person defining each tag first, the connector can create the tags it reads that the server does not have. Every connector takes the same options: the [OPC UA](opcua.md) and [Modbus](modbus.md) connectors too.
+
+```sh
+vajradb-mqtt --topic 'plant/#' --token-file /etc/vajradb/mqtt.token \
+  --create-rules /etc/vajradb/create.tsv --create-per-hour 100 ...
+```
+
+With `--create-tags`, every new tag is created lossless (every reading kept exactly). With `--create-rules FILE`, the rules choose which tags are created and with what [settings](tags.md#setting-a-tags-codec): one rule per line, `create` or `skip`, then tab-separated `tag=GLOB` and, for `create`, `codec=`, `dev=`, `step=` and `max_gap=` as `PUT /tags` takes them (`lossless` if no codec is given). The first rule a tag matches decides; a tag no rule matches is not created. In the glob, `*` is any part of one path level, `?` one character and `**` any number of levels. Blank lines and lines starting with `#` are skipped.
+
+```text
+# create.tsv: the first rule a tag matches decides
+skip	tag=plant/test/**
+create	tag=plant/**/TI-*	codec=swinging_door	dev=0.2	step=0.01
+create	tag=plant/**/FQ-*	codec=lossless
+create	tag=plant/**	codec=pla	dev=0.5	max_gap=60000
+```
+
+- **Through the server, with the connector's token.** Tags are created as `PUT /tags` creates them, so the token must be an `admin` one; a token [limited to a prefix](server.md#1-make-tokens) creates only tags under it. With a `write` token the server refuses: the connector logs it once (`creating tags forbidden`), creates nothing more until it restarts, and skips the readings of tags not in the catalog, as without `--create-tags`. A definition the server refuses (a `step` larger than twice `dev`, say) is logged, and that tag's readings are skipped.
+- **The first readings are kept.** A tag is created before the readings that named it are sent, so they are stored.
+- **A tag defined meanwhile keeps its settings.** The connector reads the catalog again just before creating, so a tag someone defined since it last looked is not changed.
+- **A cap an hour.** A broad topic filter can name a great many topics; the connector creates at most `--create-per-hour` tags in any hour (100 by default). When the cap is reached it logs it once, skips the readings of the tags it holds back, counts them in its [health tags](#health-tags) (`tags/capped`), and creates them once the hour has room again, as their readings keep coming. Each tag created is logged with its settings and counted (`tags/created`).
+
+Check what a rules file creates before using it: the connector's log names each tag it creates, and `GET /tags` shows them.
 
 ## Time
 
@@ -75,20 +104,21 @@ A topic outside `spBv1.0/` is a plain Unified Namespace topic, and its payload i
 | `21.5` | value 21.5, at the time the connector received it, Good |
 | `true` / `false` | value 1 / 0, at the time received, Good |
 | `{"value": 21.5}` | the same as `21.5` |
+| `"Running"` / `{"value": "Running"}` | text, for a [state or string tag](tags.md#states-and-text): a state's name or a string, at the time received, Good |
 | `{"value": 21.5, "timestamp": 1700000000000, "quality": 1073741824}` | value 21.5 at that time (milliseconds), with that [quality code](quality.md) (here Uncertain) |
 
-- `value` is a number or `true`/`false`.
+- `value` is a number, `true`/`false`, or a string. A string is text as it is, so `"21.5"` is the text `21.5`, which a numeric tag refuses (the server counts it as refused).
 - `timestamp` is whole milliseconds since the epoch; `timestamp_ms`, as United Manufacturing Hub writes it, works too. Without one, the time the connector received the message is used.
 - `quality` is an OPC UA status code, Good (0) if left out.
 - Other fields (units, descriptions) are ignored.
 
-Any other payload (text, a string such as `"21.5"`, an array, a timestamp as a date string) is skipped and counted as unreadable.
+Any other payload (text that is not JSON, an array, `null`, a timestamp as a date string) is skipped and counted as unreadable.
 
 ## Sparkplug B
 
 Topics under `spBv1.0/` are read as Sparkplug B (protobuf payloads, Sparkplug 3.0), as a listening application: the connector sends no commands and does not ask nodes to rebirth.
 
-- **Births and data.** Each numeric metric in `NBIRTH`, `DBIRTH`, `NDATA` and `DDATA` becomes a reading at the metric's timestamp, else the payload's, else the time received. Integer types, signed or not, floats and doubles are read by their data type; booleans are 1 and 0. Strings, data sets, templates and other non-numeric metrics are skipped and counted as unreadable.
+- **Births and data.** Each numeric metric in `NBIRTH`, `DBIRTH`, `NDATA` and `DDATA` becomes a reading at the metric's timestamp, else the payload's, else the time received. Integer types, signed or not, floats and doubles are read by their data type; booleans are 1 and 0. String and Text metrics are text readings, for a [state or string tag](tags.md#states-and-text). Data sets, templates and other metrics are skipped and counted as unreadable.
 - **Aliases.** Data messages may name metrics by the alias their birth gave them. The connector learns aliases and data types from births, so it needs to see a node's birth before its aliased data: start it before the edge nodes, or have them rebirth (from your SCADA or host application). Metrics with an alias it has not seen are skipped and counted. A metric sent by name without a data type, and with no birth, is read as signed if it is an integer.
 - **Quality.** A metric's `Quality` property is an OPC DA code, mapped onto an OPC UA code by its quality bits: 192 to 255 (Good) is Good (0), 64 to 127 (Uncertain) is Uncertain (`0x40000000`), anything else is Bad (`0x80000000`). Without the property a reading is Good. A metric sent as null is stored as Bad.
 - **Deaths.** When a node dies (`NDEATH`), every metric of the node and of its devices gets a Bad reading (`0x80000000`, value 0) at the time received, so the history shows the gap rather than interpolating across it; a device's death (`DDEATH`) does the same for its metrics. A node's death that carries the `bdSeq` of an earlier connection, not its latest birth, is ignored.
@@ -112,6 +142,7 @@ Every minute (`--health-ms`), the connector writes its own state as readings of 
 | `buffer/oldest_age_seconds` | How old the oldest reading in the buffer is, by its time; 0 when the buffer is empty |
 | `last_send_time` | When the server last took a batch, in seconds since the Unix epoch; written once one has been sent |
 | `process/cpu_seconds`, `process/resident_memory_bytes` | The connector's CPU time (user and system) and resident memory, as the server's metrics name them; Linux only |
+| `tags/created`, `tags/capped` | With [`--create-tags`](#creating-tags): tags created in the server's catalog, and tags held back because `--create-per-hour` was reached, since the connector started |
 
 The counters start again from 0 when the connector restarts. A full buffer drops health readings too, without counting them.
 

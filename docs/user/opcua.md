@@ -18,8 +18,15 @@ vajradb-opcua --endpoint opc.tcp://plc1:4840/ --nodes nodes.tsv \
 | `--token-file` | the `VAJRADB_TOKEN` variable | File holding the server's API token (`write` role), if the server [requires tokens](server.md#authentication-and-tls) |
 | `--name` | `vajradb-opcua@HOST` | The connector's name in its [health tags](#health-tags), `_vajradb/connector/NAME/...`; give each connector on a machine its own, and keep it across restarts |
 | `--health-ms` | `60000` | How often it writes its health tags, in milliseconds; `0` for never |
-| `--sampling-ms` | `1000` | How often the OPC UA server samples each node, in milliseconds; the server may choose a slower rate |
-| `--publishing-ms` | `1000` | How often the OPC UA server sends the changes it has sampled, in milliseconds |
+| `--create-tags` | off | Create the tags it reads that the server does not have, lossless; see [Creating tags](mqtt.md#creating-tags) |
+| `--create-rules` | none | File of rules choosing which tags to create and with what settings; implies `--create-tags` |
+| `--create-per-hour` | `100` | Most tags it creates in any hour |
+| `--discover` | none | [Discovery rules](#discovery-rules) whose variables it collects besides the node list, found again while it runs; see [Discover nodes while it runs](#discover-nodes-while-it-runs) |
+| `--discover-ms` | `3600000` | How often it browses again, in milliseconds (an hour) |
+| `--discover-root`, `--discover-depth`, `--discover-max-nodes` | `i=85`, `10`, `100000` | Where it browses from and how far, as `browse`'s `--root`, `--depth` and `--max-nodes` |
+| `--discovered` | `discovered.tsv` in the buffer directory | File it keeps the discovered nodes in |
+| `--sampling-ms` | `1000` | How often the OPC UA server samples each node without a [schedule](#schedules), in milliseconds; the server may choose a slower rate |
+| `--publishing-ms` | `1000` | How often the OPC UA server sends the changes it has sampled, in milliseconds (a schedule slower than this sends at its own interval) |
 | `--buffer` | `vajradb-opcua-buffer` | Directory of the on-disk buffer (see [Delivery](#delivery)); give each connector its own |
 | `--buffer-mb` | `1024` | Largest the buffer grows while the VajraDB server is unreachable, in megabytes |
 | `--batch-size` | `1000` | Readings in one request to the VajraDB server |
@@ -27,7 +34,7 @@ vajradb-opcua --endpoint opc.tcp://plc1:4840/ --nodes nodes.tsv \
 
 The [security and login options](#security-and-login) (`--security-mode`, `--security-policy`, `--pki`, `--user`, `--password-file`, `--user-cert`, `--user-key`) say how it connects to the OPC UA server; by default with security None and anonymously.
 
-It prints `subscribed to N of M nodes` once the OPC UA server has taken the subscription and answered for every node, and logs to standard error: each node the server refuses (an unknown node id, say), and each loss and return of the connection. A refused node is asked for again, after 5 seconds and then twice as long each time, up to a minute, for as long as the connector runs; when the connection comes back after a loss it is asked for at once, and the waits start again from 5 seconds; it logs `node ...: subscribed` once the server takes it, so a node the server gains later (a new PLC program, say) needs no restart. Some servers take a node they do not have yet and report its value Bad instead; that Bad value is stored, then the node's values once it exists. On SIGTERM or Ctrl-C it stops cleanly and exits 0 (see [Delivery](#delivery)).
+It prints `subscribed to N of M nodes` once the OPC UA server has taken the subscription and answered for every node turned on (those on a schedule once its first time has come), and logs to standard error: each node the server refuses (an unknown node id, say), and each loss and return of the connection. A refused node is asked for again, after 5 seconds and then twice as long each time, up to a minute, for as long as the connector runs; when the connection comes back after a loss it is asked for at once, and the waits start again from 5 seconds; it logs `node ...: subscribed` once the server takes it, so a node the server gains later (a new PLC program, say) needs no restart. Some servers take a node they do not have yet and report its value Bad instead; that Bad value is stored, then the node's values once it exists. On SIGTERM or Ctrl-C it stops cleanly and exits 0 (see [Delivery](#delivery)).
 
 To the VajraDB server it connects as the MQTT connector does: over HTTPS with a token when the server requires them (see [Authentication and TLS](server.md#authentication-and-tls)). To the OPC UA server it connects with security None and anonymously unless told otherwise: see [Security and login](#security-and-login).
 
@@ -92,6 +99,38 @@ ns=3;i=1001	plant/line2/FI-7
 ```
 
 Node ids are in the OPC UA text form: `ns=<namespace index>;s=<name>`, `;i=<number>`, `;g=<guid>` or `;b=<base64>`. A node or tag listed twice is an error, so the connector does not start.
+
+### Collection settings per node
+
+After the tag, a line may carry settings, each a tab and `key=value`, in any order. A line without them is collected as before: sampled every `--sampling-ms`, unscaled, every change sent.
+
+```text
+# node id	tag	settings
+schedule	fast	1000
+schedule	slow	60000	30000
+ns=2;s=Loop1.PV	plant/loop1/PV	schedule=fast	deadband=0.1
+ns=2;s=Tank3.Level	plant/tank3/level	schedule=slow	scale=0.01	offset=-5
+ns=2;s=Pump4.Speed	plant/pump4/speed	deadband=2%
+ns=2;s=Spare.Temp	plant/spare/TI-9	enabled=false
+```
+
+| Setting | |
+|---|---|
+| `schedule=NAME` | Sampled on the [schedule](#schedules) `NAME` instead of every `--sampling-ms` |
+| `enabled=false` | Kept in the list but not collected: no subscription, no readings, until the line says `enabled=true` (the default) or loses the setting and the list is [reloaded](#change-the-list-while-it-runs) |
+| `deadband=N` | The OPC UA server sends a value only when it differs from the last one sent by more than `N`, in the value's units |
+| `deadband=N%` | The same in percent (0 to 100) of the variable's range (its `EURange` property); a server that has no range for the variable refuses the node, which is logged and asked for again as any refused node |
+| `scale=X`, `offset=X` | The value stored is the value read × `scale` + `offset` (by default 1 and 0), as for the [Modbus connector](modbus.md#the-register-map); a Bad value is still stored as 0 |
+
+A deadband saves the OPC UA server's and the network's work for a noisy value; storage does not need it, since each tag keeps every value within its [error bound](tags.md#the-error-bound) anyway. A deadband wider than the tag's error bound drops changes the tag would have kept.
+
+An unknown setting, a value that does not parse, or a schedule not declared in the list is an error naming the line.
+
+### Schedules
+
+A schedule is a line `schedule`, its name, its interval in milliseconds and optionally an offset in milliseconds (0 by default, less than the interval), tab-separated, anywhere in the list. Its nodes are sampled every interval, at the offset past each whole multiple of the interval since midnight UTC, 1 January 1970: `schedule	slow	60000	30000` samples on the half minute, and an hourly schedule without an offset on the hour. Offsets keep schedules of one interval from all sampling at the same moment.
+
+Each schedule has a subscription of its own, which publishes at its interval or `--publishing-ms`, whichever is longer. Its nodes are subscribed at the schedule's next time, so the server samples them in step with it; a node the server refused and takes later samples from when it is taken. The OPC UA server decides when it samples, and may choose a slower rate than asked.
 
 ### Browse a server for its nodes
 
@@ -164,15 +203,33 @@ Programs change, and new nodes appear. With `--known nodes.tsv`, the connector's
 
 Writing to a temporary file and moving it keeps the last list if a run fails (the OPC UA server is down, say): `browse` exits non-zero and prints nothing then. With `--metadata FILE` it writes the new variables' descriptions and units too.
 
+### Discover nodes while it runs
+
+Where new nodes should be collected without review, the connector can run the discovery rules itself: with `--discover rules.tsv` it browses the server over its own session when it starts, every `--discover-ms` (an hour by default) and on each SIGHUP, and collects the variables the rules choose besides those of the node list.
+
+```sh
+vajradb-opcua --endpoint opc.tcp://plc1:4840/ --nodes /etc/vajradb/nodes.tsv \
+  --discover /etc/vajradb/rules.tsv --discover-ms 600000 \
+  --create-rules /etc/vajradb/create.tsv --token-file /etc/vajradb/opcua.token ...
+```
+
+- **New nodes** the rules choose are subscribed to on the default schedule, under the tag the rules give (`_2` added to one already used), and logged (`node ns=2;s=Pump7.Speed: discovered, tag "pumps/Pump7/Speed"`). A node the node list has is collected as the list says, never as a discovered one; to give a discovered node a schedule, deadband or scaling, add its line to the node list.
+- **Their tags.** With [`--create-tags` or `--create-rules`](mqtt.md#creating-tags), the tags of new nodes are created in the server's catalog with the settings the creation rules give, up to `--create-per-hour`; without, their readings are skipped until someone defines the tags, as for any tag.
+- **Nodes gone.** A discovered node the server no longer has, or the rules no longer choose, is dropped and logged (`no longer found by the discovery rules`); its tag and history stay in the server. When `--discover-depth` or `--discover-max-nodes` stops a browse early, the nodes found before that it did not reach are kept.
+- **Kept across restarts.** The discovered nodes are written to `--discovered` (by default `discovered.tsv` in the buffer directory) as a node list, `node id<TAB>tag`, each time they change, and read at start, so they are collected at once, before the first browse ends. A discovered node keeps its tag for as long as it is found, even if the rules would now name it otherwise.
+- **Rules reread.** Each browse reads the rules file again, so an edited file applies on the next SIGHUP; one that does not parse is logged and the nodes found before are kept. A browse that fails (the server is gone, say) is logged and tried at the next interval.
+
+Each browse reads the server's address space below `--discover-root` as `browse` does, so keep the interval long on a large server.
+
 ### Change the list while it runs
 
-On SIGHUP (`kill -HUP <pid>`, or `systemctl reload vajradb-opcua`) the connector rereads its node list: it subscribes to the nodes added, drops the nodes removed, and keeps the others subscribed as they are, so their values have no gap; a node whose tag changed stores its next values under the new tag. A node added sends its current value first, as at start. It logs each node added, removed or given another tag, and a line counting them. A list that cannot be read, or has a bad line, is refused with the reason (`line 3: ...`) and the connector keeps the list it had.
+On SIGHUP (`kill -HUP <pid>`, or `systemctl reload vajradb-opcua`) the connector rereads its node list: it subscribes to the nodes added or turned on, drops the nodes removed or turned off, and keeps the others subscribed as they are, so their values have no gap; a node whose tag changed stores its next values under the new tag. A node whose schedule or deadband changed, or whose schedule's interval or offset changed, is subscribed again with the new settings; a new scale or offset applies to the next value. A node added, turned on or subscribed again sends its current value first, as at start. It logs each node added, removed, given another tag or other settings, and a line counting them. A list that cannot be read, or has a bad line, is refused with the reason (`line 3: ...`) and the connector keeps the list it had.
 
-The connector never creates tags: a reading is stored only if its tag is in the server's [catalog](tags.md). Add the tags you want to keep, with their codec and error bound, before or while the connector runs; readings of other tags are skipped, as for the [MQTT connector](mqtt.md#tags).
+Unless asked to, the connector creates no tags: a reading is stored only if its tag is in the server's [catalog](tags.md). Add the tags you want to keep, with their codec and error bound, before or while the connector runs; readings of other tags are skipped, as for the [MQTT connector](mqtt.md#tags). With `--create-tags` or `--create-rules`, it creates them itself, as many as `--create-per-hour` allows: see [Creating tags](mqtt.md#creating-tags).
 
 ## Values, times and quality
 
-- **Values.** Booleans (stored as 1 and 0) and numbers of every OPC UA numeric type (`SByte` to `UInt64`, `Float`, `Double`) are stored. Anything else (strings, arrays, structures, an empty value, NaN) is skipped: each such node is logged once, and the skipped values are counted in the minute log line.
+- **Values.** Booleans (stored as 1 and 0) and numbers of every OPC UA numeric type (`SByte` to `UInt64`, `Float`, `Double`) are stored. An enumeration's value is its number (its code), which a [state tag](tags.md#states-and-text) whose set has the enumeration's codes and names stores as its state. Strings, and a LocalizedText's text, are text, for a string tag (or a state tag, as a state's name). Anything else (arrays, structures, an empty value, NaN) is skipped: each such node is logged once, and the skipped values are counted in the minute log line.
 - **Quality.** A value's status code is stored as its quality unchanged: OPC UA status codes are VajraDB's [quality codes](quality.md), so sub-codes such as `BadSensorFailure` and the info bits are kept. A Bad value (status `0x80000000` and up) has no value: it is stored as 0, whatever the OPC UA server sent with it.
 - **Time.** A reading's time is the value's source timestamp, else its server timestamp, else the time the connector received it, to the millisecond. The connector buffers milliseconds and sends them in the server's [time unit](server.md#time-unit), which it reads from the server: rounded down to whole seconds for a server in seconds.
 - **Changes, not samples.** OPC UA sends a node's value when it changes (value or status), not every sampling interval, so a steady value is stored once. The connector asks the OPC UA server to queue up to two publishing intervals' worth of samples per node, so a change between two publishes is not lost.
@@ -199,6 +256,7 @@ Every minute (`--health-ms`), the connector writes its own state as readings of 
 | `buffer/oldest_age_seconds` | How old the oldest reading in the buffer is, by its time; 0 when the buffer is empty |
 | `last_send_time` | When the server last took a batch, in seconds since the Unix epoch; written once one has been sent |
 | `process/cpu_seconds`, `process/resident_memory_bytes` | The connector's CPU time (user and system) and resident memory, as the server's metrics name them; Linux only |
+| `tags/created`, `tags/capped` | With [`--create-tags`](mqtt.md#creating-tags): tags created in the server's catalog, and tags held back because `--create-per-hour` was reached, since the connector started |
 
 The counters start again from 0 when the connector restarts. A full buffer drops health readings too, without counting them.
 
@@ -218,5 +276,7 @@ The connector defines its health tags in the server's catalog itself, lossless (
 ## Not yet
 
 - Reading the OPC UA server's history to fill an outage.
-- Strings, arrays and other non-numeric values; events and alarms.
+- Arrays and structures; events and alarms.
+- Defining state sets from the OPC UA server's enumerations: define them with [`PUT /states`](tags.md#states-and-text) or a [settings file](cli.md#settings).
+- Browsing for string variables: `browse` leaves them out, so add them to the node list by hand.
 - Running as a Windows service.

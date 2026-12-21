@@ -31,6 +31,13 @@ Times are in the data directory's [time unit](server.md) (`--unit`, milliseconds
 
 - `t` is a timestamp in UTC, in the directory's unit; `quality`, `duration` and `max_gap` are 64-bit integers, `duration` and `max_gap` in the directory's unit; `value`, `average`, `integral`, `dev` and `step` are doubles. `quality` is the [quality code](quality.md).
 - **`value` is null where the quality is Bad**, so aggregates such as `avg(value)` and `count(value)` skip Bad values. Over HTTP, `recorded`, `plot` and `/snapshot` give a Bad stored point's value as stored (0) unless asked for `bad=null`; otherwise every value is the same as over HTTP, bit for bit, with the same error bound.
+- A [state or string tag](tags.md#states-and-text)'s `value` is its code, a whole number (null where Bad). `text(tag, value)` gives its name: the state's name or the string, null for a numeric tag. `time_weighted` and `stats` refuse such tags:
+
+  ```sql
+  SELECT t, text('plant/area1/pump3/state', value) AS state
+  FROM recorded('plant/area1/pump3/state', now() - interval '1 day', now())
+  ```
+
 - `interpolated` outside the stored points gives a row with `value` and `quality` both null, as over HTTP.
 - The arguments must be constants: a tag name in single quotes, then timestamps (`TIMESTAMP '2026-01-01T00:00:00'`, `now() - interval '1 hour'`; one without a zone is UTC), intervals (`interval '1 minute'`, not months, which vary in length) or whole numbers. They may be expressions of constants and `now()`. To query a list of tags, `UNION ALL` one call per tag, or `JOIN` them on `t`.
 - A `start` or `end` finer than the directory's unit is rounded inwards (`start` up, `end` down), which keeps exactly the stored points the range holds, so `now()`, which has nanoseconds, works in any directory; the answer's `t` column says the times used. An interval must be a whole number of the unit (in a millisecond directory, `interval '1 microsecond'` is refused), and every time must be within the unit's range.

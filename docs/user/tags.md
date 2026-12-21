@@ -39,7 +39,7 @@ How much space this saves depends on the data. On eight public datasets, at 1% o
 
 ## Setting a tag's codec
 
-A tag must be in the catalog before readings for it are accepted. The catalog ([Data on disk](data-on-disk.md#the-catalog)) holds each tag's name, codec (`swinging_door`, `pla`, `deadband` or `lossless`), `dev`, `step` and `max_gap`:
+A tag must be in the catalog before readings for it are accepted. The catalog ([Data on disk](data-on-disk.md#the-catalog)) holds each tag's name, codec (`swinging_door`, `pla`, `deadband` or `lossless`, or `state` and `string` for [states and text](#states-and-text)), `dev`, `step` and `max_gap`:
 
 ```text
 tag                 codec          dev  step  max_gap
@@ -49,6 +49,32 @@ plant/area1/FQ-200  lossless       0    0     0
 ```
 
 `dev` must be at least 0, `step` from 0 to twice `dev`, and `max_gap` at least 0; all three are ignored for lossless tags. Tag names can be up to 65,535 bytes and contain anything but control characters. Tags are added or changed through the server (`PUT /tags`, see [Running the server](server.md)), with `vajradb-cli import --codec`, or from a file with `vajradb-cli settings`, through a server or into a stopped directory with `--dir` (see [The command-line tool](cli.md)). A change of settings takes effect at the tag's next sealed block.
+
+## States and text
+
+Plants record states as well as measurements: a pump Running, Stopped or Tripped, a batch phase, a recipe name, an operator's comment. Two kinds of tag hold them:
+
+- A **state tag** (`codec` `state`) takes its values from a named **state set**, each state a name and a whole-number code: `PumpState` with `Stopped` 0, `Running` 1, `Tripped` 2. Readings are written as a state's name or its code, as a PLC or an OPC UA enumeration gives it, and every answer gives the name.
+- A **string tag** (`codec` `string`) takes any text, up to 65,535 bytes: a recipe name, a batch id, a comment.
+
+Both keep every reading exactly, and hold each value until the next, as a step tag does: a trend draws them as bands, and an interpolated value is the state or text at that time. `dev`, `step` and `max_gap` are ignored. A reading with a Bad [quality](quality.md) holds no value: its state or text is answered as null, and its quality is kept. They have no averages, totals or statistics: `/time-weighted` and `/stats` refuse them.
+
+A state set is defined before the tags that use it, with `PUT /states` (role `admin`):
+
+```sh
+curl -X PUT localhost:8650/states -H 'Content-Type: application/json' \
+  -d '{"set": "PumpState", "states": {"Stopped": 0, "Running": 1, "Tripped": 2}}'
+curl -X PUT localhost:8650/tags -H 'Content-Type: application/json' \
+  -d '{"tag": "plant/area1/pump3/state", "codec": "state", "states": "PumpState"}'
+curl -X PUT localhost:8650/tags -H 'Content-Type: application/json' \
+  -d '{"tag": "plant/area1/batch/recipe", "codec": "string"}'
+```
+
+`PUT /states` takes one set or an array of them. Names may not be empty or hold control characters, no two states of a set share a name or a code, and codes are whole numbers from -2^53 to 2^53. Putting a set again changes it: states may be added and renamed, but a code once in a set stays in it (a set that leaves one out is refused with `400`), since readings already stored may hold it. A token limited to a prefix of tags cannot change sets, which any tag may use. `GET /states` lists the sets, and `GET /tags` gives a state tag's set as `states`. A set is shared by every tag that names it: renaming a state renames it in every answer, past readings included.
+
+A tag's kind never changes: a numeric tag cannot become a state or string tag, nor the other way, nor a state tag take another set (`400`); define a new tag instead.
+
+A data directory that holds a state set, a state tag or a string tag is not opened by VajraDB 0.7, which refuses it at start. One without them opens in either.
 
 ## Names, paths and metadata
 

@@ -72,9 +72,9 @@ On a loopback address (`127.0.0.1`, the default, or `[::1]`), the server answers
 
 | Role | May |
 |---|---|
-| `read` | Query: `GET /tags`, `/browse`, `/server`, `/metrics`, `/snapshot`, `/recorded`, `/interpolated`, `/plot`, `/time-weighted`, `/stats`, `/wide`, [`/subscribe`](#subscribing-to-new-readings), [SQL](sql.md) and [MCP](mcp.md) (`/mcp`) |
+| `read` | Query: `GET /tags`, `/states`, `/browse`, `/server`, `/metrics`, `/snapshot`, `/recorded`, `/interpolated`, `/plot`, `/time-weighted`, `/stats`, `/wide`, [`/subscribe`](#subscribing-to-new-readings), [SQL](sql.md) and [MCP](mcp.md) (`/mcp`) |
 | `write` | What `read` may, and write readings (all tags, or [those starting with a prefix](#1-make-tokens)): `POST /points` and MCP's `write_readings`. For connectors and importers |
-| `admin` | What `write` may, and change and delete tags (their metadata too): `PUT /tags`, `DELETE /tags`, `POST /tags/rename`, `POST /purge` and MCP's `define_tag`, `rename_tag`, `delete_tag` and `purge` |
+| `admin` | What `write` may, and change and delete tags (their metadata too) and state sets: `PUT /tags`, `DELETE /tags`, `POST /tags/rename`, `PUT /states`, `POST /purge` and MCP's `define_tag`, `rename_tag`, `delete_tag` and `purge` |
 
 A request without a token, or with one the server does not know, gets `401 Unauthorized`; a known token whose role is too low gets `403 Forbidden`. Only the [web page](web.md)'s own files (`/` and `/ui/`) are served without a token: they hold no data, and the page asks for a token to read any.
 
@@ -147,7 +147,7 @@ curl -X PUT localhost:8650/tags -H 'Content-Type: application/json' \
 curl localhost:8650/tags
 ```
 
-`codec` is one of `swinging_door`, `pla`, `deadband` or `lossless` (which needs no `dev` or `step`). `max_gap`, the maximum time between stored points, is optional (default 0, none). Putting a tag that exists changes its settings; readings already received keep the old settings until the next seal.
+`codec` is one of `swinging_door`, `pla`, `deadband` or `lossless` (which needs no `dev` or `step`), or `state` (with `states`, the name of a state set) or `string` for [states and text](tags.md#states-and-text); `PUT /states` defines state sets and `GET /states` lists them. `max_gap`, the maximum time between stored points, is optional (default 0, none). Putting a tag that exists changes its settings; readings already received keep the old settings until the next seal.
 
 ### Metadata
 
@@ -307,6 +307,7 @@ curl -X POST localhost:8650/points -H 'Content-Type: application/json' -d '[
 
 - `t` is a whole number in the server's [time unit](#time-unit), milliseconds since the Unix epoch unless the directory was created with another.
 - `q` is the [quality code](quality.md), 0 (Good) if left out.
+- `v` is a number, or for a [state tag](tags.md#states-and-text) a state's name (or its code) and for a string tag a string: `{"tag": "plant/area1/pump3/state", "t": 1000, "v": "Running"}`. A string for a numeric tag, a number for a string tag, or a name or code not in a state tag's set is rejected. A Bad reading of a state or string tag holds no value, so its `v` is not checked.
 - The answer, `204 No Content`, comes once the batch is on disk.
 - Readings may come in any order. One not later than its tag's last reading is **late**: it is stored exactly (not compressed) and merged in when the tag is read, older than sealed readings or not. A late reading at a time that already has one replaces it; of two at one time, the last written wins.
 - If any reading in a batch is rejected (unknown tag, a value that is not a number), the whole batch is rejected with `400` and a message, and nothing is stored.
@@ -315,7 +316,7 @@ curl -X POST localhost:8650/points -H 'Content-Type: application/json' -d '[
 
 ## Queries
 
-Every query takes the tag as `tag`, URL-encoded (`/` is `%2F`), and a time range `start` to `end`, both included. Points come back as `{"t": ..., "v": ..., "q": ...}`, `t` a whole number in the [time unit](#time-unit).
+Every query takes the tag as `tag`, URL-encoded (`/` is `%2F`), and a time range `start` to `end`, both included. Points come back as `{"t": ..., "v": ..., "q": ...}`, `t` a whole number in the [time unit](#time-unit). A [state or string tag](tags.md#states-and-text)'s `v` is its state's name or its text, null where Bad, in every answer (`/wide` and `/subscribe` too); `/time-weighted` and `/stats` refuse such tags with `400`.
 
 `start` and `end` are each a whole number in the time unit or an RFC 3339 timestamp with `Z` or an offset (`2026-01-01T00:00:00Z`, `2026-01-01T01:00:00+01:00`; URL-encode `+` as `%2B`), converted exactly. A timestamp finer than the unit is rounded inwards (`start` up, `end` down), as in [SQL](sql.md) and [MCP](mcp.md): stored times are whole units, so the range holds exactly the points it would at the finer time, and a dashboard's millisecond times work in a directory in seconds. A time that is neither, or beyond the unit's range, is refused with `400` naming the parameter.
 

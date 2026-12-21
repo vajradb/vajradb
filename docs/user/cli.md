@@ -23,7 +23,7 @@ vajradb-cli import --tag plant/area1/TI-101 --codec swinging_door --dev 0.5 TI-1
 vajradb-cli import TI-101.csv TI-102.csv     # tags named after the files, already defined
 ```
 
-Each file is one tag's series, in the same formats as the benchmark reads: `timestamp,value` per line (integer timestamps, strictly increasing) or just `value` (timestamps 0, 1, 2, ...); a header line is skipped, and commas, semicolons or tabs separate the fields. A third column, `timestamp,value,quality`, gives each reading's [quality code](quality.md), an OPC UA status code in decimal (`2147483648`) or hex (`0x80000000`); without it, readings get Good quality.
+Each file is one tag's series, in the same formats as the benchmark reads: `timestamp,value` per line (integer timestamps, strictly increasing) or just `value` (timestamps 0, 1, 2, ...); a header line is skipped, and commas, semicolons or tabs separate the fields. A third column, `timestamp,value,quality`, gives each reading's [quality code](quality.md), an OPC UA status code in decimal (`2147483648`) or hex (`0x80000000`); without it, readings get Good quality. A value that is not a number is text, for a [state or string tag](tags.md#states-and-text): a state's name or a string (without a comma, semicolon or tab in it; an exported CSV file quotes any text).
 
 A file that `export` wrote imports back as it is: a `.parquet` file, or a CSV file whose header line is an export's (`tag,t_ms,value,quality`, or `tag,t,value,quality` from before exports named their unit). Each row goes to the tag it names (so `--tag` is not taken), with its quality, and its time is converted from the unit the file names to the server's or directory's, as `--unit` would (a `--unit` naming another unit is refused; for an export from before units were named, `--unit` says what it is in, and without it the times go in as they are). Into lossless tags, the readings, Bad ones included, come back bit for bit:
 
@@ -32,12 +32,14 @@ vajradb-cli export --server http://old:8650 all.csv
 vajradb-cli import --server http://new:8650 --codec lossless all.csv
 ```
 
+State and string tags import as they were exported: in CSV their names and strings, in Parquet the `text` column (below). A value a tag's kind does not take, text for a numeric tag, a number for a string tag, or a name or code the state tag's set does not have, stops the import with its line before anything is written. A state tag's set is defined first, with [`settings`](#settings).
+
 Parquet written by other tools (pyarrow, pandas, Polars, DuckDB, Spark) imports the same way if it has the export's columns: `tag` as text (any Arrow string type, dictionary-encoded or not), `t` a timestamp in any unit (with or without a time zone; converted exactly, as `--unit` would) or a 64-bit integer (no unit: give `--unit`, or the times go in as they are), `value` a 64-bit float and `quality` a 32-bit unsigned integer, none of them null; compressed with zstd or Snappy, or not at all. A new directory (`--dir`) takes the unit of the first file's `t`, its metadata's for an export of a directory in seconds (see [export](#export)).
 
 | Option | Default | |
 |---|---|---|
 | `--tag` | the file's name without its extension | The tag; only with a single file |
-| `--codec` | | `swinging_door`, `pla`, `deadband` or `lossless`: define the tag (or change its settings) before importing; through a server, 1,000 tags per `PUT /tags` request. Without it the tag must already exist |
+| `--codec` | | `swinging_door`, `pla`, `deadband`, `lossless` or `string`: define the tag (or change its settings) before importing; through a server, 1,000 tags per `PUT /tags` request. Without it the tag must already exist |
 | `--dev` | 0 | The error bound |
 | `--step` | the largest power of ten no bigger than `dev / 4` | The grid step (see [Tags and compression](tags.md)) |
 | `--max-gap` | 0 (none) | The maximum time between stored points, in the file's time unit (see [Tags and compression](tags.md)) |
@@ -68,7 +70,7 @@ vajradb-cli settings --dir data settings.jsonl
 vajradb-cli import --dir data --parallel <(gen --part 0/2) <(gen --part 1/2)
 ```
 
-- Each tag's readings must all be in one file, in increasing time. Into a directory, a tag found in a second file is refused.
+- Each tag's readings must all be in one file, in increasing time. Into a directory, a tag found in a second file is refused, and so is a state or string tag: import those without `--parallel`.
 - The tags must be in the catalog already, so `--codec` is not taken: define them first with [`settings`](#settings), which also creates a new directory.
 - Each line is checked as it is read, not in a pass before, so a bad line, an unknown tag or a time too far ahead stops the import, naming its file and line, and the readings before it are kept, sealed into the directory or stored by the server. Fix the file and import the rest from after the last reading kept.
 - Into a directory, each file's readings not yet sealed into it are kept in a log in the temporary directory (`TMPDIR`, `/tmp` by default): up to about a million readings, about 25 MB, per file at a time. So the temporary directory needs about 25 MB free for each file given, 400 MB for 16 files. Each log is removed when its file is done.
@@ -92,6 +94,9 @@ vajradb-cli export --dir /var/lib/vajradb everything.parquet   # the server stop
 | `t` (CSV: `t_s`, `t_ms`, `t_us` or `t_ns`) | timestamp in the directory's unit, UTC | Timestamp |
 | `value` | 64-bit float | The stored value, decoded exactly |
 | `quality` | 32-bit unsigned integer | [Quality code](quality.md) |
+| `text` | text | Only in Parquet, and only if the export holds a [state or string tag](tags.md#states-and-text): its state's name or string, `value` then being empty (null); null for numeric tags |
+
+A state or string tag's values are its states' names and its strings: in CSV in `value`, always quoted (`"Running"`), so that text never reads as a number; in Parquet in `text`. Its Bad readings have no value (empty, or null in both columns). An export without such tags has the same columns as before.
 
 The file's extension picks the format: `.parquet` (zstd-compressed) or `.csv` (with a header line; tag names holding a comma or quote are quoted). Both say the unit of their times, the server's or directory's (see [Time unit](server.md#time-unit)): in Parquet, `t` is a UTC timestamp in that unit, Parquet's own `TIMESTAMP` type, which any Parquet reader (DuckDB, pyarrow, Polars, Spark) reads as a timestamp. Parquet has no timestamp type for seconds, so a directory in seconds exports `t` as a millisecond timestamp, the same instants exactly, and names its unit in `t`'s field metadata (`vajradb:time_unit` = `s`), so that importing the file into a new directory creates it in seconds. In CSV, the time column's name says it: `t_ms` holds milliseconds since the Unix epoch. The rows are the tag's stored points as `GET /recorded` returns them over all time: sealed and unsealed, with late readings merged in. A lossless tag's values come back bit for bit, in both formats; a bounded tag's are the stored points, within its `dev` of the readings.
 
@@ -111,7 +116,7 @@ vajradb-cli export --wide 60000 --start 1767225600000 --end 1767312000000 \
 | Column | Type | |
 |---|---|---|
 | `t` (CSV: `t_ms` and the like) | timestamp in the directory's unit, UTC, as above | The time |
-| `<tag>` | 64-bit float, empty (null) where Bad or outside the tag's stored points | The tag's value |
+| `<tag>` | 64-bit float, empty (null) where Bad or outside the tag's stored points; text for a state or string tag (quoted in CSV) | The tag's value |
 | `<tag>.q` | 32-bit unsigned integer, empty (null) outside the tag's stored points | Its [quality code](quality.md) |
 
 A Bad value is empty, so training data never takes a Bad reading's stored 0 for a measurement; its quality says why. Two columns may not share a name (a tag `t`, or tags `a` and `a.q` together). The file is written a page of about `--page` values (rows times tags) at a time, each page one `GET /wide` request or, with `--dir`, the same query read from the stopped directory, so both give the same file. Wide files are for analysis; `import` does not read them.
@@ -299,14 +304,17 @@ vajradb-cli settings --dir ./data suggested.jsonl
 vajradb-cli settings --dry-run suggested.jsonl
 ```
 
-Sets tags' settings on a server, or with `--dir` in a stopped data directory, from a file of `PUT /tags` bodies, one per line, as `suggest --out` writes them: `tag`, `codec`, `dev`, `step` and optionally `max_gap` and `retention` (in the server's or directory's time unit). Blank lines are skipped.
+Sets tags' settings on a server, or with `--dir` in a stopped data directory, from a file of `PUT /tags` bodies, one per line, as `suggest --out` writes them: `tag`, `codec`, `dev`, `step` and optionally `max_gap` and `retention` (in the server's or directory's time unit); `dev` and `step` may be left out for `lossless`, `state` and `string` tags, and a state tag names its set in `states`. A line may also define a [state set](tags.md#states-and-text), as a `PUT /states` body: `set` and `states`. Sets are defined before the tags, so a tag may name a set the file defines. Blank lines are skipped.
 
 ```text
 {"tag":"TI-101","codec":"swinging_door","dev":0.5,"step":0.1}
 {"tag":"FI-7","codec":"pla","dev":2,"step":0.1,"max_gap":60000}
+{"set":"PumpState","states":{"Stopped":0,"Running":1,"Tripped":2}}
+{"tag":"P-101/state","codec":"state","states":"PumpState"}
+{"tag":"batch/recipe","codec":"string"}
 ```
 
-The whole file is checked first: a line that is not such a body (a metadata field too), an unknown codec, settings the catalog refuses (see [Tags and compression](tags.md)) or a tag listed twice stops it, naming the line, before anything is set. Each tag keeps its `max_gap` and its [retention](server.md#keeping-history-for-a-set-time) unless its line sets them (a `retention` of `null` gives the tag the directory's period back, as in `PUT /tags`), and keeps its other metadata; a tag not in the catalog is defined (with `max_gap` 0 unless set). Through a server it goes through `PUT /tags`, 1,000 tags per request, each applied whole or not at all, so it needs an `admin` token. With `--dir`, the directory is locked as `import --dir` locks it, so it refuses while a server has it; a directory that does not exist is created, in milliseconds (a `--dry-run` needs it to exist). Readings already stored keep their settings; new settings apply from the next seal.
+The whole file is checked first: a line that is not such a body (a metadata field too), an unknown codec, a set or settings the catalog refuses (see [Tags and compression](tags.md)) or a tag listed twice stops it, naming the line, before anything is set. Each tag keeps its `max_gap` and its [retention](server.md#keeping-history-for-a-set-time) unless its line sets them (a `retention` of `null` gives the tag the directory's period back, as in `PUT /tags`), and keeps its other metadata; a tag not in the catalog is defined (with `max_gap` 0 unless set). Through a server it goes through `PUT /tags`, 1,000 tags per request, each applied whole or not at all, so it needs an `admin` token. With `--dir`, the directory is locked as `import --dir` locks it, so it refuses while a server has it; a directory that does not exist is created, in milliseconds (a `--dry-run` needs it to exist). Readings already stored keep their settings; new settings apply from the next seal.
 
 `--dry-run` makes every check the same way (through a server, [`PUT /tags?dry_run=true`](server.md#trying-a-change-first), so the token's tag prefix too), writes nothing, and prints what would change: `new`, `changed` or `unchanged` and the tag, then a line per field that would change, its old and new value as JSON (`null` when unset), and `dry run: nothing written` at the end:
 

@@ -17,13 +17,16 @@ vajradb-modbus --map map.tsv \
 | `--token-file` | the `VAJRADB_TOKEN` variable | File holding the server's API token (`write` role), if the server [requires tokens](server.md#authentication-and-tls) |
 | `--name` | `vajradb-modbus@HOST` | The connector's name in its [health tags](#health-tags), `_vajradb/connector/NAME/...`; give each connector on a machine its own, and keep it across restarts |
 | `--health-ms` | `60000` | How often it writes its health tags, in milliseconds; `0` for never |
+| `--create-tags` | off | Create the tags it reads that the server does not have, lossless; see [Creating tags](mqtt.md#creating-tags) |
+| `--create-rules` | none | File of rules choosing which tags to create and with what settings; implies `--create-tags` |
+| `--create-per-hour` | `100` | Most tags it creates in any hour |
 | `--timeout-ms` | `1000` | Longest a device may take to accept a connection or answer a read, in milliseconds |
 | `--buffer` | `vajradb-modbus-buffer` | Directory of the on-disk buffer (see [Delivery](#delivery)); give each connector its own |
 | `--buffer-mb` | `1024` | Largest the buffer grows while the VajraDB server is unreachable, in megabytes |
 | `--batch-size` | `1000` | Readings in one request to the VajraDB server |
 | `--batch-ms` | `1000` | Longest a reading waits before it is sent, in milliseconds |
 
-It prints `polling N tags on M devices` once it has read the map, and logs to standard error each device that stops answering and answers again, and each read a device refuses. On SIGTERM or Ctrl-C it stops cleanly and exits 0 (see [Delivery](#delivery)).
+It prints `polling N tags on M devices` once it has read the map (the tags turned off not counted), and logs to standard error each device that stops answering and answers again, and each read a device refuses. On SIGTERM or Ctrl-C it stops cleanly and exits 0 (see [Delivery](#delivery)).
 
 To the VajraDB server it connects as the other connectors do: over HTTPS with a token when the server requires them (see [Authentication and TLS](server.md#authentication-and-tls)). Modbus itself has no login or encryption: keep the devices on a trusted network.
 
@@ -88,13 +91,34 @@ Several devices may share a link: unit ids behind one TCP gateway, or several de
   The server stores every value as a 64-bit float, which holds integers exactly up to 2^53 (9,007,199,254,740,992); a `u64` or `i64` beyond that is stored as the nearest float, off by at most one part in 2^53.
 - **Scale and offset**: the value stored is the raw value times the scale plus the offset, so a temperature sent in tenths of a degree is `0.1`, and one sent as hundredths offset by 40 degrees is `0.01	-40`. Both default to no change (1 and 0).
 
-A device or tag listed twice, a tag naming a device not in the map, a coil that is not `bool`, `-swap` on a 16-bit type or `-byteswap` on a Boolean, or a value running past address 65535 (a 32-bit value at 65535, a 64-bit one from 65533) is an error, naming the line, so the connector does not start.
+### Schedules and turning a tag off
 
-The connector never creates tags: a reading is stored only if its tag is in the server's [catalog](tags.md). Add the tags you want to keep, with their codec and error bound, before or while the connector runs; readings of other tags are skipped, as for the [MQTT connector](mqtt.md#tags).
+A tag line may end with settings, each a tab and `key=value`, after the tag:
+
+```text
+# schedule	name	every (ms)	[offset (ms)]
+schedule	fast	1000
+schedule	slow	60000	30000
+
+boiler	holding	0	f32	plant/boiler/TI-101	schedule=fast
+boiler	input	20	u16	0.01	plant/boiler/LI-120	schedule=slow
+boiler	input	21	u16	plant/boiler/spare	enabled=false
+```
+
+| Setting | |
+|---|---|
+| `schedule=NAME` | Read on the schedule `NAME` instead of at the device's interval |
+| `enabled=false` | Kept in the map but not read, until the line says `enabled=true` (the default) or loses the setting and the map is [reloaded](#change-the-map-while-it-runs) |
+
+A schedule is a line `schedule`, its name, its interval in milliseconds and optionally an offset in milliseconds (0 by default, less than the interval). Its tags are read every interval, at the offset past each whole multiple of the interval since midnight UTC, 1 January 1970: `schedule	slow	60000	30000` reads on the half minute, and an hourly schedule without an offset on the hour. Offsets keep schedules of one interval from all reading at the same moment. A device's tags on one schedule are read together (see [How it reads](#how-it-reads)), apart from its tags on another schedule or at the device's interval. A line starting with `schedule` with three or four fields is a schedule; a device may still be called `schedule`, as its tag lines have at least five fields.
+
+A device or tag listed twice, a tag naming a device or schedule not in the map, a setting given twice or whose value does not parse, a coil that is not `bool`, `-swap` on a 16-bit type or `-byteswap` on a Boolean, or a value running past address 65535 (a 32-bit value at 65535, a 64-bit one from 65533) is an error, naming the line, so the connector does not start.
+
+Unless asked to, the connector creates no tags: a reading is stored only if its tag is in the server's [catalog](tags.md). Add the tags you want to keep, with their codec and error bound, before or while the connector runs; readings of other tags are skipped, as for the [MQTT connector](mqtt.md#tags). With `--create-tags` or `--create-rules`, it creates them itself, as many as `--create-per-hour` allows: see [Creating tags](mqtt.md#creating-tags).
 
 ### How it reads
 
-Each poll reads a device's tags in as few requests as Modbus allows: tags of one kind whose registers touch or overlap share a request, up to 125 registers or 2000 coils or discrete inputs. A 32- or 64-bit value is never split between two requests. Registers between two tags are not read (devices often refuse registers they do not have), so list neighbouring registers to read them together. Each poll of a device starts its interval after the last poll was due; if a poll takes longer than the interval, the polls it missed are skipped, not made up.
+Each poll reads a device's tags in as few requests as Modbus allows: tags of one kind and one schedule whose registers touch or overlap share a request, up to 125 registers or 2000 coils or discrete inputs. A 32- or 64-bit value is never split between two requests. Registers between two tags are not read (devices often refuse registers they do not have), so list neighbouring registers to read them together. Each poll of a device starts its interval after the last poll was due; if a poll takes longer than the interval, the polls it missed are skipped, not made up. Tags on a schedule are read at the schedule's times, by the system clock; one missed is likewise skipped. A device's polls on its interval and on each schedule share its link's connection, one request at a time.
 
 ### Change the map while it runs
 
@@ -124,6 +148,7 @@ Every minute (`--health-ms`), the connector writes its own state as readings of 
 | `buffer/oldest_age_seconds` | How old the oldest reading in the buffer is, by its time; 0 when the buffer is empty |
 | `last_send_time` | When the server last took a batch, in seconds since the Unix epoch; written once one has been sent |
 | `process/cpu_seconds`, `process/resident_memory_bytes` | The connector's CPU time (user and system) and resident memory, as the server's metrics name them; Linux only |
+| `tags/created`, `tags/capped` | With [`--create-tags`](mqtt.md#creating-tags): tags created in the server's catalog, and tags held back because `--create-per-hour` was reached, since the connector started |
 
 The counters start again from 0 when the connector restarts. A full buffer drops health readings too, without counting them.
 

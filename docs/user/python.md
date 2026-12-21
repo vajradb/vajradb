@@ -38,7 +38,7 @@ Each query takes one tag or a list of up to 100, and a range `start` to `end`, b
 | `snapshot(tags)` | Each tag's current value |
 | `wide(tags, start, end, interval)` | One table with a row per time on the grid and a column per tag, as [`GET /wide`](server.md#wide-tables) answers: `t`, then each tag's value under its name and quality under the name with `.q`. Read in pages, so no bound on the rows; `start` and `end` finer than the unit raise `ValueError` |
 
-The points come as a table of `tag`, `t` (a UTC timestamp in the directory's unit), `v` (a double) and `q` (the [quality code](quality.md)); `v` is null where the quality is Bad, as in SQL. See [How values are read](server.md#queries) for what each query answers.
+The points come as a table of `tag`, `t` (a UTC timestamp in the directory's unit), `v` (a double) and `q` (the [quality code](quality.md)); `v` is null where the quality is Bad, as in SQL. When a point holds text, a [state or string tag](tags.md#states-and-text)'s state name or string, the table gains a `text` column holding it, `v` being null there; `wide` gives such a tag's column as text. `time_weighted` raises `Error` (400) for them. See [How values are read](server.md#queries) for what each query answers.
 
 ```python
 from datetime import datetime, timedelta, timezone
@@ -57,6 +57,9 @@ The catalog:
 | `tags()` | Every tag: `tag`, `codec`, `dev`, `step`, `max_gap`, `description`, `unit`, `labels` (a map), `stale_after`, `retention` (the tag's own period, null when it takes the server's) |
 | `find_tags(search, path=None, limit=None)` | The tags whose name, description, unit or labels contain `search`, ignoring case, under `path`; at most `limit` (default 100), with a warning if more match. With `stale=True`, only [stale tags](server.md#finding-stale-tags) (or, with `stale_after=AGE`, those not updated within `AGE`), with `last`, their current value's time |
 | `browse(path=None)` | What is directly beneath `path`: a dict of `paths` (a table of `path` and the number of `tags` under it), `tags` (a table as `tags()` gives) and `truncated` |
+| `states()` | Every [state set](tags.md#states-and-text), a row per state: `set`, `state` (its name), `code` |
+
+`tags()` also gives `states`, a state tag's set.
 
 ## SQL
 
@@ -72,7 +75,7 @@ hourly = db.sql("""
 
 ## Writing
 
-`write(readings)` writes readings (role `write`): a list of dicts with `tag`, `t`, `v` and optionally `q` (0, Good, if left out), or a table with those columns: a `pyarrow.Table`, or a pandas or Polars DataFrame. `t` is a whole number in the time unit, a `datetime`, an RFC 3339 string or a timestamp column; one finer than the unit raises `ValueError` rather than being rounded. The tags must be defined first.
+`write(readings)` writes readings (role `write`): a list of dicts with `tag`, `t`, `v` (a number; for a state tag a state's name or code, for a string tag a string) and optionally `q` (0, Good, if left out), or a table with those columns: a `pyarrow.Table`, or a pandas or Polars DataFrame. `t` is a whole number in the time unit, a `datetime`, an RFC 3339 string or a timestamp column; one finer than the unit raises `ValueError` rather than being rounded. The tags must be defined first.
 
 ```python
 db.write([
@@ -89,6 +92,14 @@ The readings go in requests of 10,000, each stored whole or refused whole, as [`
 ```python
 db.define("plant/area1/TI-101", codec="swinging_door", dev=0.5, step=0.1,
           description="Boiler 1 outlet temperature", unit="degC", labels={"area": "1"})
+```
+
+`define_states(name, states)` defines a state set or changes it (role `admin`), as `PUT /states` does: `states` a dict of each state's name to its code. A state tag names it: `define(tag, codec="state", states=name)`; a string tag is `codec="string"`.
+
+```python
+db.define_states("PumpState", {"Stopped": 0, "Running": 1, "Tripped": 2})
+db.define("plant/area1/P-101/state", codec="state", states="PumpState")
+db.write([{"tag": "plant/area1/P-101/state", "t": 1767225600000, "v": "Running"}])
 ```
 
 `delete_tag(tag)` deletes a tag and `purge()` removes deleted tags' history from disk (role `admin`; `purge` refuses a token limited to tags), as [deleting](server.md#deleting-a-tag) and [purging](server.md#purging-deleted-tags) over HTTP do. `purge()` answers a dict of the `tags` purged, the archive `files` removed and the `bytes` freed.
