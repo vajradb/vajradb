@@ -55,7 +55,7 @@ plant/area1/FQ-200  lossless       0    0     0
 Plants record states as well as measurements: a pump Running, Stopped or Tripped, a batch phase, a recipe name, an operator's comment. Two kinds of tag hold them:
 
 - A **state tag** (`codec` `state`) takes its values from a named **state set**, each state a name and a whole-number code: `PumpState` with `Stopped` 0, `Running` 1, `Tripped` 2. Readings are written as a state's name or its code, as a PLC or an OPC UA enumeration gives it, and every answer gives the name.
-- A **string tag** (`codec` `string`) takes any text, up to 65,535 bytes: a recipe name, a batch id, a comment.
+- A **string tag** (`codec` `string`) takes any text, up to 65,535 bytes: a recipe name, a batch id, a comment. Free text takes disk for each different string; with a [retention period](server.md#keeping-history-for-a-set-time), that disk is used again once the readings that held the strings are removed.
 
 Both keep every reading exactly, and hold each value until the next, as a step tag does: a trend draws them as bands, and an interpolated value is the state or text at that time. `dev`, `step` and `max_gap` are ignored. A reading with a Bad [quality](quality.md) holds no value: its state or text is answered as null, and its quality is kept. They have no averages, totals or statistics: `/time-weighted` and `/stats` refuse them. [`/time-in-state`](server.md#time-in-state) answers instead how long each state or string held, and how often it was entered.
 
