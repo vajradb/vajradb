@@ -477,7 +477,7 @@ curl localhost:8650/server
  "read_only": false, "bytes": 18734120, "data_files": 42, "late_files": 3, "summary_files": 45,
  "last_seal": 1765190400000, "retention": 0,
  "last_backup": {"time": 1765190100000, "ok": true, "bytes": 4183920412},
- "held_until": null}
+ "held_until": null, "role": "admin", "prefix": null}
 ```
 
 | Field | |
@@ -495,6 +495,7 @@ curl localhost:8650/server
 | `held_until` | While the directory is [held for a snapshot](#holding-the-directory-for-a-snapshot), when the hold ends unless released, in the time unit since the Unix epoch; else `null` |
 | `read_only` | Whether the server was started [`--read-only`](#read-only) |
 | `retention` | The data directory's [retention period](#keeping-history-for-a-set-time), in its time unit; `0` keeps everything |
+| `role`, `prefix` | The asking token's [role](#1-make-tokens), and the prefix it may write under (`null` for every tag); `admin` and `null` without `--tokens`. The [web page](web.md) offers entering readings by them |
 | `data_files`, `late_files`, `summary_files` | Archive files: one data file per seal, a late file per seal that had [late readings](#writing-readings) until a compaction folds them in, and a summary file beside each (see [Data on disk](data-on-disk.md)) |
 
 It never gives a path or a secret: not the data directory, nor the tokens file, certificate or key. The options change only on the command line, with a restart. Agents get the same answer from MCP's `server` tool.

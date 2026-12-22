@@ -1,14 +1,14 @@
 # The web page
 
-![The web page showing tag plant/area1/boiler1/TI-101 chosen in the tag tree: its description, current value in degC with Good quality, settings and labels, the range's minimum, average, maximum and share Good, and a six-hour trend with a step change and a hatched band where the readings were Bad](../images/web-trend.png)
+![The web page showing tag plant/area1/boiler1/TI-101 chosen in the tag tree: its description, current value in degC with Good quality, settings and labels, Enter a reading, the range's minimum, average, maximum and share Good, and a six-hour trend with a step change and a hatched band where the readings were Bad](../images/web-trend.png)
 
-The server serves a page for looking at the data in a browser: open the server's address, `http://127.0.0.1:8650/` by default. It browses and searches the tags, shows a tag's description, unit, labels, settings and current value, draws its trend over a time range, lists its recorded values, and downloads them as CSV. It only reads: it changes nothing on the server.
+The server serves a page for looking at the data in a browser: open the server's address, `http://127.0.0.1:8650/` by default. It browses and searches the tags, shows a tag's description, unit, labels, settings and current value, draws its trend over a time range, lists its recorded values, and downloads them as CSV. With a token that may write, it also [enters readings by hand](#entering-readings): rounds, lab results, tank dips, meter readings.
 
 It is built into `vajradb-server` and always on, at `/`, with its script and stylesheet under `/ui/`. It reads everything through the [HTTP API](server.md), the same requests any other client makes. Its code is open source, under the Apache License 2.0: [vajradb/vajradb-web-ui](https://github.com/vajradb/vajradb-web-ui).
 
 ## Tokens
 
-Without `--tokens`, the page just works. With them (see [Authentication and TLS](server.md#authentication-and-tls)), the page asks for a token the first time the server answers it `401`; a `read` token is enough. The token is kept in the browser tab's session storage, so it is gone when the tab is closed, and sent as an `Authorization: Bearer` header with each request the page makes. **Token** at the top (**Token set** once one is given) shows the box again, to change the token or to **Forget** it. Beside it, **Live** shows while new readings arrive as they are written ([below](#trend)); the server's address is at the top left.
+Without `--tokens`, the page just works. With them (see [Authentication and TLS](server.md#authentication-and-tls)), the page asks for a token the first time the server answers it `401`; a `read` token is enough to look, and a `write` or `admin` token also [enters readings](#entering-readings). The token is kept in the browser tab's session storage, so it is gone when the tab is closed, and sent as an `Authorization: Bearer` header with each request the page makes. **Token** at the top (**Token set** once one is given) shows the box again, to change the token or to **Forget** it. Beside it, **Live** shows while new readings arrive as they are written ([below](#trend)); the server's address is at the top left.
 
 The page and its files are served without a token: a browser cannot send a header when it opens a page, and they hold no data, only the code that asks for it. Every request for data needs the token as before. Serve the server over HTTPS (`--tls-cert`, `--tls-key`) whenever it is reached from other machines, or the token crosses the network in the clear.
 
@@ -50,6 +50,18 @@ Below the trend, the recorded values in the range are listed 200 at a time (**Mo
 
 **Download CSV** (the arrow down above the trend) downloads every recorded value in the range, in the format [`vajradb-cli export`](cli.md#export) writes: `tag,t_ms,value,quality` (the unit in the time column's name), times exact. `vajradb-cli import` reads it back.
 
+## Entering readings
+
+For a token that may write the chosen tag (a `write` or `admin` token, [limited to a prefix](server.md#1-make-tokens) or not, or any page on a server without `--tokens`), **Enter a reading** under the tag's details adds a row for it to **Readings to save** at the top of the page. A row takes:
+
+- **Value**: a number for a numeric tag, one of its set's states for a [state tag](tags.md#states-and-text), any text for a string tag. A Bad reading needs none.
+- **Time**: a local time, `2026-12-10 14:00:00`, as **From** and **To** take it; left empty, the time of saving.
+- **Quality**: Good (the default), Uncertain or Bad ([quality](quality.md)).
+
+Choose another tag and **Enter a reading** again to add its row: the rows stay while tags are chosen, so a round's readings are entered on one screen, and **×** takes a row off. **Save** writes them all at once, as [`POST /points`](server.md#writing-readings) does: every check of a write applies (the tag's kind, `--max-ahead`, the token's prefix and role), and if any row is refused, none is written and the server's message shows at the top. A reading before the tag's last one is stored as a late reading. Saved, the rows are cleared, and a tag on the trend shows the reading in its current value, trend and recorded values.
+
+A `read` token, or a [read-only](server.md#read-only) server, is offered no entry.
+
 ## Limits
 
-- The page reads, it does not write: defining tags, writing readings and deleting are done with the API, the [command-line tool](cli.md) or [MCP](mcp.md).
+- Defining tags, deleting and importing files are done with the API, the [command-line tool](cli.md) or [MCP](mcp.md).
