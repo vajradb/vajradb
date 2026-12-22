@@ -114,7 +114,7 @@ db.create_tags([
 ])
 ```
 
-`define_states(name, states)` defines a state set or changes it (role `admin`), as `PUT /states` does: `states` a dict of each state's name to its code. A state tag names it: `define(tag, codec="state", states=name)`; a string tag is `codec="string"`.
+`define_states(name, states, dry_run=False)` defines a state set or changes it (role `admin`), as `PUT /states` does: `states` a dict of each state's name to its code. With `dry_run=True` it changes nothing and answers what would change, as [`PUT /states?dry_run=true`](tags.md#states-and-text) does: a dict of `set`, `change` and `states`. A state tag names it: `define(tag, codec="state", states=name)`; a string tag is `codec="string"`.
 
 ```python
 db.define_states("PumpState", {"Stopped": 0, "Running": 1, "Tripped": 2})
