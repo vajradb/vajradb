@@ -2,6 +2,34 @@
 
 What changed in each release of VajraDB, newest first. Releases are downloaded from [Releases](https://github.com/vajradb/vajradb/releases); the [user guide](https://vajradb.github.io/docs/) describes the current one.
 
+## 0.9.0 - 2026-12-22
+
+VajraDB 0.9.0 enters readings by hand on the web page, answers how long a state tag held each state, maps MQTT topics and JSON payloads onto tags, and finds state sets and string variables when browsing OPC UA.
+
+**Upgrading from 0.8.x:** install it over 0.8.0; the options, the HTTP API and the data directory are as they were, and nothing changes for an existing client.
+
+### Added
+
+- **Readings entered by hand on the web page.** For a token that may write a tag, **Enter a reading** adds a row with its value, time and quality; a round of several tags is saved at once, with every check a write gets, and a refusal shown as the server gives it. See [The web page](https://vajradb.github.io/docs/user/web/). `GET /server` and MCP's `server` tool now also say the asking token's `role` and `prefix`.
+- **Time in state.** `GET /time-in-state`, SQL's `time_in_state(tag, start, end[, interval])` and MCP's `time_in_state` answer, for a state or string tag, how long each state held over a range or per interval and how often it was entered, the current state counted up to now.
+- **A topic map for the MQTT connector** (`--map FILE`): which topics become which tags, and where in a JSON payload the value, time and quality are; several readings in one message each go to their own tag. SIGHUP rereads it.
+- **The MQTT connector reloads on SIGHUP** rather than ending, as the other connectors do.
+- **OPC UA discovery rules give collection settings** (`schedule=`, `deadband=`, `scale=`, `offset=`), and discovery reports itself in health tags (`discovery/nodes`, `discovery/added`, `discovery/removed`, `discovery/last_ok` and more).
+- **`vajradb-opcua browse` finds state sets and string variables**: `--settings FILE` writes the variables' enumerations as state sets and their tags as state tags, ready for `vajradb-cli settings`, and `--strings` lists string variables too.
+- **Checking a state set change first**: `PUT /states?dry_run=true` answers what would change and changes nothing.
+- **More for AI agents over MCP**: `create_tag` creates tags without changing existing ones, and `define_states` and `states` define and list state sets.
+- **The Python client** (0.6.0 to 0.7.1 on PyPI) gained `create_tags()`, `define_tags()` for many tags at once from a list or a table, `time_in_state()` and `define_states(dry_run=)`.
+
+### Fixed
+
+- **A write that fails part way** (a full disk, say) no longer risks the writes acknowledged after it: they are kept on the next start.
+- **`PUT /states` refuses a whole list** when an entry drops a code an earlier entry defines; it wrote the earlier entries before refusing.
+- **The self-signed certificate in Authentication and TLS works with `vajradb-cli` and the connectors**: the guide's `openssl` command now makes a server certificate they accept.
+
+### Install
+
+See [Install](https://vajradb.github.io/docs/user/install/). Container images: `ghcr.io/vajradb/vajradb:0.9.0`, `vajradb-mqtt`, `vajradb-opcua` and `vajradb-modbus`.
+
 ## 0.8.0 - 2026-12-21
 
 VajraDB 0.8.0 stores state and string tags, collects each OPC UA node and Modbus tag on its own schedule, lets connectors create the tags they read and discover OPC UA nodes while running, and gives the web page a light, dark or system theme.
