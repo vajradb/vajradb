@@ -155,14 +155,35 @@ ns=2;s=Boiler1.Temperature	Boiler1/Temperature
 | `--rules FILE` | | Choose and name the variables by [discovery rules](#discovery-rules) |
 | `--known FILE` | | Print only the variables not in this node list, for [review](#new-nodes-for-review) |
 | `--metadata FILE` | | Also write each variable's description and engineering unit to `FILE`, as [tag metadata](tags.md#names-paths-and-metadata) |
+| `--settings FILE` | | Also write the variables' enumerations to `FILE` as [state sets](tags.md#states-and-text), with their tags' settings, for [`vajradb-cli settings`](cli.md#settings) |
+| `--strings` | | Also list String and LocalizedText variables, to become string tags |
 
-It follows the hierarchical references (Organizes, HasComponent and their subtypes) but not properties (such as a variable's EURange), visits each node once, and skips the server's own `Server` object (its diagnostics) unless it is `--root`. It leaves out variables whose data type the server says is not a number or a Boolean (strings, times, structures) and arrays; a variable of a type the server defines itself is kept, since it may be an enumeration or a number. When a limit stops it, it says so on standard error: browse a part with `--root`, or raise the limit. Edit the result before using it: drop what you do not want to keep, and rename the tags to your naming scheme (two variables with the same path get `_2`, `_3`, ...). It connects as the connector does, with the same [security and login options](#security-and-login).
+It follows the hierarchical references (Organizes, HasComponent and their subtypes) but not properties (such as a variable's EURange), visits each node once, and skips the server's own `Server` object (its diagnostics) unless it is `--root`. It leaves out variables whose data type the server says is not a number or a Boolean (strings, unless `--strings` is given, times, structures) and arrays; a variable of a type the server defines itself is kept, since it may be an enumeration or a number. When a limit stops it, it says so on standard error: browse a part with `--root`, or raise the limit. Edit the result before using it: drop what you do not want to keep, and rename the tags to your naming scheme (two variables with the same path get `_2`, `_3`, ...). It connects as the connector does, with the same [security and login options](#security-and-login).
 
 With `--metadata FILE`, it also reads each variable's Description and the display name of its `EngineeringUnits` property (an EUInformation), and writes them to `FILE`, a line per variable that has either, under the same tags as the node list: `tag<TAB>description<TAB>unit`. Control characters in them become spaces. Rename the tags there as in the node list, define the tags, then load it with [`vajradb-cli metadata`](cli.md#metadata):
 
 ```sh
 vajradb-opcua browse --endpoint opc.tcp://plc1:4840/ --metadata metadata.tsv > nodes.tsv
 vajradb-cli metadata metadata.tsv
+```
+
+### States and strings
+
+An OPC UA enumeration's values arrive as numbers, its codes, which a [state tag](tags.md#states-and-text) stores as its states' names once its set is defined. With `--settings FILE`, `browse` reads the names: a variable's own `EnumStrings` or `EnumValues` property (as a multi-state discrete variable has), or else its data type's (an enumeration's). It writes them to `FILE` as a settings file: a state set per enumeration, then each such variable's tag as a state tag of its set. A data type's set is named as the data type is, and shared by its variables; a variable's own set is named as its tag. `EnumStrings` give codes 0, 1, 2, ... in order, `EnumValues` each code's display name; an empty name is left out.
+
+With `--strings`, `browse` also lists String and LocalizedText variables, and with `--settings` too, writes their tags to `FILE` as string tags. Without `--strings` its output is as before.
+
+Rename the tags in `FILE` as in the node list, then define them with [`vajradb-cli settings`](cli.md#settings) before starting the connector:
+
+```sh
+vajradb-opcua browse --endpoint opc.tcp://plc1:4840/ --strings --settings settings.jsonl > nodes.tsv
+vajradb-cli settings settings.jsonl
+```
+
+```text
+{"set":"MotorState","states":{"Running":1,"Stopped":0,"Tripped":2}}
+{"tag":"Boiler1/Pump","codec":"state","states":"MotorState"}
+{"tag":"Boiler1/Recipe","codec":"string"}
 ```
 
 ### Discovery rules
@@ -186,7 +207,7 @@ include	path=Line2/**
 
 `browse` reads the subtypes of each type the rules name from the server's type hierarchy (its HasSubtype references) once, at the start of a run.
 
-A rule matches a variable when all its conditions do; `include` with none matches everything. An `include` may name the tag with `tag=TEMPLATE`, in which `{path}` is the browse path joined by `/`, `{name}` the variable's browse name, `{1}`, `{2}`, ... the browse names from the top and `{-1}`, `{-2}`, ... from the variable (`{-2}` is its parent). A rule whose template names a level the path does not have does not match, so the next rule may. Without `tag=`, the tag is the browse path, as without rules. With the file above, `Line1/Motor3/Speed` under a `MotorType` object becomes `motors/Motor3/Speed`, and a Double `Line1/FIC-7/PV` becomes `line1/FIC-7/pv`. A rule that cannot be read stops `browse` with its line (`line 3: unknown key "colour"`).
+A rule matches a variable when all its conditions do; `include` with none matches everything. An `include` may name the tag with `tag=TEMPLATE`, in which `{path}` is the browse path joined by `/`, `{name}` the variable's browse name, `{1}`, `{2}`, ... the browse names from the top and `{-1}`, `{-2}`, ... from the variable (`{-2}` is its parent). A rule whose template names a level the path does not have does not match, so the next rule may. Without `tag=`, the tag is the browse path, as without rules. An `include` may also say how its variables are collected, with the settings of a [node list](#node-list) line: `schedule=NAME`, `deadband=N` or `deadband=N%`, `scale=X` and `offset=X` (`include	path=Line1/*/PV	deadband=0.5	schedule=fast`). `browse` prints them on each line it lists; a schedule they name must be in the node list the lines go into. With the file above, `Line1/Motor3/Speed` under a `MotorType` object becomes `motors/Motor3/Speed`, and a Double `Line1/FIC-7/PV` becomes `line1/FIC-7/pv`. A rule that cannot be read stops `browse` with its line (`line 3: unknown key "colour"`).
 
 ```sh
 vajradb-opcua browse --endpoint opc.tcp://plc1:4840/ --rules rules.tsv > nodes.tsv
@@ -213,11 +234,12 @@ vajradb-opcua --endpoint opc.tcp://plc1:4840/ --nodes /etc/vajradb/nodes.tsv \
   --create-rules /etc/vajradb/create.tsv --token-file /etc/vajradb/opcua.token ...
 ```
 
-- **New nodes** the rules choose are subscribed to on the default schedule, under the tag the rules give (`_2` added to one already used), and logged (`node ns=2;s=Pump7.Speed: discovered, tag "pumps/Pump7/Speed"`). A node the node list has is collected as the list says, never as a discovered one; to give a discovered node a schedule, deadband or scaling, add its line to the node list.
+- **New nodes** the rules choose are subscribed to under the tag the rules give (`_2` added to one already used), with the schedule, deadband and scaling of the rule that chose them (the default schedule, no deadband and unscaled where it gives none), and logged (`node ns=2;s=Pump7.Speed: discovered, tag "pumps/Pump7/Speed"`). A schedule a rule names must be in the node list; a browse whose rules name one it lacks fails, is logged, and keeps the nodes found before. A node the node list has is collected as the list says, never as a discovered one.
 - **Their tags.** With [`--create-tags` or `--create-rules`](mqtt.md#creating-tags), the tags of new nodes are created in the server's catalog with the settings the creation rules give, up to `--create-per-hour`; without, their readings are skipped until someone defines the tags, as for any tag.
 - **Nodes gone.** A discovered node the server no longer has, or the rules no longer choose, is dropped and logged (`no longer found by the discovery rules`); its tag and history stay in the server. When `--discover-depth` or `--discover-max-nodes` stops a browse early, the nodes found before that it did not reach are kept.
-- **Kept across restarts.** The discovered nodes are written to `--discovered` (by default `discovered.tsv` in the buffer directory) as a node list, `node id<TAB>tag`, each time they change, and read at start, so they are collected at once, before the first browse ends. A discovered node keeps its tag for as long as it is found, even if the rules would now name it otherwise.
-- **Rules reread.** Each browse reads the rules file again, so an edited file applies on the next SIGHUP; one that does not parse is logged and the nodes found before are kept. A browse that fails (the server is gone, say) is logged and tried at the next interval.
+- **Kept across restarts.** The discovered nodes are written to `--discovered` (by default `discovered.tsv` in the buffer directory) as a node list, `node id<TAB>tag` and their settings, each time they change, and read at start, so they are collected at once, before the first browse ends. A discovered node keeps its tag for as long as it is found, even if the rules would now name it otherwise. One whose schedule the node list no longer has is collected on the default schedule, and logged, until a browse says otherwise.
+- **Rules reread.** Each browse reads the rules file again, so an edited file applies on the next SIGHUP: a discovered node whose rule now gives other settings is subscribed again with them, and logged (`collected with other settings`). A rules file that does not parse is logged and the nodes found before are kept. A browse that fails (the server is gone, say) is logged and tried at the next interval.
+- **Health.** The [health tags](#health-tags) under `discovery/` count the nodes discovered and dropped, and say when the last browse ended, how long it took and whether it succeeded.
 
 Each browse reads the server's address space below `--discover-root` as `browse` does, so keep the interval long on a large server.
 
@@ -257,6 +279,11 @@ Every minute (`--health-ms`), the connector writes its own state as readings of 
 | `last_send_time` | When the server last took a batch, in seconds since the Unix epoch; written once one has been sent |
 | `process/cpu_seconds`, `process/resident_memory_bytes` | The connector's CPU time (user and system) and resident memory, as the server's metrics name them; Linux only |
 | `tags/created`, `tags/capped` | With [`--create-tags`](mqtt.md#creating-tags): tags created in the server's catalog, and tags held back because `--create-per-hour` was reached, since the connector started |
+| `discovery/nodes` | With [`--discover`](#discover-nodes-while-it-runs): the discovered nodes collected now |
+| `discovery/added`, `discovery/removed` | With `--discover`: nodes discovered, and discovered nodes dropped because no longer found, since the connector started |
+| `discovery/last_time` | With `--discover`: when the last browse ended, in seconds since the Unix epoch; written once one has |
+| `discovery/last_duration_seconds` | With `--discover`: how long the last browse took |
+| `discovery/last_ok` | With `--discover`: 1 if the last browse succeeded; 0 if it failed (the server gone, a rules file that does not parse, a schedule the node list lacks), and the nodes found before were kept |
 
 The counters start again from 0 when the connector restarts. A full buffer drops health readings too, without counting them.
 
@@ -277,6 +304,6 @@ The connector defines its health tags in the server's catalog itself, lossless (
 
 - Reading the OPC UA server's history to fill an outage.
 - Arrays and structures; events and alarms.
-- Defining state sets from the OPC UA server's enumerations: define them with [`PUT /states`](tags.md#states-and-text) or a [settings file](cli.md#settings).
-- Browsing for string variables: `browse` leaves them out, so add them to the node list by hand.
+- Discovering string variables and state sets while running (`--discover` takes numbers only): use `browse --strings --settings` and review.
+- Two-state discrete variables' `TrueState` and `FalseState` as a state set: a Boolean is stored as 1 and 0.
 - Running as a Windows service.
