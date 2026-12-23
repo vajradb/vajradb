@@ -19,11 +19,13 @@ Then restart the server. A license file is plain text and can be kept with the s
 
 ## At the limit
 
-When the server holds as many tags as its license allows, defining another is refused (`403`), with a message that names the limit, whether it is defined with `PUT /tags`, `POST /tags/create`, by a connector [creating tags](mqtt.md#creating-tags) or over [MCP](mcp.md). A list of tags is refused whole if one of it is past the limit. Nothing else is limited:
+When the server holds as many tags as its license allows, defining another is refused (`403`), with a message that names the limit, whether it is defined with `PUT /tags`, `POST /tags/create`, by a connector [creating tags](mqtt.md#creating-tags) or over [MCP](mcp.md). A list of tags is refused whole if one of it is past the limit. The tools that define tags without a server, [`vajradb-cli settings --dir` and `import --dir`](cli.md), hold the data directory's license's limit the same way. Nothing else is limited:
 
 - readings for tags already defined are always taken, at any count, so collection never stops;
 - changing a defined tag's settings or metadata, renaming it and queries go on as before;
 - a deleted tag frees its place.
+
+A data directory given more tags than its license allows by other means (an older `vajradb-cli`, say) keeps them, but the server takes readings only for as many as it is licensed for, the tags defined first; a reading for one of the others is refused (`400`), with a message naming the limit, and logged at start. Deleting tags, or installing a license for more, makes room. A directory remembers the largest license it ran under: once that license expires or is replaced by a smaller one, every tag defined while it held keeps collecting, and only new tags past the current limit are refused.
 
 ## Expiry
 

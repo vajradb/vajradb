@@ -61,6 +61,8 @@ vajradb-cli import --dir data --codec lossless FQ-200.csv FQ-201.csv
 vajradb-server --dir data
 ```
 
+A tag `import --dir` defines counts against the data directory's [license](license.md), as one the server defines does: past its limit the import is refused, naming it, and nothing is written.
+
 ### Many files at once
 
 With `--parallel`, `import` reads each file once, as it comes, and all the files at the same time, each on a thread of its own, so a large history loads on every core and a CSV file may be a pipe from another program (standard input is `/dev/stdin`):
@@ -305,7 +307,7 @@ vajradb-cli settings --dry-run suggested.jsonl
 vajradb-cli settings --create-only suggested.jsonl
 ```
 
-Sets tags' settings on a server, or with `--dir` in a stopped data directory, from a file of `PUT /tags` bodies, one per line, as `suggest --out` writes them: `tag`, `codec`, `dev`, `step` and optionally `max_gap` and `retention` (in the server's or directory's time unit); `dev` and `step` may be left out for `lossless`, `state` and `string` tags, and a state tag names its set in `states`. A line may also define a [state set](tags.md#states-and-text), as a `PUT /states` body: `set` and `states`. Sets are defined before the tags, so a tag may name a set the file defines. Blank lines are skipped.
+Sets tags' settings on a server, or with `--dir` in a stopped data directory, from a file of `PUT /tags` bodies, one per line, as `suggest --out` writes them: `tag`, `codec`, `dev`, `step` and optionally `max_gap` and `retention` (in the server's or directory's time unit); `dev` and `step` may be left out for `lossless`, `state` and `string` tags, and a state tag names its set in `states`. A line may also define a [state set](tags.md#states-and-text), as a `PUT /states` body: `set` and `states`. Sets are defined before the tags, so a tag may name a set the file defines. Blank lines are skipped. With `--dir`, new tags count against the data directory's [license](license.md) as on a server: a file defining a tag past its limit is refused, naming it, and defines none of its tags.
 
 ```text
 {"tag":"TI-101","codec":"swinging_door","dev":0.5,"step":0.1}
