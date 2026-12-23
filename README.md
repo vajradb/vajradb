@@ -3,7 +3,7 @@
 # VajraDB
 
 **AI-ready industrial data infrastructure on an open-format historian foundation.**\
-Free to run.
+Free to run up to 10,000 tags.
 
 A time-series historian for industrial data: sensors, PLCs and plant systems.
 
@@ -27,7 +27,7 @@ Releases (binaries and container images), the user guide and the issue tracker f
 
 ## License
 
-VajraDB is free to use under the [PolyForm Strict License 1.0.0](LICENSE.md), with [additional permissions](PERMISSIONS.md): run it in your own operations, production included, for personal use, learning or evaluation, or as a contractor for someone who does. Selling it, redistributing it, changing it or offering it to others as a service is not allowed. See also the [notices](NOTICE.md). The name and logo are trademarks; see [TRADEMARKS.md](TRADEMARKS.md).
+VajraDB is free to use under the [PolyForm Strict License 1.0.0](LICENSE.md), with [additional permissions](PERMISSIONS.md): run it in your own operations, production included, within its license file's limits (the free one allows 10,000 tags), for personal use, learning or evaluation, or as a contractor for someone who does. Selling it, redistributing it, changing it or offering it to others as a service is not allowed. See also the [notices](NOTICE.md). The name and logo are trademarks; see [TRADEMARKS.md](TRADEMARKS.md).
 
 ## Issues
 

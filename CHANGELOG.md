@@ -2,6 +2,36 @@
 
 What changed in each release of VajraDB, newest first. Releases are downloaded from [Releases](https://github.com/vajradb/vajradb/releases); the [user guide](https://vajradb.github.io/docs/) describes the current one.
 
+## 0.10.0 - 2026-12-23
+
+VajraDB 0.10.0 runs under a license file, free up to 10,000 tags; writes readings at `POST /readings`; lets connectors report their configuration to the server and have it changed through the server; and stops free-text tags from growing the data directory once their readings expire.
+
+**Upgrading from 0.9.x:** this release changes the HTTP API. Readings are now written with `POST /readings`, and `POST /points` is gone, with no alias; the metric `vajradb_write_points_total` is now `vajradb_write_readings_total`. Upgrade the connectors, `vajradb-cli` and the Python client (0.8.0) together with the server, and change any script or dashboard using the old names. The server now runs under a license file: the free one, written into the data directory at start, allows 10,000 tags. A server holding more keeps them and their readings, but needs a license for more to define new tags. The options are as they were, and a 0.9 directory opens unchanged.
+
+### Added
+
+- **License files, and the free edition's 10,000 tags.** Every release includes the free edition's license, which a server writes into its data directory at start if it has none. At the license's limit, new tags are refused, by the server and by `vajradb-cli settings --dir` and `import --dir`, with a message naming the limit; readings for defined tags are always taken. `--license FILE` names a license file elsewhere. `GET /server` and MCP's `server` show the license and the tags in use, `/metrics` has `vajradb_license_tags`, `vajradb_license_tags_in_use` and `vajradb_license_expiry_timestamp_seconds`, and the web page warns near the limit and at expiry. See [License](https://vajradb.github.io/docs/user/license/).
+- **Connectors report their configuration to the server.** At start and after each reload, the MQTT, OPC UA and Modbus connectors send their files (topic map, node list, discovery rules, register map, creation rules) exactly as on disk once they parse, and what they connect to, never a secret. `GET /connectors` and `GET /connectors/NAME/config` show them to anyone who may read, as does MCP's new `connectors` tool, so a person or an agent looking into a missing tag sees how its connector is set up. See [Running the server](https://vajradb.github.io/docs/user/server/#connectors).
+- **A connector's files can be changed through the server**, without editing them on its machine or restarting it: `PUT /connectors/NAME/config` (role `admin`) and MCP's `configure_connector` give the new text of the MQTT topic map, the OPC UA node list or discovery rules, or the Modbus register map. The connector checks them as on a reload and applies them all or none, or refuses them with the reason and keeps what runs; the answer says which. `?dry_run=true` only checks, and `{"revert": true}` puts back the files the last change replaced. Not yet available for connectors on Windows, where they do not reload. See [Changing a connector's files](https://vajradb.github.io/docs/user/server/#changing-a-connectors-files).
+- **A follower keeps its place across a restart of the server it follows**, for a program embedding the server: readings acknowledged while writes were held stay in the copy when the server restarts.
+
+### Changed
+
+- **Breaking: readings are written with `POST /readings`, and counted by `vajradb_write_readings_total`.** What a write takes are readings; a point is what a tag stores of them within its bound (see [Tags and compression](https://vajradb.github.io/docs/user/tags/)). The request, its checks, limits and answers are unchanged.
+- **String tags' strings no longer pile up.** When retention or a purge removes the last reading holding a string, the string goes too, so a tag of free text (comments, batch ids) with a retention period stops growing the data directory; `vajradb-cli retention --dir` and `purge --dir` do the same.
+
+### Fixed
+
+- **A backup or a hold taken after a seal failed** (a full disk, say) holds every reading accepted before it; no reading was lost from the server itself.
+
+### Terms
+
+- The additional permissions now say that internal business use is within the license file's limits: the free license allows 10,000 tags on a server. Releases before 0.10.0 are no longer distributed; copies of them keep the terms they came with. See [PERMISSIONS.md](https://github.com/vajradb/vajradb/blob/main/PERMISSIONS.md) and [NOTICE.md](https://github.com/vajradb/vajradb/blob/main/NOTICE.md).
+
+### Install
+
+See [Install](https://vajradb.github.io/docs/user/install/). Container images: `ghcr.io/vajradb/vajradb:0.10.0`, `vajradb-mqtt`, `vajradb-opcua` and `vajradb-modbus`. Python client: `pip install vajradb==0.8.0`.
+
 ## 0.9.0 - 2026-12-22
 
 VajraDB 0.9.0 enters readings by hand on the web page, answers how long a state tag held each state, maps MQTT topics and JSON payloads onto tags, and finds state sets and string variables when browsing OPC UA.
