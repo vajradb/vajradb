@@ -500,6 +500,43 @@ curl localhost:8650/server
 
 It never gives a path or a secret: not the data directory, nor the tokens file, certificate or key. The options change only on the command line, with a restart. Agents get the same answer from MCP's `server` tool.
 
+## Connectors
+
+Each connector ([MQTT](mqtt.md), [OPC UA](opcua.md), [Modbus](modbus.md)) reports its configuration to the server at start and after each reload (SIGHUP): its files as they are on its disk and what it connects to, so a person or an agent looking into a missing or wrong tag sees how the connector is set up without logging in to its machine. A file that does not parse is not reported, as the connector does not run it: the server keeps the last one that did.
+
+`GET /connectors` (role `read`) lists the connectors that reported, by name:
+
+```sh
+curl localhost:8650/connectors
+```
+
+```json
+[{"name": "vajradb-mqtt@gw1", "kind": "mqtt", "reported": 1767225600000, "files": ["map"],
+  "connection": {"broker": "broker:1883", "client_id": "vajradb-mqtt", "topics": "plant/#"}}]
+```
+
+`GET /connectors/NAME/config` (role `read`) gives one connector's files' text by role, exactly as on its disk; `404` for a name that never reported:
+
+```sh
+curl localhost:8650/connectors/vajradb-mqtt@gw1/config
+```
+
+```json
+{"name": "vajradb-mqtt@gw1", "kind": "mqtt", "reported": 1767225600000,
+ "files": {"map": "include\ttopic=plant/+/temp\ttag=site/{2}/temp\n"},
+ "connection": {"broker": "broker:1883", "client_id": "vajradb-mqtt", "topics": "plant/#"}}
+```
+
+| Field | |
+|---|---|
+| `name` | The connector's `--name`, as in its health tags (`_vajradb/connector/NAME/`) |
+| `kind` | `mqtt`, `opcua` or `modbus` |
+| `reported` | When the server took the report, in the [time unit](#time-unit) since the Unix epoch |
+| `files` | Each file by its role: `map` (the MQTT topic map or the Modbus register map), `nodes` (the OPC UA node list), `discover` (OPC UA discovery rules), `create` (tag creation rules) |
+| `connection` | What it connects to: `broker`, `client_id` and `topics` (one per line) for MQTT, `endpoint` for OPC UA; nothing for Modbus, whose links are in its map |
+
+Secrets are never reported: no token, password, key or certificate, only the files named above. A connector reports with its own token, which must be one that may write its health tags under `_vajradb/connector/NAME/`: a `write` or `admin` token for every tag, or one [limited to a prefix](#1-make-tokens) that covers them; with another the server refuses the report (`403`), and the connector logs that and goes on collecting. Reports are kept in the data directory, across restarts, and in [backups](#backing-up); a read-only server refuses them. Agents get the same answers from MCP's `connectors` tool.
+
 ## Monitoring
 
 `GET /metrics` (role `read`) answers in the [Prometheus](https://prometheus.io) text format, for Prometheus or any tool that scrapes it (Grafana Agent, VictoriaMetrics, Datadog, ...):

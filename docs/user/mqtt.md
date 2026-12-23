@@ -197,6 +197,12 @@ The counters start again from 0 when the connector restarts. A full buffer drops
 
 The connector defines its health tags in the server's catalog itself, lossless (every value kept exactly; one point a minute each), when the server lets it: with no tokens, an `admin` token, or a `write` token [limited to a prefix](server.md#1-make-tokens) that covers them. With another `write` token it cannot: it logs that once and skips them, like any tag not in the catalog, and the readings go on as before. To keep them anyway, define the tags with an admin token (`PUT /tags` with `"codec": "lossless"`, see [Tags](server.md#tags)); a token limited to a prefix must then cover them too. If it does not, the server refuses the health readings (403): the connector sends them apart from the other readings, so those go on flowing, drops them and logs that once until the server takes them again. `--health-ms 0` turns health tags off.
 
+## Configuration on the server
+
+At start and after each reload (SIGHUP), the connector reports its configuration to the server, under its `--name`: the topic map (`--map`, role `map`) and the creation rules (`--create-rules`, role `create`), if given, and what it connects to: `broker`, `client_id` and `topics`. The files go as they are on disk, once they parse; one that does not is not reported, as the connector keeps running what it had. No secret is sent: tokens, passwords, keys and certificates stay on the connector's machine. Anyone who may read the server sees them with [`GET /connectors`](server.md#connectors) and `GET /connectors/NAME/config`, and an agent with MCP's `connectors` tool.
+
+The server takes the report only from a token that may write the connector's health tags (`_vajradb/connector/NAME/`); with another it refuses it, and the connector logs that and goes on collecting. A server that cannot be reached is tried again every 30 seconds; a server older than 0.10 refuses the report, which the connector logs and otherwise ignores.
+
 ## Delivery
 
 Nothing the connector has acknowledged to the broker is lost, whether the server is unreachable, the connector is stopped or it is killed:
