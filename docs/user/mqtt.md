@@ -203,6 +203,8 @@ At start and after each reload (SIGHUP), the connector reports its configuration
 
 The server takes the report only from a token that may write the connector's health tags (`_vajradb/connector/NAME/`); with another it refuses it, and the connector logs that and goes on collecting. A server that cannot be reached is tried again every 30 seconds; a server older than 0.10 refuses the report, which the connector logs and otherwise ignores.
 
+An admin, or an agent with an admin token, can change the topic map (role `map`) through the server ([Changing a connector's files](server.md#changing-a-connectors-files)): the connector picks a change up within a second or so, checks it as it does on SIGHUP, and either writes the files where they are and rereads them, or refuses it with the reason and keeps what runs. It logs `applied a change from the server` or `refused a change from the server` with the reason. The creation rules are not changed this way.
+
 ## Delivery
 
 Nothing the connector has acknowledged to the broker is lost, whether the server is unreachable, the connector is stopped or it is killed:

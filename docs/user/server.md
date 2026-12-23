@@ -74,7 +74,7 @@ On a loopback address (`127.0.0.1`, the default, or `[::1]`), the server answers
 |---|---|
 | `read` | Query: `GET /tags`, `/states`, `/browse`, `/server`, `/metrics`, `/snapshot`, `/recorded`, `/interpolated`, `/plot`, `/time-weighted`, `/stats`, `/time-in-state`, `/wide`, [`/subscribe`](#subscribing-to-new-readings), [SQL](sql.md) and [MCP](mcp.md) (`/mcp`) |
 | `write` | What `read` may, and write readings (all tags, or [those starting with a prefix](#1-make-tokens)): `POST /readings` and MCP's `write_readings`. For connectors and importers. Limited to a prefix, also [create tags](#creating-tags-only) under it: `POST /tags/create` and MCP's `create_tag` |
-| `admin` | What `write` may, and change and delete tags (their metadata too) and state sets: `PUT /tags`, `DELETE /tags`, `POST /tags/rename`, `PUT /states`, `POST /purge` and MCP's `define_tag`, `define_states`, `rename_tag`, `delete_tag` and `purge` |
+| `admin` | What `write` may, and change and delete tags (their metadata too) and state sets: `PUT /tags`, `DELETE /tags`, `POST /tags/rename`, `PUT /states`, `POST /purge` and MCP's `define_tag`, `define_states`, `rename_tag`, `delete_tag` and `purge`; and [change a connector's files](#changing-a-connectors-files): `PUT /connectors/NAME/config` and MCP's `configure_connector` |
 
 A request without a token, or with one the server does not know, gets `401 Unauthorized`; a known token whose role is too low gets `403 Forbidden`. Only the [web page](web.md)'s own files (`/` and `/ui/`) are served without a token: they hold no data, and the page asks for a token to read any.
 
@@ -536,6 +536,34 @@ curl localhost:8650/connectors/vajradb-mqtt@gw1/config
 | `connection` | What it connects to: `broker`, `client_id` and `topics` (one per line) for MQTT, `endpoint` for OPC UA; nothing for Modbus, whose links are in its map |
 
 Secrets are never reported: no token, password, key or certificate, only the files named above. A connector reports with its own token, which must be one that may write its health tags under `_vajradb/connector/NAME/`: a `write` or `admin` token for every tag, or one [limited to a prefix](#1-make-tokens) that covers them; with another the server refuses the report (`403`), and the connector logs that and goes on collecting. Reports are kept in the data directory, across restarts, and in [backups](#backing-up); a read-only server refuses them. Agents get the same answers from MCP's `connectors` tool.
+
+### Changing a connector's files
+
+`PUT /connectors/NAME/config` (role `admin`) changes a connector's files without anyone editing them on its machine or restarting it. Give the whole new text of each file to change, by role; files not named stay as they are:
+
+```sh
+curl -X PUT localhost:8650/connectors/vajradb-mqtt@gw1/config -H 'Content-Type: application/json' \
+  -d '{"files": {"map": "include\ttopic=plant/+/temp\ttag=site/{2}/temp\n"}}'
+```
+
+```json
+{"version": 4, "dry_run": false, "verdict": "applied"}
+```
+
+The connector checks the files as it does on a reload, with the same rules, and applies all of them or none: it writes them where they are on its disk, so a restart starts from them even without the server, and rereads them as on SIGHUP. The server waits a few seconds for its answer, the `verdict`:
+
+| `verdict` | |
+|---|---|
+| `applied` | The connector runs the new files; its next report shows them |
+| `refused` | A file did not pass the connector's check: `message` says which and why (`map.tsv: line 3: ...`), and the connector goes on running what it had |
+| `pending` | The connector did not answer within a few seconds (it is down, or the server cannot reach it): it applies the change when it next looks, as when it starts |
+| `would_apply` | With `?dry_run=true`: the files pass the connector's check, and nothing was changed, on the connector or the server |
+
+With `?dry_run=true` the connector only checks: use it to try a change, or to show it to someone, before making it. A dry run is answered `refused` with its message as a change is, and `pending` if the connector does not answer; it is not kept.
+
+`{"revert": true}` in place of `files` asks for the files the last change replaced, as they ran before it, checked and applied like any change: the undo for a change that turned out wrong, such as a map that parses but collects the wrong topics. A second revert makes the change again. Only the last change can be reverted.
+
+`GET /connectors/NAME/config` also answers, once a change was made, `desired` (the last change: its `version`, `files`, `by`, the name of the token that made it, and `at`), `previous` (the files it replaced) and `verdict` (the connector's answer to it). A change is refused (`400`) for a role the connector did not report, and (`404`) for a connector that never reported. The creation rules (role `create`) are read at the start only, so the connector refuses a change to them: change them on its machine and restart it. Changing a connector's files is not available on Windows, where connectors do not reload. A read-only server refuses changes. Agents change files with MCP's `configure_connector` tool.
 
 ## Monitoring
 

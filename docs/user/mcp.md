@@ -28,6 +28,7 @@ The server speaks the [Model Context Protocol](https://modelcontextprotocol.io) 
 | `define_tag` (`admin`) | `tag`, `codec`, `dev`, `step`, `max_gap`, `states` (with `codec` `state`), `description`, `unit`, `labels`, `stale_after`, `retention` (without `codec`: the metadata alone, of a tag that exists), optional `dry_run` | `defined`, the tag; with `dry_run` true, nothing changed and what would: `tag`, `change` (`new`, `changed` or `unchanged`) and `fields`, each field that would change with its `old` and `new` value |
 | `define_states` (`admin`) | `sets`: a list of `set` and `states` (each state's name and code), optional `dry_run` | `defined`, the sets' names; with `dry_run` true, nothing changed and what would: `changes`, per set its `set`, `change` (`new`, `changed` or `unchanged`) and `states`, each state whose code would change with its `old` and `new` code |
 | `rename_tag` (`admin`) | `tag`, `to` | `renamed`, the old name, and `to`, the new one |
+| `configure_connector` (`admin`) | `name`, `files` (each file's whole new text by role), optional `dry_run`; or `revert` true in place of `files` | As [`PUT /connectors/NAME/config`](server.md#changing-a-connectors-files): `version` and `verdict`, `applied`, `refused` with the connector's `message`, `pending`, or with `dry_run` `would_apply`, changing nothing |
 | `delete_tag` (`admin`) | `tag` | `deleted`, the tag |
 | `purge` (`admin`) | | `tags`, the deleted tags purged; `files`, archive files removed; `bytes`, bytes freed |
 
