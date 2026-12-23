@@ -10,7 +10,7 @@ Timestamps are whole numbers of one unit since the Unix epoch, the same for ever
 
 Each tag that is compressed has a **deviation**, `dev`, in the tag's own units. VajraDB guarantees that reading a stored tag back gives every original reading to within `dev`. It drops the readings it can reconstruct within that bound, and stores the rest.
 
-Throughout this guide, a **reading** is a value as it arrives from the plant, and a **point** is what a tag stores of its readings, within its bound: a tag stored to a bound keeps far fewer points than the readings it received, and a lossless tag keeps a point for every reading.
+Throughout this guide, a **reading** is a value as it arrives from the plant, and a **point** is what a tag stores of its readings, within its bound (a stored value with its time and quality; not a tag, as some historians use the word): a tag stored to a bound keeps far fewer points than the readings it received, and a lossless tag keeps a point for every reading.
 
 Choose `dev` from what the reading is worth, not from what the sensor reports: a temperature transmitter accurate to ±0.2 °C gains nothing from a 0.01 °C bound. A common starting point is the instrument's accuracy, or about 0.1% to 1% of its range.
 

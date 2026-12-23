@@ -58,7 +58,7 @@ For a token that may write the chosen tag (a `write` or `admin` token, [limited 
 - **Time**: a local time, `2026-12-10 14:00:00`, as **From** and **To** take it; left empty, the time of saving.
 - **Quality**: Good (the default), Uncertain or Bad ([quality](quality.md)).
 
-Choose another tag and **Enter a reading** again to add its row: the rows stay while tags are chosen, so a round's readings are entered on one screen, and **×** takes a row off. **Save** writes them all at once, as [`POST /points`](server.md#writing-readings) does: every check of a write applies (the tag's kind, `--max-ahead`, the token's prefix and role), and if any row is refused, none is written and the server's message shows at the top. A reading before the tag's last one is stored as a late reading. Saved, the rows are cleared, and a tag on the trend shows the reading in its current value, trend and recorded values.
+Choose another tag and **Enter a reading** again to add its row: the rows stay while tags are chosen, so a round's readings are entered on one screen, and **×** takes a row off. **Save** writes them all at once, as [`POST /readings`](server.md#writing-readings) does: every check of a write applies (the tag's kind, `--max-ahead`, the token's prefix and role), and if any row is refused, none is written and the server's message shows at the top. A reading before the tag's last one is stored as a late reading. Saved, the rows are cleared, and a tag on the trend shows the reading in its current value, trend and recorded values.
 
 A `read` token, or a [read-only](server.md#read-only) server, is offered no entry.
 

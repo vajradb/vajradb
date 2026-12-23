@@ -73,7 +73,7 @@ On a loopback address (`127.0.0.1`, the default, or `[::1]`), the server answers
 | Role | May |
 |---|---|
 | `read` | Query: `GET /tags`, `/states`, `/browse`, `/server`, `/metrics`, `/snapshot`, `/recorded`, `/interpolated`, `/plot`, `/time-weighted`, `/stats`, `/time-in-state`, `/wide`, [`/subscribe`](#subscribing-to-new-readings), [SQL](sql.md) and [MCP](mcp.md) (`/mcp`) |
-| `write` | What `read` may, and write readings (all tags, or [those starting with a prefix](#1-make-tokens)): `POST /points` and MCP's `write_readings`. For connectors and importers. Limited to a prefix, also [create tags](#creating-tags-only) under it: `POST /tags/create` and MCP's `create_tag` |
+| `write` | What `read` may, and write readings (all tags, or [those starting with a prefix](#1-make-tokens)): `POST /readings` and MCP's `write_readings`. For connectors and importers. Limited to a prefix, also [create tags](#creating-tags-only) under it: `POST /tags/create` and MCP's `create_tag` |
 | `admin` | What `write` may, and change and delete tags (their metadata too) and state sets: `PUT /tags`, `DELETE /tags`, `POST /tags/rename`, `PUT /states`, `POST /purge` and MCP's `define_tag`, `define_states`, `rename_tag`, `delete_tag` and `purge` |
 
 A request without a token, or with one the server does not know, gets `401 Unauthorized`; a known token whose role is too low gets `403 Forbidden`. Only the [web page](web.md)'s own files (`/` and `/ui/`) are served without a token: they hold no data, and the page asks for a token to read any.
@@ -313,10 +313,10 @@ The [MQTT](mqtt.md) and [OPC UA](opcua.md) connectors read it and send their tim
 
 ## Writing readings
 
-`POST /points` takes a batch of readings, of one tag or many:
+`POST /readings` takes a batch of readings, of one tag or many:
 
 ```sh
-curl -X POST localhost:8650/points -H 'Content-Type: application/json' -d '[
+curl -X POST localhost:8650/readings -H 'Content-Type: application/json' -d '[
   {"tag": "plant/area1/TI-101", "t": 1000, "v": 21.37},
   {"tag": "plant/area1/TI-101", "t": 1001, "v": 21.40, "q": 1073741824}
 ]'
@@ -511,10 +511,10 @@ curl localhost:8650/metrics
 The connectors report their own state as tags, not metrics: see the health tags of the [MQTT](mqtt.md#health-tags), [OPC UA](opcua.md#health-tags) and [Modbus](modbus.md#health-tags) connectors.
 
 ```text
-# HELP vajradb_write_points_total Points in write requests, accepted or refused.
-# TYPE vajradb_write_points_total counter
-vajradb_write_points_total{outcome="accepted"} 1250000
-vajradb_write_points_total{outcome="refused"} 3
+# HELP vajradb_write_readings_total Readings in write requests, accepted or refused.
+# TYPE vajradb_write_readings_total counter
+vajradb_write_readings_total{outcome="accepted"} 1250000
+vajradb_write_readings_total{outcome="refused"} 3
 ...
 ```
 
@@ -527,16 +527,16 @@ vajradb_write_points_total{outcome="refused"} 3
 | `vajradb_tags` | Tags defined in the catalog |
 | `vajradb_stale_tags` | Tags with a [`stale_after`](tags.md#tags-that-stop-updating) not updated within it, or never. Counted at each scrape |
 | `vajradb_snapshot_tags`, `vajradb_snapshot_unsealed_readings` | Tags written since the server started, and readings written since the last seal (in the write-ahead log, waiting for a seal) |
-| `vajradb_write_requests_total{outcome}`, `vajradb_write_points_total{outcome}` | Write requests (`POST /points` and MCP's `write_readings`) and their points, `accepted` or `refused` (invalid, not allowed for the token, or failed) |
+| `vajradb_write_requests_total{outcome}`, `vajradb_write_readings_total{outcome}` | Write requests (`POST /readings` and MCP's `write_readings`) and their readings, `accepted` or `refused` (invalid, not allowed for the token, or failed) |
 | `vajradb_wal_write_duration_seconds` | Histogram: time to append an accepted write to the write-ahead log and sync it to disk, which a write waits for |
 | `vajradb_seal_duration_seconds`, `vajradb_seal_failures_total`, `vajradb_seal_files_written_total`, `vajradb_seal_bytes_written_total`, `vajradb_last_seal_timestamp_seconds` | Seals: how long they took (a histogram, its `_count` the number of seals), failures, the archive files they wrote (merged files included) and their bytes, and when the last one since the start ended (Unix time, 0 before the first) |
 | `vajradb_compaction_*` | The same for [compactions](#writing-readings) |
 | `vajradb_last_backup_timestamp_seconds`, `vajradb_last_backup_success`, `vajradb_last_backup_bytes` | The last [backup](#backing-up) since the server started: when it ended (Unix time), 1 if it succeeded and 0 if it failed, and its bytes; all 0 before the first |
-| `vajradb_http_request_duration_seconds{route,method,status}` | Histogram of HTTP requests, by route (as the server names it, `/points`; `unmatched` for none), method and status class (`2xx`, `4xx`, ...), until their answer's headers; `_count` counts them. Refused requests (401) are counted too |
+| `vajradb_http_request_duration_seconds{route,method,status}` | Histogram of HTTP requests, by route (as the server names it, `/readings`; `unmatched` for none), method and status class (`2xx`, `4xx`, ...), until their answer's headers; `_count` counts them. Refused requests (401) are counted too |
 | `vajradb_flight_request_duration_seconds{method,code}` | Histogram of [Flight SQL](sql.md) calls, by gRPC method (`GetFlightInfo`, `DoGet`, ...) and gRPC status code (0 for OK, 16 for a missing token), until their answer starts streaming |
 | `vajradb_mcp_tool_call_duration_seconds{tool,outcome}` | Histogram of [MCP](mcp.md) tool calls, by tool and outcome (`ok`, or `error` for a tool error) |
 
-The histograms' buckets run from 0.5 ms to 10 s. Rates come from the counters, as usual: `rate(vajradb_write_points_total{outcome="accepted"}[5m])` is the readings written per second.
+The histograms' buckets run from 0.5 ms to 10 s. Rates come from the counters, as usual: `rate(vajradb_write_readings_total{outcome="accepted"}[5m])` is the readings written per second.
 
 A scrape is cheap enough to run every few seconds: it reads counters kept in memory, a few files under `/proc/self` and the volume's free space, and does not walk the data directory or wait for a seal or a query (the archive's files are listed once after each seal or compaction, not at each scrape).
 
@@ -555,7 +555,7 @@ scrape_configs:
       - targets: ["historian:8650"]
 ```
 
-Without tokens and TLS, leave out `scheme`, `authorization` and `tls_config`. Alerts worth having: the volume running out of space (`vajradb_volume_free_bytes`), seals failing (`increase(vajradb_seal_failures_total[1h]) > 0`) or not happening (`time() - vajradb_last_seal_timestamp_seconds` well past `--seal-every`), refused writes (`rate(vajradb_write_points_total{outcome="refused"}[5m]) > 0`), backups failing or not happening (`vajradb_last_backup_success == 0`, `time() - vajradb_last_backup_timestamp_seconds` past the backup schedule; a restart resets both), which a connector with a misconfigured tag causes, and tags that stopped updating, which a failed device or connector causes; `GET /tags?stale=true` then names them:
+Without tokens and TLS, leave out `scheme`, `authorization` and `tls_config`. Alerts worth having: the volume running out of space (`vajradb_volume_free_bytes`), seals failing (`increase(vajradb_seal_failures_total[1h]) > 0`) or not happening (`time() - vajradb_last_seal_timestamp_seconds` well past `--seal-every`), refused writes (`rate(vajradb_write_readings_total{outcome="refused"}[5m]) > 0`), backups failing or not happening (`vajradb_last_backup_success == 0`, `time() - vajradb_last_backup_timestamp_seconds` past the backup schedule; a restart resets both), which a connector with a misconfigured tag causes, and tags that stopped updating, which a failed device or connector causes; `GET /tags?stale=true` then names them:
 
 ```yaml
 groups:

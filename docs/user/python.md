@@ -86,7 +86,7 @@ db.write([
 db.write(df)  # a DataFrame with columns tag, t, v (and q)
 ```
 
-The readings go in requests of 10,000, each stored whole or refused whole, as [`POST /points`](server.md#writing-readings) stores a batch: if one is refused, the requests before it are stored. NaN and infinity cannot be sent.
+The readings go in requests of 10,000, each stored whole or refused whole, as [`POST /readings`](server.md#writing-readings) stores a batch: if one is refused, the requests before it are stored. NaN and infinity cannot be sent.
 
 `define(tag, ...)` defines a tag or changes it (role `admin`), as [`PUT /tags`](server.md#tags) does: with `codec` (and `dev`, `step`, `max_gap` as it needs) its settings, and its metadata, `description`, `unit` (the engineering unit), `labels` (a dict), `stale_after` and `retention` (how long its history is kept, see [Keeping history for a set time](server.md#keeping-history-for-a-set-time)); metadata left out stays as it is.
 

@@ -31,7 +31,7 @@ curl localhost:8650/tags
 Write four readings a minute apart. Times are milliseconds since 1970-01-01 UTC (here from 2026-01-01 00:00); a connector does this for you from MQTT or OPC UA.
 
 ```sh
-curl -X POST localhost:8650/points -H 'Content-Type: application/json' -d '[
+curl -X POST localhost:8650/readings -H 'Content-Type: application/json' -d '[
   {"tag": "plant/area1/TI-101", "t": 1767225600000, "v": 20.0},
   {"tag": "plant/area1/TI-101", "t": 1767225660000, "v": 21.0},
   {"tag": "plant/area1/TI-101", "t": 1767225720000, "v": 22.1},
@@ -67,7 +67,7 @@ import json, math, random, time
 now = int(time.time() * 1000)
 print(json.dumps([{"tag": "plant/area1/TI-101", "t": now - i * 1000,
   "v": round(21 + 2 * math.sin(i / 300) + random.gauss(0, 0.1), 2)} for i in range(3599, -1, -1)]))
-' | curl -X POST localhost:8650/points -H 'Content-Type: application/json' -d @-
+' | curl -X POST localhost:8650/readings -H 'Content-Type: application/json' -d @-
 ```
 
 Then open <http://127.0.0.1:8650/> (or `http://localhost:8650/`; the server refuses other names for itself), open `plant` and `area1`, and pick `TI-101`: its settings, current value and trend, and its recorded values below, which download as CSV.
