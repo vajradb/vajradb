@@ -8,6 +8,7 @@ data/
   catalog.redb    the tags, their settings and metadata, and the time unit
   snapshot/       recent readings, not yet sealed
   archive/        sealed readings, in Vortex or Parquet files, and their summaries
+  license         the license the server runs under (see License)
 ```
 
 One process at a time opens a data directory: the server while it runs, or `vajradb-cli` with `--dir` while the server is stopped. It holds a lock on the `lock` file, which the operating system releases when the process ends, however it ends; a second process exits with an error naming the directory. Deleting the `lock` file does not unlock it, and it never needs deleting.

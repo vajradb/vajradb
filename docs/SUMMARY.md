@@ -21,5 +21,6 @@
 - [Data on disk](user/data-on-disk.md)
 - [Backup and restore](user/backup.md)
 - [Sizing disk and memory](user/sizing.md)
+- [License](user/license.md)
 - [Glossary](user/glossary.md)
 

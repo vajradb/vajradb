@@ -10,7 +10,7 @@ This page takes you from installing VajraDB to a first tag, its first readings a
 vajradb-server
 ```
 
-It makes the data directory `data` here and prints `listening on 127.0.0.1:8650`. Leave it running, and use another terminal for the rest. (From a source checkout without installing, `cargo run --release -p vajradb-server` does the same.)
+It makes the data directory `data` here, with the free edition's [license](license.md) (10,000 tags) in it, and prints `listening on 127.0.0.1:8650`. Leave it running, and use another terminal for the rest. (From a source checkout without installing, `cargo run --release -p vajradb-server` does the same.)
 
 ## A first tag
 

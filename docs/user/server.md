@@ -21,6 +21,7 @@ vajradb-server --dir data
 | `--threads` | one per CPU core | Worker threads answering requests (see [Threads](#threads)) |
 | `--max-ahead` | `600` | Seconds a reading may be ahead of the server's clock; a batch with one further ahead is refused (see [Writing readings](#writing-readings)). `0` takes any time |
 | `--index-cache` | `256` | Megabytes of memory kept for where recently queried tags' history is stored, so asking for them again reads less from disk. More helps a server whose dashboards read many tags; the history itself is never held in memory |
+| `--license` | the data directory's `license` | License file to run under (see [License](license.md)); a data directory without one gets the free edition's, 10,000 tags |
 | `--read-only` | off | Serve the data directory without changing it (see [Read-only](#read-only)) |
 
 It prints `listening on ADDRESS` once it is ready. Ctrl-C or SIGTERM stops it: it finishes the requests in flight, seals, and exits. If it is killed or the machine loses power instead, it replays its write-ahead log on the next start, so no acknowledged reading is lost.
@@ -477,7 +478,10 @@ curl localhost:8650/server
  "read_only": false, "bytes": 18734120, "data_files": 42, "late_files": 3, "summary_files": 45,
  "last_seal": 1765190400000, "retention": 0,
  "last_backup": {"time": 1765190100000, "ok": true, "bytes": 4183920412},
- "held_until": null, "role": "admin", "prefix": null}
+ "held_until": null, "role": "admin", "prefix": null,
+ "license": {"id": "free", "licensee": "Anyone", "edition": "free", "tags": 10000,
+   "in_use": 1234, "features": [], "issued": "2026-12-23", "expires": null,
+   "server": null, "state": "ok", "problem": null}}
 ```
 
 | Field | |
@@ -496,6 +500,7 @@ curl localhost:8650/server
 | `read_only` | Whether the server was started [`--read-only`](#read-only) |
 | `retention` | The data directory's [retention period](#keeping-history-for-a-set-time), in its time unit; `0` keeps everything |
 | `role`, `prefix` | The asking token's [role](#1-make-tokens), and the prefix it may write under (`null` for every tag); `admin` and `null` without `--tokens`. The [web page](web.md) offers entering readings by them |
+| `license` | The [license](license.md) the server runs under: the tags it allows and how many are in use, its features, expiry and `state` |
 | `data_files`, `late_files`, `summary_files` | Archive files: one data file per seal, a late file per seal that had [late readings](#writing-readings) until a compaction folds them in, and a summary file beside each (see [Data on disk](data-on-disk.md)) |
 
 It never gives a path or a secret: not the data directory, nor the tokens file, certificate or key. The options change only on the command line, with a restart. Agents get the same answer from MCP's `server` tool.

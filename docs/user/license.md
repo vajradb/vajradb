@@ -1,0 +1,53 @@
+# License
+
+The server always runs under a license: a file that says who it is licensed to, how many tags it may hold and which features it has.
+
+## The free edition
+
+Every release includes the free edition's license, which allows **10,000 tags** and every feature of the free edition. A server with no license file in its data directory writes the free one there when it starts, and logs that it did. So a new server runs as the free edition with nothing to install.
+
+Tags under `_vajradb/` (the [health tags](glossary.md) the connectors write about themselves) are not counted, up to 1,000 of them, the health tags of dozens of connectors; past that they count like any other.
+
+## Installing a license
+
+A license for more tags, or for more features, is another license file. Install it in either of two ways:
+
+- replace the `license` file in the data directory with it, or
+- give it with `--license FILE`.
+
+Then restart the server. A license file is plain text and can be kept with the server's other configuration; changing any of it makes it invalid. A [backup](backup.md) does not hold it: a directory restored from one starts with the free edition's license until the license is installed again.
+
+## At the limit
+
+When the server holds as many tags as its license allows, defining another is refused (`403`), with a message that names the limit, whether it is defined with `PUT /tags`, `POST /tags/create`, by a connector [creating tags](mqtt.md#creating-tags) or over [MCP](mcp.md). A list of tags is refused whole if one of it is past the limit. Nothing else is limited:
+
+- readings for tags already defined are always taken, at any count, so collection never stops;
+- changing a defined tag's settings or metadata, renaming it and queries go on as before;
+- a deleted tag frees its place.
+
+## Expiry
+
+A license may have an expiry date: it holds through that day (UTC). For the 30 days before it, the license is `expiring`; after it, `expired`. An expired license still holds for 30 more days. Then the server runs under the free edition's limit and features until a new license is installed: tags beyond 10,000 stay, with their readings, but no tag can be added. The free edition's license does not expire.
+
+A license file that cannot be used (a `--license` file that cannot be read, one not issued by VajraDB, or one changed) is logged at start with a warning, and the server runs as the free edition until it is replaced. A data directory's `license` file that is deleted is written again, as the free edition's, at the next start.
+
+## Seeing the license
+
+`GET /server` (and MCP's `server`) answers it under `license`:
+
+```json
+"license": {"id": "free", "licensee": "Anyone", "edition": "free", "tags": 10000,
+  "in_use": 1234, "features": [], "issued": "2026-12-23", "expires": null,
+  "server": null, "state": "ok", "problem": null}
+```
+
+| Field | |
+|---|---|
+| `tags` | The tags it allows now (the free edition's once an expired license's 30 days are over) |
+| `in_use` | The tags it counts: all but the first 1,000 `_vajradb/` ones |
+| `features` | The features it turns on now |
+| `expires` | The last day it holds, or null |
+| `state` | `ok`, `expiring`, `expired`, or `invalid` (the file could not be used: the free edition holds) |
+| `problem` | Why, when `invalid` |
+
+`/metrics` has `vajradb_license_tags`, `vajradb_license_tags_in_use` and `vajradb_license_expiry_timestamp_seconds` (0 for a license that does not expire), for an alert well before either is reached. The web page shows a warning when 90% of the tags are in use, and when the license is expiring, expired or invalid.

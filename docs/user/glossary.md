@@ -16,6 +16,8 @@ The terms this guide uses, each with where it is explained. Some words mean othe
 
 **Late reading.** A reading that is not after its tag's current value, such as a backfill or a connector catching up out of order. It is stored exactly until the server folds it in. See [Late readings](sizing.md#late-readings).
 
+**License.** The file a server runs under, saying how many tags it may hold and which features it has. Every server has one: the free edition's allows 10,000 tags. See [License](license.md).
+
 **Point.** What a tag stores of its readings, within its bound: a stored value with its time and quality. A tag stored to a bound keeps far fewer points than the readings it received; a lossless tag keeps one for every reading. A point is never a tag. See [The error bound](tags.md#the-error-bound).
 
 **Quality (`q`).** A reading's status code, Good, Uncertain or Bad, the same codes OPC UA uses. See [Quality codes](quality.md).
