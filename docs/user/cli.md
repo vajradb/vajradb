@@ -249,6 +249,25 @@ vajradb-cli verify /srv/backups/20261220T101500Z
 
 Checks every file of a backup against its manifest, as `restore` does, without restoring it, and fails naming the files that do not match. See [Backup and restore](backup.md#verifying-a-backup).
 
+## license
+
+Prints what a [license](license.md) file allows and whether it is valid now: `ok`, `expiring` (within 30 days of its expiry) or `expired`. A file that cannot be used (changed, or not a license) fails, saying why. Its output is for people and may change between releases.
+
+```sh
+vajradb-cli license plant.license
+```
+
+```text
+licensee: Example Plant
+id: example-1
+edition: standard
+tags: 50000
+features: none
+issued: 2026-12-23
+expires: 2027-12-31
+state: ok
+```
+
 ## inspect
 
 Prints a Vortex or Parquet file's schema and size. For an archive file, it also prints its bytes per stored point and, per tag, its count, first and last reading, minimum and maximum. Its output is for people and may change between releases.

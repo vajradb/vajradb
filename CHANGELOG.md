@@ -2,6 +2,24 @@
 
 What changed in each release of VajraDB, newest first. Releases are downloaded from [Releases](https://github.com/vajradb/vajradb/releases); the [user guide](https://vajradb.github.io/docs/) describes the current one.
 
+## 0.10.1 - 2026-12-23
+
+VajraDB 0.10.1 makes license files binary, and adds `vajradb-cli license` to say what one allows.
+
+**Upgrading from 0.10.0:** install it over 0.10.0. A data directory holding the free edition's license gets the new free license at start, with nothing to do. A license issued for 0.10.0 (above 10,000 tags) is not read by 0.10.1: ask for it again before upgrading, or the server runs as the free edition until it is installed. The options, the HTTP API and the data directory are as they were.
+
+### Changed
+
+- **A license file is binary.** It is issued for you, and can no longer be read or edited by hand; a changed file is invalid, and the server then runs as the free edition, saying so. See [License](https://vajradb.github.io/docs/user/license/).
+
+### Added
+
+- **`vajradb-cli license FILE`** says what a license file allows (licensee, edition, tags, features, issue and expiry dates) and whether it is valid, so a file can be checked before it is installed. See [vajradb-cli](https://vajradb.github.io/docs/user/cli/#license).
+
+### Install
+
+See [Install](https://vajradb.github.io/docs/user/install/). Container images: `ghcr.io/vajradb/vajradb:0.10.1`, `vajradb-mqtt`, `vajradb-opcua` and `vajradb-modbus`. Python client: `pip install vajradb==0.8.0`.
+
 ## 0.10.0 - 2026-12-23
 
 VajraDB 0.10.0 runs under a license file, free up to 10,000 tags; writes readings at `POST /readings`; lets connectors report their configuration to the server and have it changed through the server; and stops free-text tags from growing the data directory once their readings expire.

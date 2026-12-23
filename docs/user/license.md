@@ -15,7 +15,7 @@ A license for more tags, or for more features, is another license file. Install 
 - replace the `license` file in the data directory with it, or
 - give it with `--license FILE`.
 
-Then restart the server. A license file is plain text and can be kept with the server's other configuration; changing any of it makes it invalid. A [backup](backup.md) does not hold it: a directory restored from one starts with the free edition's license until the license is installed again.
+Then restart the server. A license file is issued for you and can be kept with the server's other configuration; a changed file is invalid. `vajradb-cli license FILE` says what a file allows (its licensee, edition, tags, features, issue and expiry dates) and whether it is valid, before you install it. A [backup](backup.md) does not hold it: a directory restored from one starts with the free edition's license until the license is installed again.
 
 ## At the limit
 
