@@ -1,6 +1,6 @@
 # Sizing disk and memory
 
-How much disk and memory a server needs depends on how many tags it keeps, how often they change, and how tightly each is stored. This page gives figures to plan with, how to measure them on your own data, and what to watch once the server runs. The disk examples were measured with VajraDB 0.6 and the memory figures with the public benchmark on 0.7.4 ([vajradb-benchmarks](https://github.com/vajradb/vajradb-benchmarks), where its [results](https://github.com/vajradb/vajradb-benchmarks/blob/main/RESULTS.md) say how to repeat each run); treat them as a starting point, not a promise.
+How much disk and memory a server needs depends on how many tags it keeps, how often they change, and how tightly each is stored. This page gives figures to plan with, how to measure them on your own data, and what to watch once the server runs. The disk examples were measured with VajraDB 0.6 and the memory figures with the public benchmark on 0.7.4 and 0.7.5 ([vajradb-benchmarks](https://github.com/vajradb/vajradb-benchmarks), where its [results](https://github.com/vajradb/vajradb-benchmarks/blob/main/RESULTS.md) say how to repeat each run); treat them as a starting point, not a promise.
 
 ## Disk
 
@@ -67,10 +67,24 @@ The server's memory grows with the number of tags and, more slowly, with the rea
 | 100,000, 64 seals | 140 / 450 MB | 42 MB | 52 MB |
 | 1,000,000, 64 seals | 1.0 / 2.5 GB | 72 MB | 81 MB |
 | 1,000,000, a week (24 cores) | 1.5 / 3.6 GB | 74 MB | 114 MB |
+| 10,000,000, a week (16 virtual cores) | 9.0 / 16.8 GB | 377 MB | 402 MB |
 
-Over the week at a million tags, the server held 0.4 to 1.0 GB through the first half and 0.7 to 2.5 GB through the second, and its peaks came as seals ran, highest in the second half. The benchmark's results also give the same week on a smaller server, with 8 virtual cores; the week's 114 MB after queries is from that run.
+Over the week at a million tags, the server held 0.4 to 1.0 GB through the first half and 0.7 to 2.5 GB through the second, and its peaks came as seals ran, highest in the second half. The benchmark's results also give the same week on a smaller server, with 8 virtual cores; the week's 114 MB after queries is from that run. The week at 10 million tags ran on a rented server with 16 virtual cores and 64 GB: between seals the server held 2.0 to 2.8 GB, and its peaks, up to 16.8 GB, came as seals ran.
 
-Plan for about 2 KB per tag on a server that writes and seals, with room for up to 4 KB per tag at its peak, and 0.2 KB per tag for one that only answers queries, plus up to `--index-cache` (256 MB by default) as tags are queried.
+Plan for about 2 KB per tag on a server that writes and seals, with room for up to 4 KB per tag at its peak, and 0.2 KB per tag for one that only answers queries, plus up to `--index-cache` (256 MB by default) as tags are queried. At 10 million tags the server needed less per tag, about 0.9 KB on average and 1.7 KB at its peak; the plan above leaves that room.
+
+### Larger servers: an estimate
+
+On the same server, 16 virtual cores and 64 GB, about 30 million tags is the estimated limit, set by memory at a seal's peak (about 50 GB). This is extrapolated from the week of 10 million tags, not measured. At the benchmark's rates (a reading every 25 seconds a tag on average, about 1.3 KB of disk a tag a day):
+
+| | 10 million tags (the week measured) | 30 million tags (estimated limit) |
+|---|---|---|
+| A day | 3.5 × 10^10 readings, 13 GB | 1.0 × 10^11 readings, 38 GB |
+| A week | 2.4 × 10^11 readings, 89 GB | 7.3 × 10^11 readings, 267 GB |
+| A year | 1.3 × 10^13 readings, 4.6 TB | 3.8 × 10^13 readings, 13.9 TB |
+| 26 trillion readings (about 9.6 TB, 11 TB with room) | about 2 years 1 month | about 8 months |
+
+These are the readings alone: add the catalog (about 230 bytes a tag) and the room under Disk above.
 
 Lossless tags also keep each reading not yet sealed in memory, about 20 to 40 bytes each: 10,000 lossless tags read every second, sealed every 600 s, hold about 120 to 240 MB of them. A tag stored to a bound keeps only the points its bound keeps.
 
