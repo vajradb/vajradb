@@ -1,6 +1,6 @@
 # AI agents (MCP)
 
-The server speaks the [Model Context Protocol](https://modelcontextprotocol.io) (MCP), so an AI agent (Claude Code, an IDE's agent, your own) can find and run the historian's queries itself: list the tags, read current values, query a range, run SQL. The endpoint is `/mcp` on the server's HTTP address, always on, behind the same [tokens and TLS](server.md#authentication-and-tls) as the HTTP API. With a `read` token it only reads; a `write` token adds a tool to write readings, and an `admin` token ones to define, delete and purge tags and to define state sets (see [Which token](#which-token)).
+The server speaks the [Model Context Protocol](https://modelcontextprotocol.io) (MCP), so an AI agent (Claude Code, an IDE's agent, your own) can find and run the historian's queries itself: list the tags, read current values, query a range, run SQL. The endpoint is `/mcp` on the server's HTTP address, always on, behind the same [tokens and TLS](server.md#authentication-and-tls) as the HTTP API. With a `read` token it only reads; a `write` token adds a tool to write readings, and an `admin` token ones to define, delete and purge tags and to define state sets (see [Which token](#which-token)). Before connecting one to a real plant, read [Running an agent against a plant safely](agents.md).
 
 ## Tools
 
@@ -22,6 +22,7 @@ The server speaks the [Model Context Protocol](https://modelcontextprotocol.io) 
 | `time_in_state` | `tag` (a state or string tag), `start`, `end`, optional `interval` (as `stats`') | As [`GET /time-in-state`](server.md#time-in-state): per interval, each state's `time` and `entries`, and Bad's apart, in `rows` |
 | `wide` | `tags` (1 to 100), `start`, `end`, `interval`, `limit` | As [`GET /wide`](server.md#wide-tables): a row per time of `t` and each tag's value and `.q` quality, at most `limit` rows and at most 10,000 values, and `next` |
 | `sql` | `query`, `limit` | The query's `rows` as objects, at most `limit`, and `truncated`, true if there were more |
+| `wait_for_readings` | `tags` (a list), `path` or both, optional `after`, `timeout` (seconds, default 30, at most 50), `limit` | The next readings of those tags, in `readings`, and `next`, the cursor to go on from ([below](#waiting-for-readings)) |
 | `connectors` | optional `name` | Without `name`, as [`GET /connectors`](server.md#connectors): each connector that reported its configuration, its `kind`, when it `reported`, its `files`' roles and its `connection`, in `connectors`; with `name`, as `GET /connectors/NAME/config`: its files' text by role, exactly as on its disk |
 | `write_readings` (`write`) | `readings`: a list of `tag`, `t`, `v`, `q` (default 0, Good) | `written`, how many |
 | `create_tag` (`admin`, or `write` limited to a prefix) | as `define_tag`, `codec` required, no `dry_run` | `tag` and `created`: true if the tag was added, false if it was already defined and left as it was |
@@ -32,12 +33,36 @@ The server speaks the [Model Context Protocol](https://modelcontextprotocol.io) 
 | `delete_tag` (`admin`) | `tag` | `deleted`, the tag |
 | `purge` (`admin`) | | `tags`, the deleted tags purged; `files`, archive files removed; `bytes`, bytes freed |
 
-The first thirteen are the [HTTP queries](server.md#queries) and [SQL](sql.md) (the same read-only session as Flight SQL, whether or not `--flight` is on), with these differences, which the tools' descriptions also tell the agent:
+The tools a `read` token is offered are the [HTTP queries](server.md#queries) and [SQL](sql.md) (the same read-only session as Flight SQL, whether or not `--flight` is on), with these differences, which the tools' descriptions also tell the agent:
 
 - **Times** in answers are whole numbers in the data directory's [time unit](server.md#time-unit), milliseconds since the Unix epoch unless the directory was created otherwise; in `sql` answers, `t` columns are timestamps. `start` and `end` may be those numbers or RFC 3339 timestamps (`"2026-01-31T08:00:00Z"`), both included; a start finer than the unit rounds up and an end down. `interval` is a whole number in the unit.
 - **Values** are within each tag's `dev` of what was recorded (see [Tags and compression](tags.md)). `q` is the [quality code](quality.md): 0 is Good; a Bad value is `null`, as in SQL and the HTTP API.
 - **Answers are bounded**, since an agent's context is small. `recorded`, `interpolated` and `wide` answer at most `limit` points (`wide` rows); when `next` is not `null`, more follow, from `start` = `next`. `plot` answers at most four points per interval, `time_weighted` one row, `stats` one per interval and `time_in_state` one per state per interval, so for a long range the descriptions steer the agent to those.
 - **Mistakes** (an unknown tag, a bad time, an SQL error) come back as tool errors the agent reads and can correct.
+
+### Waiting for readings
+
+`wait_for_readings` lets an agent follow tags without polling, as [`GET /subscribe`](server.md#subscribing-to-new-readings) lets an HTTP client. It follows the `tags` named and every tag under `path` (`plant/area1`, those defined later too; empty for every tag), at most 100 together:
+
+- **With `after`**, the points stored after it are answered at once if there are any, oldest first. If there are none, the call waits.
+- **Without `after`**, it waits for readings written from then on.
+- **A wait ends** with the first readings written to those tags, answered in the order written, or after `timeout` seconds (default 30, at most 50, since many clients give up a call after 60; 0 only looks) with `readings` empty.
+
+Each reading has its `tag`, `t`, `v` and `q`, and `late` true if it was [late](server.md#writing-readings) when it arrived. The answer also has `next`, the cursor, and `more`, true if there were more than `limit` readings (default 1,000, at most 10,000).
+
+```json
+{"readings": [{"tag": "plant/area1/TI-101", "t": 1767225660000, "v": 21.4, "q": 0}],
+ "next": {"plant/area1/TI-101": 1767225660000, "plant/area1/FI-7": 1767225655000},
+ "more": false}
+```
+
+To follow the tags, call again with `after` set to `next` as it was answered, after an empty answer too. No reading then comes twice, and none is missed, however far apart the tags' times are, with one exception: a late reading, at or before its tag's time in the cursor, is answered only if it arrives while a call waits and fits its `limit`. `recorded` has those. As in `recorded`, readings written between two calls come as they are stored, which for a compressed tag may be fewer points than were written.
+
+`next` holds a time per tag. A tag not in it is read from its first reading: that is a tag with no reading yet, one defined since, one renamed, or one added to `tags`. `after` may also be one time for every tag (a whole number in the unit or an RFC 3339 timestamp), to start from.
+
+A waiting call holds up nothing in the server. Through [`vajradb-cli mcp`](#stdio-clients), which relays one message at a time, the client's other calls wait for it to end: give a short `timeout` there.
+
+### Writing and defining
 
 `write_readings` and `define_tag` are [`POST /readings` and `PUT /tags`](server.md#writing-readings) as tools: the same checks, and the same answer once on disk. `define_tag` with `dry_run` is [`PUT /tags?dry_run=true`](server.md#trying-a-change-first): every check, nothing written, so an agent can show the user what a change would do before making it. If any reading in a call is refused (a tag not in the catalog, a value that is not finite, a time finer than the unit), none is written. `t` is a whole number in the unit or an RFC 3339 timestamp. A [state or string tag](tags.md#states-and-text)'s `v` is written and answered as its state's name or its text, as over HTTP; state sets are defined with `define_states`, as [`PUT /states`](tags.md#states-and-text) defines them (states may be added and renamed, never removed), and listed with `states`. A reading at a time the tag already has replaces it, so writing the same readings twice changes nothing. Their annotations mark them as writes that may replace data, so a client asks before running them.
 
@@ -49,9 +74,33 @@ The first thirteen are the [HTTP queries](server.md#queries) and [SQL](sql.md) (
 
 `purge` is [`POST /purge`](server.md#purging-deleted-tags) as a tool: deleted tags' history is removed from the archive files for good, while the server goes on answering, and it answers what it removed. No query's answer changes. Its annotations mark it destructive and idempotent (purging again changes nothing more), and its description tells the agent to confirm with the user first. A token limited to tags gets a tool error: a purge applies every tag's deletions.
 
+## Resources
+
+Tags and paths are also MCP resources, so a client that shows resources lets you pick one and attach it to a conversation:
+
+| Resource | Read as |
+|---|---|
+| `vajradb://tag/NAME` | The tag's settings, metadata and `current` value, as `describe_tag` answers |
+| `vajradb://path/PATH` | What is directly beneath the path, as `browse` answers: its `paths` and `tags`, at most 100 together, `truncated` if there are more, and each with the `uri` to read it by. `vajradb://path/` is the root |
+
+The list of resources (`resources/list`) holds the root and the paths and tags directly in it, at most 100; reading a path gives what is under it, so a client can walk down from there. The two are also offered as templates (`vajradb://tag/{+tag}` and `vajradb://path/{+path}`), so a client can open any tag or path by its name. In a URI a name is percent-encoded (`Load 5%` is `vajradb://tag/Load%205%25`), its `/` kept as it is or encoded as `%2F`. Reading a tag or path that does not exist is an error. A resource is read when asked for: the server sends no notice when a value changes.
+
+## Prompts
+
+Starter prompts, which many clients show in a menu or as commands, each a question with the steps to answer it well:
+
+| Prompt | Arguments | Asks |
+|---|---|---|
+| `summarize_tag` | `tag`, `start`, `end` | What the tag did over the range: its level, spread, extremes and gaps |
+| `compare_tags` | `tag`, `other`, `start`, `end` | How two tags differ over the range, and whether they move together |
+| `find_similar_tags` | `tag` | Which tags measure the same kind of thing, or sit beside it |
+| `check_stale_tags` | optional `path` and `stale_after` | Which tags stopped updating, since when, and what they have in common |
+
+`start`, `end` and `stale_after` may be written as you would say them (`yesterday 8:00`, `1 hour`): the agent turns them into what the tools take. The prompts use the query tools only, so none writes anything.
+
 ## Which token
 
-The tools an agent is offered (`tools/list`) are the ones its token's role allows, and calling another is refused:
+The tools an agent is offered (`tools/list`) are the ones its token's role allows, and calling another is refused. Resources and prompts follow the same rule; all of them need only `read`.
 
 | The agent should | Give it a token with role | Tools |
 |---|---|---|
@@ -59,8 +108,9 @@ The tools an agent is offered (`tools/list`) are the ones its token's role allow
 | also record readings (a backfill from a file, a derived value, an operator note as a tag) | `write` | and `write_readings` |
 | also create the tags it writes, under a prefix, without changing existing ones | `write` limited to a prefix (`write:derived/`) | and `create_tag` |
 | also set up, change, rename or delete tags, and purge deleted ones | `admin` | and `create_tag`, `define_tag`, `define_states`, `rename_tag`, `delete_tag` and `purge` |
+| also change what a connector collects | `admin`, not limited to a prefix | and `configure_connector` |
 
-Give an agent the lowest role that does the job, in a token of its own so it can be revoked alone. **An agent with `write` can write any tag in the catalog**, including ones fed by connectors, and a reading at an existing time replaces the recorded one, unless its token is [limited to tags starting with a prefix](server.md#1-make-tokens) (`write:derived/`, say): then `write_readings`, `create_tag`, `define_tag`, `rename_tag` and `delete_tag` say so in their descriptions, and a call naming another tag is a tool error, with nothing written. The limit is on writes: the agent still reads every tag. Without `--tokens` every tool is offered.
+Give an agent the lowest role that does the job, in a token of its own so it can be revoked alone. **An agent with `write` can write any tag in the catalog**, including ones fed by connectors, and a reading at an existing time replaces the recorded one, unless its token is [limited to tags starting with a prefix](server.md#1-make-tokens) (`write:derived/`, say): then `write_readings`, `create_tag`, `define_tag`, `rename_tag` and `delete_tag` say so in their descriptions, and a call naming another tag is a tool error, with nothing written; `define_states`, `purge` and `configure_connector`, which concern every tag, are refused. The limit is on writes: the agent still reads every tag. Without `--tokens` every tool is offered.
 
 ## Connect Claude Code
 
@@ -73,7 +123,7 @@ claude mcp add --transport http vajradb https://historian.example.com:8650/mcp \
 
 For writes, use a `write` or `admin` token instead (see [Which token](#which-token)). If the certificate comes from a private CA, tell Claude Code (a Node.js program) to trust it: start it with `NODE_EXTRA_CA_CERTS=ca.pem`. On one machine without tokens, `claude mcp add --transport http vajradb http://127.0.0.1:8650/mcp` is enough.
 
-Then ask: "Which tags does VajraDB have?", "What was the average of TI-101 per hour yesterday?". `/mcp` in Claude Code lists the server and its tools.
+Then ask: "Which tags does VajraDB have?", "What was the average of TI-101 per hour yesterday?". `/mcp` in Claude Code lists the server and its tools, `@` attaches a [resource](#resources), and the [prompts](#prompts) are commands (`/mcp__vajradb__summarize_tag`).
 
 ## Stdio clients
 
@@ -98,7 +148,7 @@ Or in a client's JSON configuration:
 }
 ```
 
-Give paths in full: the client may start it in any directory. The tools, their answers and the role they need are the server's; the relay adds nothing. A request the server cannot answer (unreachable, a refused token) gets an error that says why.
+Give paths in full: the client may start it in any directory. The tools, resources and prompts, their answers and the role they need are the server's; the relay adds nothing. A request the server cannot answer (unreachable, a refused token) gets an error that says why.
 
 ## Other MCP clients
 

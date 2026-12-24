@@ -464,6 +464,8 @@ data: {"tag":"plant/area1/TI-101","t":1767225630000,"v":21.38,"q":0,"late":true}
 
 A comment line is sent every 15 seconds while there are no readings, so proxies keep the connection open. When the server stops, subscriptions end; a browser's `EventSource` reconnects by itself, without a cursor.
 
+An AI agent, whose tools must each return, waits for readings with MCP's [`wait_for_readings`](mcp.md#waiting-for-readings).
+
 ## How the server runs
 
 `GET /server` (role `read`) says how the server runs, for a person or an agent explaining the setup, or why recent readings are not in archive files yet:
@@ -545,7 +547,7 @@ Secrets are never reported: no token, password, key or certificate, only the fil
 
 ### Changing a connector's files
 
-`PUT /connectors/NAME/config` (role `admin`) changes a connector's files without anyone editing them on its machine or restarting it. Give the whole new text of each file to change, by role; files not named stay as they are:
+`PUT /connectors/NAME/config` (role `admin`; a token [limited to tags](#1-make-tokens) is refused with `403`, since a connector's files decide what it collects for any tag) changes a connector's files without anyone editing them on its machine or restarting it. Give the whole new text of each file to change, by role; files not named stay as they are:
 
 ```sh
 curl -X PUT localhost:8650/connectors/vajradb-mqtt@gw1/config -H 'Content-Type: application/json' \
@@ -605,7 +607,7 @@ vajradb_write_readings_total{outcome="refused"} 3
 | `vajradb_last_backup_timestamp_seconds`, `vajradb_last_backup_success`, `vajradb_last_backup_bytes` | The last [backup](#backing-up) since the server started: when it ended (Unix time), 1 if it succeeded and 0 if it failed, and its bytes; all 0 before the first |
 | `vajradb_http_request_duration_seconds{route,method,status}` | Histogram of HTTP requests, by route (as the server names it, `/readings`; `unmatched` for none), method and status class (`2xx`, `4xx`, ...), until their answer's headers; `_count` counts them. Refused requests (401) are counted too |
 | `vajradb_flight_request_duration_seconds{method,code}` | Histogram of [Flight SQL](sql.md) calls, by gRPC method (`GetFlightInfo`, `DoGet`, ...) and gRPC status code (0 for OK, 16 for a missing token), until their answer starts streaming |
-| `vajradb_mcp_tool_call_duration_seconds{tool,outcome}` | Histogram of [MCP](mcp.md) tool calls, by tool and outcome (`ok`, or `error` for a tool error) |
+| `vajradb_mcp_tool_call_duration_seconds{tool,outcome}` | Histogram of [MCP](mcp.md) tool calls, by tool and outcome (`ok`, or `error` for a tool error); `wait_for_readings`' time includes its wait |
 
 The histograms' buckets run from 0.5 ms to 10 s. Rates come from the counters, as usual: `rate(vajradb_write_readings_total{outcome="accepted"}[5m])` is the readings written per second.
 

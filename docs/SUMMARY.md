@@ -11,6 +11,7 @@
 - [Python](user/python.md)
 - [Grafana](user/grafana.md)
 - [AI agents (MCP)](user/mcp.md)
+- [Running an agent safely](user/agents.md)
 - [The web page](user/web.md)
 - [MQTT connector](user/mqtt.md)
 - [OPC UA connector](user/opcua.md)
