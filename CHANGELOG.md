@@ -2,6 +2,25 @@
 
 What changed in each release of VajraDB, newest first. Releases are downloaded from [Releases](https://github.com/vajradb/vajradb/releases); the [user guide](https://vajradb.github.io/docs/) describes the current one.
 
+## 0.10.2 - 2026-12-23
+
+VajraDB 0.10.2 keeps the license in backups, and lets a license name the releases it covers.
+
+**Upgrading from 0.10.1:** install it over 0.10.1. Licenses, the options, the HTTP API and the data directory are as they were; `GET /server`'s `license` gains fields. A backup taken by 0.10.1 holds no license and restores as before: install the license again after restoring it.
+
+### Changed
+
+- **A backup holds the license file the server runs under**, and a restore puts it back, so a restored server runs under the same license with nothing to install. Restoring into a directory that already holds a license keeps it unless the backup's is valid now and not the free edition's; the one replaced is kept as `license.before-restore`. See [Backup and restore](https://vajradb.github.io/docs/user/backup/#the-license).
+
+### Added
+
+- **A license may name the releases it covers**, with an `updates` date: every release built on or before that day. A later release runs as the free edition, with a warning, and still takes readings for the tags already defined. A license without the date covers every release. `vajradb-cli license FILE` prints a release's date and whether the license covers it, so check before upgrading. `GET /server`, the web page and the start log show it too. See [License](https://vajradb.github.io/docs/user/license/).
+- **The start log says what the license allows**, and warns of an expired one.
+
+### Install
+
+See [Install](https://vajradb.github.io/docs/user/install/). Container images: `ghcr.io/vajradb/vajradb:0.10.2`, `vajradb-mqtt`, `vajradb-opcua` and `vajradb-modbus`. Python client: `pip install vajradb==0.8.0`.
+
 ## 0.10.1 - 2026-12-23
 
 VajraDB 0.10.1 makes license files binary, and adds `vajradb-cli license` to say what one allows.
