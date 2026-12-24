@@ -2,6 +2,28 @@
 
 What changed in each release of VajraDB, newest first. Releases are downloaded from [Releases](https://github.com/vajradb/vajradb/releases); the [user guide](https://vajradb.github.io/docs/) describes the current one.
 
+## 0.10.3 - 2026-12-23
+
+VajraDB 0.10.3 closes a gap in tokens limited to a tag prefix, keeps the server's memory level over a long history, and gives AI agents a way to wait for readings, resources and starter prompts over MCP, with a guide to running one safely.
+
+**Upgrading from 0.10.2:** install it over 0.10.2. Licenses, the options, the data directory and the HTTP API are as they were, but for one refusal: a token limited to a tag prefix (`admin:PREFIX`) can no longer change a connector's files, so give that right to an `admin` token that is not limited.
+
+### Fixed
+
+- **A token limited to a tag prefix can no longer change a connector's files.** `PUT /connectors/NAME/config` and MCP's `configure_connector` refuse an `admin:PREFIX` token with `403`, dry runs and reverts included, as purging and defining state sets already did: a connector's files decide what it collects for any tag. See [Changing a connector's files](https://vajradb.github.io/docs/user/server/#changing-a-connectors-files).
+- **The server's memory stays level as its history grows.** Over a month at a million tags, the server's peak memory had risen from about 3 GB to 4.7 GB; it no longer rises with the history the server holds.
+- **A subscription from a cursor** (`GET /subscribe?after=`) no longer misses readings when many readings older than a tag's retention period are still on disk.
+
+### Added
+
+- **AI agents can wait for readings** over MCP: `wait_for_readings` answers the readings of the tags named or under a path that came after a cursor, or else the next to arrive within a timeout, with the cursor to go on from, so an agent follows tags without polling. See [AI agents (MCP)](https://vajradb.github.io/docs/user/mcp/#waiting-for-readings).
+- **Tags and paths are MCP resources** (`vajradb://tag/NAME`, `vajradb://path/PATH`) a client can show and attach as context, and **starter prompts**: `summarize_tag`, `compare_tags`, `find_similar_tags` and `check_stale_tags`. Both need only a `read` token. See [Resources](https://vajradb.github.io/docs/user/mcp/#resources) and [Prompts](https://vajradb.github.io/docs/user/mcp/#prompts).
+- **A guide to running an AI agent against a plant safely**: which token to give it, limiting what it writes to a prefix of its own, trying changes first, what bounds its answers, and how to see what it wrote. See [Running an agent against a plant safely](https://vajradb.github.io/docs/user/agents/).
+
+### Install
+
+See [Install](https://vajradb.github.io/docs/user/install/). Container images: `ghcr.io/vajradb/vajradb:0.10.3`, `vajradb-mqtt`, `vajradb-opcua` and `vajradb-modbus`. Python client: `pip install vajradb==0.8.0`.
+
 ## 0.10.2 - 2026-12-23
 
 VajraDB 0.10.2 keeps the license in backups, and lets a license name the releases it covers.
