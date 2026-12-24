@@ -100,7 +100,7 @@ Starter prompts, which many clients show in a menu or as commands, each a questi
 
 ## Which token
 
-The tools an agent is offered (`tools/list`) are the ones its token's role allows, and calling another is refused. Resources and prompts follow the same rule; all of them need only `read`.
+The tools an agent is offered (`tools/list`) are the ones its token's role allows, and calling another is refused, and [logged by the server](server.md#6-see-who-was-refused). Resources and prompts follow the same rule; all of them need only `read`.
 
 | The agent should | Give it a token with role | Tools |
 |---|---|---|

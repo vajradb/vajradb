@@ -44,7 +44,7 @@ The server answers requests on a pool of worker threads, one per CPU core by def
 
 ### As a systemd service
 
-See [Install](install.md#as-systemd-services) for the unit file. Running as a Windows service is planned.
+See [Install](install.md#as-systemd-services) for the unit file. `systemctl reload` sends SIGHUP, which [rereads the tokens and the certificate](#5-change-tokens-or-renew-the-certificate). Running as a Windows service is planned.
 
 ### In a container
 
@@ -106,7 +106,7 @@ b77d...04a2 write:plant/area1/ mqtt line 1
 
 The prefix is plain text, compared character for character with no wildcards, so end it with the separator (`plant/area1/`, not `plant/area1`, which also matches `plant/area10/...`); it cannot hold spaces. A `read` token cannot be limited, and `write:` with no prefix is an error. Lines without a limit keep access to every tag, as before.
 
-It holds only hashes, so it does not reveal the tokens; still, keep it writable by root only, since whoever can change it can add a token. The server reads it at start: to add or revoke a token, change the file and restart the server. A file with an unreadable line, or with no tokens, stops the server at start with the line's number.
+It holds only hashes, so it does not reveal the tokens; still, keep it writable by root only, since whoever can change it can add a token. The server reads it at start: to add or revoke a token, change the file and [reload it](#5-change-tokens-or-renew-the-certificate). A file with an unreadable line, or with no tokens, stops the server at start with the line's number.
 
 ### 2. Get a certificate
 
@@ -119,7 +119,7 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 365 \
   -keyout /etc/vajradb/key.pem -out /etc/vajradb/cert.pem
 ```
 
-Clients then need that certificate (or the private CA's) as their CA file. `CA:FALSE` matters: without it, `openssl req -x509` makes a CA certificate, which `vajradb-cli` and the connectors refuse as a server's certificate (`CaUsedAsEndEntity`). Keep the key readable by the server's user only. Certificates are read at start: restart the server after renewing one.
+Clients then need that certificate (or the private CA's) as their CA file. `CA:FALSE` matters: without it, `openssl req -x509` makes a CA certificate, which `vajradb-cli` and the connectors refuse as a server's certificate (`CaUsedAsEndEntity`). Keep the key readable by the server's user only. After renewing one, [reload it](#5-change-tokens-or-renew-the-certificate).
 
 ### 3. Start the server
 
@@ -138,6 +138,34 @@ curl --cacert /etc/vajradb/cert.pem -H "Authorization: Bearer $(cat grafana.toke
 ```
 
 Flight SQL clients send the token the same way; see [SQL](sql.md) for Python and JDBC, and [Grafana](grafana.md) for dashboards. The [command-line tool](cli.md) takes `--ca` and `--token-file` (or the `VAJRADB_TOKEN` variable), and the [MQTT connector](mqtt.md#tls-and-logins) `--server-ca` and `--token-file`. Tokens and passwords are never taken on a command line, where other users of the machine can see them.
+
+### 5. Change tokens or renew the certificate
+
+On SIGHUP (`kill -HUP <pid>`, or `systemctl reload vajradb`) the server rereads its tokens file and its certificate and key, for HTTP, MCP and Flight SQL alike, without a restart: the next request needs a token in the new file, and the next connection gets the new certificate. It logs `reloaded FILE: N tokens` and `reloaded TLS certificate FILE`.
+
+- A tokens file that cannot be read, has a bad line or holds no tokens is refused, and the server keeps the tokens it had; a certificate or key that cannot be read, or that do not belong together, likewise leaves the old pair in use. Either logs a `WARNING` with the reason. The two are taken separately: a bad certificate does not hold back a change of tokens, nor the other way round. Check the log after revoking a token.
+- A request in progress goes on with the token it was let in with. That includes an open [subscription](#subscribing-to-new-readings), which lasts until either side closes it: to end those of a revoked token at once, restart the server.
+- Connections already open keep the certificate they started with.
+- The options themselves are read at start only: a server started without `--tokens`, or without a certificate, needs a restart to get them. Without either, SIGHUP does nothing.
+
+Windows has no SIGHUP: restart the server there.
+
+### 6. See who was refused
+
+With `--tokens`, the server logs each request it refuses for its token, over HTTP, [MCP](mcp.md) (a tool call its token may not make) and [Flight SQL](sql.md), so a client set up wrong, or someone probing the server, shows in its log:
+
+```text
+vajradb-server: refused 10.0.0.7:51234 GET /tags: no token
+vajradb-server: refused 10.0.0.9:40112 GET /snapshot: unknown token
+vajradb-server: refused 10.0.0.8:38820 PUT /tags: role too low, token "grafana": this needs the admin role; the token's role is read
+vajradb-server: refused 10.0.0.5:49310 POST /readings: outside the token's prefix, token "mqtt line 1": the token may only write tags starting with "plant/area1/", and "plant/area2/TI-201" does not
+```
+
+Each line gives the client's address, the method and path, and the reason; a known token is named by its name in the tokens file. The token itself, its hash and the request's query are never logged. Behind a reverse proxy, the address is the proxy's.
+
+At most 10 refusals a minute from one address, and 60 in all, are logged, so that a client retrying, or a flood, neither fills the log nor hides the others. The rest are counted, and a line a minute says how many there were (`4213 more requests refused in the last minute, not logged`). `/metrics` counts every one, logged or not: `vajradb_refused_requests_total`, by reason ([Monitoring](#monitoring)).
+
+Other refusals are not logged: those for a [host name](#authentication-and-tls) on a loopback address, by a [read-only](#read-only) server or at the [license](license.md)'s limit.
 
 ## Tags
 
@@ -601,6 +629,7 @@ vajradb_write_readings_total{outcome="refused"} 3
 | `vajradb_stale_tags` | Tags with a [`stale_after`](tags.md#tags-that-stop-updating) not updated within it, or never. Counted at each scrape |
 | `vajradb_snapshot_tags`, `vajradb_snapshot_unsealed_readings` | Tags written since the server started, and readings written since the last seal (in the write-ahead log, waiting for a seal) |
 | `vajradb_write_requests_total{outcome}`, `vajradb_write_readings_total{outcome}` | Write requests (`POST /readings` and MCP's `write_readings`) and their readings, `accepted` or `refused` (invalid, not allowed for the token, or failed) |
+| `vajradb_refused_requests_total{reason}` | Requests [refused for their token](#6-see-who-was-refused) (HTTP, MCP tool calls and Flight SQL): `no_token`, `unknown_token`, `role` (too low) or `prefix` (a tag outside the token's) |
 | `vajradb_wal_write_duration_seconds` | Histogram: time to append an accepted write to the write-ahead log and sync it to disk, which a write waits for |
 | `vajradb_seal_duration_seconds`, `vajradb_seal_failures_total`, `vajradb_seal_files_written_total`, `vajradb_seal_bytes_written_total`, `vajradb_last_seal_timestamp_seconds` | Seals: how long they took (a histogram, its `_count` the number of seals), failures, the archive files they wrote (merged files included) and their bytes, and when the last one since the start ended (Unix time, 0 before the first) |
 | `vajradb_compaction_*` | The same for [compactions](#writing-readings) |

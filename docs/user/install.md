@@ -46,6 +46,7 @@ After=network.target
 User=vajradb
 StateDirectory=vajradb
 ExecStart=/usr/local/bin/vajradb-server --dir /var/lib/vajradb
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 # SIGTERM makes it seal before it exits; give a large seal time to finish.
 TimeoutStopSec=120

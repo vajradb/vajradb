@@ -19,7 +19,7 @@ Most agents need nothing else. On the server:
 vajradb-cli token --role read --name "analysis agent" read.token >> /etc/vajradb/tokens
 ```
 
-Restart the server, which reads the tokens file at start, and give `read.token` to the agent's client only. An agent with this token is offered the queries and no tool that writes; a call to one that does is refused by the server, whatever the client or the agent's instructions say.
+[Reload the tokens file](server.md#5-change-tokens-or-renew-the-certificate) (`systemctl reload vajradb`), and give `read.token` to the agent's client only. An agent with this token is offered the queries and no tool that writes; a call to one that does is refused by the server, whatever the client or the agent's instructions say.
 
 A `read` token reads everything: every tag, and the [connectors' files](server.md#connectors) (topic maps, node lists, register maps, the addresses they connect to; never passwords, tokens or keys). It cannot be limited to some tags. What an agent reads, its client usually sends to the company running its model, so decide whether the plant's data may go there before connecting it.
 
@@ -113,7 +113,7 @@ changed plant/area1/TI-101
 dry run: nothing written
 ```
 
-If an agent must have an `admin` token for a job, such as setting up a new line, make one for that job, have the client ask before each change, and remove the token's line and restart the server when it is done. To let an agent practise, point it at a [read-only server](server.md#read-only) on a backup, which refuses every change, or at a [restored copy](backup.md), where one does no harm.
+If an agent must have an `admin` token for a job, such as setting up a new line, make one for that job, have the client ask before each change, and remove the token's line and reload the tokens file when it is done. To let an agent practise, point it at a [read-only server](server.md#read-only) on a backup, which refuses every change, or at a [restored copy](backup.md), where one does no harm.
 
 ## What bounds an answer
 
@@ -150,7 +150,7 @@ The [web page](web.md) shows the same tags as trends, and [`vajradb-cli export`]
 
 - **Connector changes** are recorded with a name: `GET /connectors/NAME/config` gives the last change (`desired`), when it was made and the name of the token that made it (`by`), and the files it replaced. `configure_connector` with `revert` true asks for those back. This is one more reason to give each agent a token of its own, with a name that says whose it is.
 - **Changes to tags** (settings, renames, deletions) are not recorded with who made them.
-- **Removing what it wrote** takes an `admin` token: [delete the tag](server.md#deleting-a-tag). To stop the agent, remove its line from the tokens file and restart the server.
+- **Removing what it wrote** takes an `admin` token: [delete the tag](server.md#deleting-a-tag). To stop the agent, remove its line from the tokens file and [reload it](server.md#5-change-tokens-or-renew-the-certificate).
 
 ## Claude Code
 
