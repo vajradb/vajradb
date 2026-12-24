@@ -239,7 +239,7 @@ Removes the backups in a target folder but the newest `--keep` and those taken l
 vajradb-cli restore --with /srv/restored-config /srv/backups/20261220T101500Z data-new
 ```
 
-Restores a [backup](#backup) into a new or empty data directory, checking every file against the backup's manifest; the directory then opens as the original did when the backup was taken. A file that does not match stops it, naming the file, and nothing is left in the directory. `--with` names the folder the backup's extra files go into; without it they are not restored. A backup taken by a release this one does not open is refused, naming the release. See [Backup and restore](backup.md#restoring).
+Restores a [backup](#backup) into a new or empty data directory, checking every file against the backup's manifest; the directory then opens as the original did when the backup was taken. A file that does not match stops it, naming the file, and nothing is left in the directory. `--with` names the folder the backup's extra files go into; without it they are not restored. The backup's license is restored too; a `license` file already in the directory is replaced by it, and kept as `license.before-restore`, only if the backup's is valid now and not the free edition's. A backup taken by a release this one does not open is refused, naming the release. See [Backup and restore](backup.md#restoring).
 
 ## verify
 
@@ -251,7 +251,7 @@ Checks every file of a backup against its manifest, as `restore` does, without r
 
 ## license
 
-Prints what a [license](license.md) file allows and whether it is valid now: `ok`, `expiring` (within 30 days of its expiry) or `expired`. A file that cannot be used (changed, or not a license) fails, saying why. Its output is for people and may change between releases.
+Prints what a [license](license.md) file allows and whether it is valid now: `ok`, `expiring` (within 30 days of its expiry), `expired`, or `uncovered` (this release was built after the last day its `updates` cover; `release` gives this release's date). A file that cannot be used (changed, or not a license) fails, saying why. Its output is for people and may change between releases.
 
 ```sh
 vajradb-cli license plant.license
@@ -265,6 +265,8 @@ tags: 50000
 features: none
 issued: 2026-12-23
 expires: 2027-12-31
+updates: 2027-12-31
+release: 2026-12-23, covered
 state: ok
 ```
 

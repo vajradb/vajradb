@@ -12,12 +12,17 @@ backups/
     manifest        every file below, with a hash of its bytes and its size
     catalog.redb    the tags, their settings and metadata
     archive/        the sealed readings
+    license         the license file the server runs under
     with/           the extra files given with --with
 ```
 
 It holds every tag's history, settings and metadata, deleted tags awaiting a [purge](server.md#purging-deleted-tags) included, as of the moment it was taken: the server seals first, so every reading acknowledged before the backup started is in it. A backup folder with its name is complete; one stopped part way (by a crash, or a full disk) is left as `<name>.tmp` and removed by the next backup into the same target.
 
 **What is at risk** is what was written after the last backup. A connector resends only the readings the server has not acknowledged, so readings acknowledged after the last backup are not resent after a restore: back up often. A backup copies only what earlier backups in its target do not hold ([below](#backing-up-often-and-keeping-a-few)), so a frequent one is cheap.
+
+### The license
+
+A backup holds the [license](license.md) file the server runs under, whether it is the data directory's or one given with `--license`, so a server restored from it runs under the same license with nothing to install. A backup of a stopped directory (`--dir`) holds the directory's own `license` file; if the server is started with `--license FILE`, add that file with `--with`. A license file that cannot be used is not backed up.
 
 ### Beyond the data directory
 
@@ -39,7 +44,7 @@ vajradb-cli backup --dir /var/lib/vajradb /srv/backups      # a stopped data dir
 
 Through a server, the backup is written by the server, so the target folder and the `--with` paths are on the server's machine (a relative path is taken from the folder the command runs in), and the token needs the `admin` role; the same is `POST /backup` ([Running the server](server.md#backing-up)). With `--dir`, the directory must be stopped, as for every `--dir` command.
 
-Where the target is on the same filesystem as the data directory, the backup's files are hard links to the data's, so a backup there takes almost no space or time; anywhere else they are copied. The data directory's files are never changed once written, so a hard-linked backup keeps its contents whatever the server does next, but it shares the disk: it protects against a mistake, not against losing the disk or the machine. **Keep backups off the machine**: back up to another disk or a network share, or copy the backup folders elsewhere afterwards (`rsync -a --hard-links` keeps the links between them), and keep them encrypted where they are stored, since a backup holds every reading and, with `--with`, the server's keys.
+Where the target is on the same filesystem as the data directory, the backup's files are hard links to the data's, so a backup there takes almost no space or time; anywhere else they are copied. The data directory's files are never changed once written, so a hard-linked backup keeps its contents whatever the server does next, but it shares the disk: it protects against a mistake, not against losing the disk or the machine. **Keep backups off the machine**: back up to another disk or a network share, or copy the backup folders elsewhere afterwards (`rsync -a --hard-links` keeps the links between them), and keep them encrypted where they are stored, since a backup holds every reading, your license file and, with `--with`, the server's keys.
 
 A backup takes about as long as reading the files it copies; writes, queries and the server's tidying go on throughout, and one backup runs at a time (a second answers `409`). `GET /server` and `/metrics` report the last backup since the server started ([Monitoring](server.md#monitoring)).
 
@@ -160,11 +165,22 @@ reads every file of the backup and checks it against the hash and size its manif
 vajradb-cli restore --with /srv/restored-config /srv/backups/20261220T101500Z /var/lib/vajradb-new
 ```
 
-writes the backup into a new or empty data directory, on this machine or another, checking every file against its manifest as `verify` does, then checks that the directory opens. Start the server on it and it answers as the server did when the backup was taken. A file not as backed up stops the restore, naming it, and nothing is left in the directory. The extra files backed up with `--with` go into the folder `--with` names, never back over the paths they came from; without `--with` they are not restored, and the restore says so. Compare them with what is in place and copy back what you need.
+writes the backup into a new or empty data directory (it may hold a [license](#the-license)), on this machine or another, checking every file against its manifest as `verify` does, then checks that the directory opens. Start the server on it and it answers as the server did when the backup was taken. A file not as backed up stops the restore, naming it, and nothing is left in the directory. The extra files backed up with `--with` go into the folder `--with` names, never back over the paths they came from; without `--with` they are not restored, and the restore says so. Compare them with what is in place and copy back what you need.
 
 Where the backup is on the same filesystem as the new directory, the restored archive files are hard links to the backup's, so a restore takes little time or space. The server never changes such a file in place, so serving the restored directory leaves the backup as it was.
 
 A backup restores in the release that took it and every later one that opens its data directories (0.6 or later). A backup taken by a release this one does not open (0.5 or earlier, or a newer release than this one) is refused, naming the release: restore it with that release, then carry the data across with `vajradb-cli export --dir` and `import --dir` ([The command-line tool](cli.md#export)).
+
+The backup's [license](#the-license) is restored with it. The new directory may already hold a `license` file, and nothing else; which of the two it has after the restore:
+
+| The backup's license | A license already in the directory | Result |
+|---|---|---|
+| The free edition's | Any, whatever its state | The one there stays; the restore says so |
+| Another, valid now (it covers this release, and has not been expired for more than 30 days) | Any | The backup's replaces it; the one replaced is kept beside it as `license.before-restore`, and the restore says so |
+| Another, not valid now | Any | The one there stays; the restore says so |
+| Any | None | The backup's is written |
+
+If the two files are identical, nothing changes. If the license you put there is the one you want, such as a newer one, install it again after the restore. A backup taken before backups held the license restores without one, and the server starts with the free edition's.
 
 ### Looking at a backup without restoring it
 

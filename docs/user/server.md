@@ -481,7 +481,8 @@ curl localhost:8650/server
  "held_until": null, "role": "admin", "prefix": null,
  "license": {"id": "free", "licensee": "Anyone", "edition": "free", "tags": 10000,
    "in_use": 1234, "features": [], "issued": "2026-12-23", "expires": null,
-   "server": null, "state": "ok", "problem": null}}
+   "updates": null, "server": null, "released": "2026-12-23", "covered": true,
+   "state": "ok", "problem": null}}
 ```
 
 | Field | |
@@ -500,7 +501,7 @@ curl localhost:8650/server
 | `read_only` | Whether the server was started [`--read-only`](#read-only) |
 | `retention` | The data directory's [retention period](#keeping-history-for-a-set-time), in its time unit; `0` keeps everything |
 | `role`, `prefix` | The asking token's [role](#1-make-tokens), and the prefix it may write under (`null` for every tag); `admin` and `null` without `--tokens`. The [web page](web.md) offers entering readings by them |
-| `license` | The [license](license.md) the server runs under: the tags it allows and how many are in use, its features, expiry and `state` |
+| `license` | The [license](license.md) the server runs under: the tags it allows and how many are in use, its features, expiry, the releases it covers and whether this is one, and its `state` |
 | `data_files`, `late_files`, `summary_files` | Archive files: one data file per seal, a late file per seal that had [late readings](#writing-readings) until a compaction folds them in, and a summary file beside each (see [Data on disk](data-on-disk.md)) |
 
 It never gives a path or a secret: not the data directory, nor the tokens file, certificate or key. The options change only on the command line, with a restart. Agents get the same answer from MCP's `server` tool.
