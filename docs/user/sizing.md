@@ -24,6 +24,8 @@ Measured on disk: the one-second rows over a week of a thousand such tags, loade
 
 So 10,000 such one-second tags at that bound need about 5 GB a year, and losslessly about 360 GB.
 
+The cost of a reading stays where it settles as the history grows: at the benchmark's plant rates a million tags took 8.9 GB after a week and 39 GB after a month, 0.37 bytes a reading both times ([the month](https://github.com/vajradb/vajradb-benchmarks/blob/main/results/0.9.0/README.md#a-month-of-106-tags-on-a-rented-server-2026-12-23)).
+
 The most recent readings can take more room for a while after they are sealed, until the server has reorganised its stored files. Plan for the year's figure plus room for the last few days at about twice their size, and keep a margin besides: on a full volume the server can neither take readings nor seal them.
 
 ### The write-ahead log
@@ -68,11 +70,12 @@ The server's memory grows with the number of tags and, more slowly, with the rea
 | 1,000,000, 64 seals | 1.0 / 2.5 GB | 72 MB | 81 MB |
 | 1,000,000, a week (8 virtual cores, SSD) | 2.0 / 3.3 GB | 74 MB | 114 MB |
 | 1,000,000, a week (24 cores, data in memory) | 1.5 / 3.6 GB | 74 MB | — |
+| 1,000,000, a month (8 virtual cores, SSD) | 2.3 / 4.7 GB | 78 MB | 108 MB |
 | 10,000,000, a week (16 virtual cores, SSD) | 9.0 / 16.8 GB | 377 MB | 402 MB |
 
-The week at a million tags, 2.42 × 10^10 readings written at 40 times real time (about 6.6 × 10^9 points stored, an estimate at the week of 10 million tags' 3.7 readings a point: these runs did not count them), ran twice: on a rented server with 8 virtual cores and its own SSD, and on a 24-core machine with the data directory in memory (tmpfs), where disk speed plays no part and the server averaged 1.5 GB instead of 2.0. On the 24-core machine the server held 0.4 to 1.0 GB through the first half of the week and 0.7 to 2.5 GB through the second, and its peaks came as seals ran, highest in the second half; that run has no figure after queries. The benchmark's [results](https://github.com/vajradb/vajradb-benchmarks/blob/main/RESULTS.md#machines) list each machine in full. The week at 10 million tags ran on a rented server with 16 virtual cores and 64 GB: between seals the server held 2.0 to 2.8 GB, and its peaks, up to 16.8 GB, came as seals ran.
+The week at a million tags, 2.42 × 10^10 readings written at 40 times real time (about 6.6 × 10^9 points stored, an estimate at the week of 10 million tags' 3.7 readings a point: these runs did not count them), ran twice: on a rented server with 8 virtual cores and its own SSD, and on a 24-core machine with the data directory in memory (tmpfs), where disk speed plays no part and the server averaged 1.5 GB instead of 2.0. On the 24-core machine the server held 0.4 to 1.0 GB through the first half of the week and 0.7 to 2.5 GB through the second, and its peaks came as seals ran, highest in the second half; that run has no figure after queries. The benchmark's [results](https://github.com/vajradb/vajradb-benchmarks/blob/main/RESULTS.md#machines) list each machine in full. The month at a million tags, 1.07 × 10^11 readings written at 40 times real time and stored as 2.9 × 10^10 points, ran on the same rented server as the week: it wrote at the week's pace to the end, averaged 2.3 GB, and its peak rose through the month, from 3.1 GB in its first days to 4.7 GB in its last. The week at 10 million tags ran on a rented server with 16 virtual cores and 64 GB: between seals the server held 2.0 to 2.8 GB, and its peaks, up to 16.8 GB, came as seals ran.
 
-Plan for about 2 KB per tag on a server that writes and seals, with room for up to 4 KB per tag at its peak, and 0.2 KB per tag for one that only answers queries, plus up to `--index-cache` (256 MB by default) as tags are queried. At 10 million tags the server needed less per tag, about 0.9 KB on average and 1.7 KB at its peak; the plan above leaves that room.
+Plan for about 2 KB per tag on a server that writes and seals, with room for up to 5 KB per tag at its peak (the peak rises slowly with the history the server holds: 3.3 GB after a week at a million tags, 4.7 GB after a month; longer has not been measured, so leave room beyond it on a server that runs for months), and 0.2 KB per tag for one that only answers queries, plus up to `--index-cache` (256 MB by default) as tags are queried. At 10 million tags the server needed less per tag, about 0.9 KB on average and 1.7 KB at its peak; the plan above leaves that room.
 
 ### Throughput
 
