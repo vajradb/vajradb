@@ -16,7 +16,7 @@ It prints `flight sql listening on ADDRESS` at start. With `--tokens`, every cal
 
 ## Tables and functions
 
-Times are in the data directory's [time unit](server.md) (`--unit`, milliseconds unless the directory was created otherwise). `start` and `end` are both included, and each may be a timestamp or, as over HTTP, a whole number in that unit; `interpolated`'s `interval` may be an interval or a whole number. `plot`'s last argument is a whole number of intervals, or an interval (`interval '1 minute'`), their width: the range is then cut into the fewest intervals no wider than it, at most 250,000, as over HTTP. In the answers, `t` is a timestamp (UTC, in the directory's unit), so it compares with `now()` and timestamp literals and works with `date_trunc`, `date_bin` and the like.
+Times are in the data directory's [time unit](server.md) (`--unit`, milliseconds unless the directory was created otherwise). `start` and `end` are both included, and each may be a timestamp or, as over HTTP, an RFC 3339 string (`'2026-01-01T00:00:00Z'`) or a whole number in that unit; `interpolated`'s `interval` may be an interval or a whole number. `plot`'s last argument is a whole number of intervals, or an interval (`interval '1 minute'`), their width: the range is then cut into the fewest intervals no wider than it, at most 250,000, as over HTTP. In the answers, `t` is a timestamp (UTC, in the directory's unit), so it compares with `now()` and timestamp literals and works with `date_trunc`, `date_bin` and the like.
 
 | Name | Arguments | Rows |
 |---|---|---|
@@ -48,7 +48,7 @@ Times are in the data directory's [time unit](server.md) (`--unit`, milliseconds
   ```
 
 - `interpolated` outside the stored points gives a row with `value` and `quality` both null, as over HTTP.
-- The arguments must be constants: a tag name in single quotes, then timestamps (`TIMESTAMP '2026-01-01T00:00:00'`, `now() - interval '1 hour'`; one without a zone is UTC), intervals (`interval '1 minute'`, not months, which vary in length) or whole numbers. They may be expressions of constants and `now()`. To query a list of tags, `UNION ALL` one call per tag, or `JOIN` them on `t`.
+- The arguments must be constants: a tag name in single quotes, then times, as strings (`'2026-01-01T00:00:00Z'`, or with an offset, `'2026-01-01T01:00:00+01:00'`) or timestamps (`TIMESTAMP '2026-01-01T00:00:00'`, `now() - interval '1 hour'`), one without a zone being UTC, intervals (`interval '1 minute'`, not months, which vary in length) or whole numbers. The interval cannot be a string. Any argument may be an expression of constants and `now()`. To query a list of tags, `UNION ALL` one call per tag, or `JOIN` them on `t`.
 - A `start` or `end` finer than the directory's unit is rounded inwards (`start` up, `end` down), which keeps exactly the stored points the range holds, so `now()`, which has nanoseconds, works in any directory; the answer's `t` column says the times used. An interval must be a whole number of the unit (in a millisecond directory, `interval '1 microsecond'` is refused), and every time must be within the unit's range.
 - A query returns at most 1,000,000 values per function call, as over HTTP. An unknown tag or a wrong argument is an error naming it.
 - The tables are in catalog `vajradb`, schema `public`; `information_schema` is there too.
@@ -60,6 +60,11 @@ Times are in the data directory's [time unit](server.md) (`--unit`, milliseconds
 SELECT t, value, quality
 FROM interpolated('plant/area1/TI-101', TIMESTAMP '2026-01-01T00:00:00',
                   TIMESTAMP '2026-01-01T01:00:00', interval '1 minute');
+
+-- The same with times as strings, as over HTTP.
+SELECT t, value, quality
+FROM interpolated('plant/area1/TI-101', '2026-01-01T00:00:00Z',
+                  '2026-01-01T01:00:00Z', interval '1 minute');
 
 -- The same with times as whole numbers, here in milliseconds.
 SELECT t, value, quality
