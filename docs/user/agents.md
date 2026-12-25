@@ -21,7 +21,7 @@ vajradb-cli token --role read --name "analysis agent" read.token >> /etc/vajradb
 
 [Reload the tokens file](server.md#5-change-tokens-or-renew-the-certificate) (`systemctl reload vajradb`), and give `read.token` to the agent's client only. An agent with this token is offered the queries and no tool that writes; a call to one that does is refused by the server, whatever the client or the agent's instructions say.
 
-A `read` token reads everything: every tag, and the [connectors' files](server.md#connectors) (topic maps, node lists, register maps, the addresses they connect to; never passwords, tokens or keys). It cannot be limited to some tags. What an agent reads, its client usually sends to the company running its model, so decide whether the plant's data may go there before connecting it.
+A `read` token reads everything: every tag, and the [connectors' files](server.md#connectors) (topic maps, node lists, register maps, the addresses they connect to; never passwords, tokens or keys). It cannot be limited to some tags. What an agent reads, its client usually sends to the company running its model, so decide whether the plant's data may go there before connecting it. [Choosing an AI model](models.md) shows what leaves the site in each setup, and how to run a model on site so that nothing does.
 
 A `read` token is also enough for the [resources](mcp.md#resources), tags and paths you attach to a conversation yourself, and the [starter prompts](mcp.md#prompts), which only query: `check_stale_tags` and `summarize_tag` are a safe first thing to try.
 

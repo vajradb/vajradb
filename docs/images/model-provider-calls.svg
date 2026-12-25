@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 330" width="860" height="330" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif">
+<title>The provider calls the server: the historian accepts calls from the internet</title>
+<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto"><path d="M0 0 10 5 0 10z" fill="#f59e0b"/></marker></defs>
+<rect width="860" height="330" rx="16" fill="#0b1220"/>
+<rect x="16" y="16" width="226" height="262" rx="14" fill="#111b2e" stroke="#33435f" stroke-width="1.5" stroke-dasharray="6 5"/><text x="34" y="43" fill="#a3b3cc" font-size="15" text-anchor="start" font-weight="600">Your site</text>
+<rect x="440" y="16" width="404" height="262" rx="14" fill="#111b2e" stroke="#33435f" stroke-width="1.5" stroke-dasharray="6 5"/><text x="458" y="43" fill="#a3b3cc" font-size="15" text-anchor="start" font-weight="600">Provider</text>
+<text x="341" y="43" fill="#a3b3cc" font-size="15" text-anchor="middle" font-weight="600">Internet (HTTPS)</text>
+<rect x="34" y="76" width="190" height="62" rx="10" fill="#0b1220" stroke="#33435f" stroke-width="2"/><text x="129.0" y="113.0" fill="#e6edf7" font-size="16" text-anchor="middle" font-weight="600">You</text>
+<line x1="224" y1="98" x2="458" y2="98" stroke="#f59e0b" stroke-width="2.5" marker-end="url(#a)"/>
+<line x1="458" y1="116" x2="224" y2="116" stroke="#f59e0b" stroke-width="2.5" marker-end="url(#a)"/>
+<text x="341.0" y="88" fill="#a3b3cc" font-size="14" text-anchor="middle" font-weight="400"></text>
+<text x="341.0" y="136" fill="#a3b3cc" font-size="14" text-anchor="middle" font-weight="400"></text>
+<text x="341" y="88" fill="#a3b3cc" font-size="14" text-anchor="middle" font-weight="400">question</text>
+<text x="341" y="136" fill="#a3b3cc" font-size="14" text-anchor="middle" font-weight="400">answer</text>
+<rect x="34" y="200" width="190" height="62" rx="10" fill="#0b1220" stroke="#f59e0b" stroke-width="2"/><text x="129.0" y="227.0" fill="#e6edf7" font-size="16" text-anchor="middle" font-weight="600">VajraDB</text><text x="129.0" y="248.0" fill="#a3b3cc" font-size="13" text-anchor="middle" font-weight="400">/mcp, open to the internet</text>
+<line x1="458" y1="222" x2="224" y2="222" stroke="#f59e0b" stroke-width="2.5" marker-end="url(#a)"/>
+<line x1="224" y1="240" x2="458" y2="240" stroke="#f59e0b" stroke-width="2.5" marker-end="url(#a)"/>
+<text x="341" y="212" fill="#a3b3cc" font-size="14" text-anchor="middle" font-weight="400">tool calls come in</text>
+<text x="341" y="260" fill="#a3b3cc" font-size="14" text-anchor="middle" font-weight="400">tool answers go out</text>
+<rect x="458" y="76" width="150" height="186" rx="10" fill="#0b1220" stroke="#33435f" stroke-width="2"/><text x="533.0" y="165.0" fill="#e6edf7" font-size="16" text-anchor="middle" font-weight="600">MCP client</text><text x="533.0" y="186.0" fill="#a3b3cc" font-size="13" text-anchor="middle" font-weight="400">holds the token</text>
+<line x1="608" y1="160" x2="700" y2="160" stroke="#f59e0b" stroke-width="2.5" marker-end="url(#a)"/>
+<line x1="700" y1="178" x2="608" y2="178" stroke="#f59e0b" stroke-width="2.5" marker-end="url(#a)"/>
+<rect x="700" y="138" width="126" height="62" rx="10" fill="#0b1220" stroke="#33435f" stroke-width="2"/><text x="763.0" y="175.0" fill="#e6edf7" font-size="16" text-anchor="middle" font-weight="600">Model</text>
+<line x1="30" y1="304" x2="64" y2="304" stroke="#f59e0b" stroke-width="2.5" marker-end="url(#a)"/>
+<text x="74" y="309" fill="#a3b3cc" font-size="14" text-anchor="start" font-weight="400">crosses the internet, or happens at the provider</text>
+</svg>

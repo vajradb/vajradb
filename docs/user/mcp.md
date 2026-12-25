@@ -1,6 +1,6 @@
 # AI agents (MCP)
 
-The server speaks the [Model Context Protocol](https://modelcontextprotocol.io) (MCP), so an AI agent (Claude Code, an IDE's agent, your own) can find and run the historian's queries itself: list the tags, read current values, query a range, run SQL. The endpoint is `/mcp` on the server's HTTP address, always on, behind the same [tokens and TLS](server.md#authentication-and-tls) as the HTTP API. With a `read` token it only reads; a `write` token adds a tool to write readings, and an `admin` token ones to define, delete and purge tags and to define state sets (see [Which token](#which-token)). Before connecting one to a real plant, read [Running an agent against a plant safely](agents.md).
+The server speaks the [Model Context Protocol](https://modelcontextprotocol.io) (MCP), so an AI agent (Claude Code, an IDE's agent, your own) can find and run the historian's queries itself: list the tags, read current values, query a range, run SQL. The endpoint is `/mcp` on the server's HTTP address, always on, behind the same [tokens and TLS](server.md#authentication-and-tls) as the HTTP API. With a `read` token it only reads; a `write` token adds a tool to write readings, and an `admin` token ones to define, delete and purge tags and to define state sets (see [Which token](#which-token)). Before connecting one to a real plant, read [Running an agent against a plant safely](agents.md); for which model to use, one run on site or a provider's, and where the plant's data goes with each, [Choosing an AI model](models.md).
 
 ## Tools
 

@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 330" width="860" height="330" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif">
+<title>A client on site, a hosted model: the client calls the provider</title>
+<defs><marker id="t" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto"><path d="M0 0 10 5 0 10z" fill="#2dd4bf"/></marker><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto"><path d="M0 0 10 5 0 10z" fill="#f59e0b"/></marker></defs>
+<rect width="860" height="330" rx="16" fill="#0b1220"/>
+<rect x="16" y="16" width="464" height="262" rx="14" fill="#111b2e" stroke="#33435f" stroke-width="1.5" stroke-dasharray="6 5"/><text x="34" y="43" fill="#a3b3cc" font-size="15" text-anchor="start" font-weight="600">Your site</text>
+<rect x="668" y="16" width="176" height="262" rx="14" fill="#111b2e" stroke="#33435f" stroke-width="1.5" stroke-dasharray="6 5"/><text x="686" y="43" fill="#a3b3cc" font-size="15" text-anchor="start" font-weight="600">Provider</text>
+<text x="574" y="43" fill="#a3b3cc" font-size="15" text-anchor="middle" font-weight="600">Internet (HTTPS)</text>
+<rect x="40" y="76" width="90" height="62" rx="10" fill="#0b1220" stroke="#33435f" stroke-width="2"/><text x="85.0" y="113.0" fill="#e6edf7" font-size="16" text-anchor="middle" font-weight="600">You</text>
+<line x1="130" y1="98" x2="250" y2="98" stroke="#2dd4bf" stroke-width="2.5" marker-end="url(#t)"/>
+<line x1="250" y1="116" x2="130" y2="116" stroke="#2dd4bf" stroke-width="2.5" marker-end="url(#t)"/>
+<text x="190.0" y="88" fill="#a3b3cc" font-size="14" text-anchor="middle" font-weight="400">question</text>
+<text x="190.0" y="136" fill="#a3b3cc" font-size="14" text-anchor="middle" font-weight="400">answer</text>
+<rect x="250" y="76" width="190" height="62" rx="10" fill="#0b1220" stroke="#33435f" stroke-width="2"/><text x="345.0" y="103.0" fill="#e6edf7" font-size="16" text-anchor="middle" font-weight="600">MCP client</text><text x="345.0" y="124.0" fill="#a3b3cc" font-size="13" text-anchor="middle" font-weight="400">holds the token</text>
+<line x1="440" y1="98" x2="686" y2="98" stroke="#f59e0b" stroke-width="2.5" marker-end="url(#a)"/>
+<line x1="686" y1="116" x2="440" y2="116" stroke="#f59e0b" stroke-width="2.5" marker-end="url(#a)"/>
+<text x="563.0" y="88" fill="#a3b3cc" font-size="14" text-anchor="middle" font-weight="400"></text>
+<text x="563.0" y="136" fill="#a3b3cc" font-size="14" text-anchor="middle" font-weight="400"></text>
+<text x="574" y="88" fill="#a3b3cc" font-size="14" text-anchor="middle" font-weight="400">question, tool answers</text>
+<text x="574" y="136" fill="#a3b3cc" font-size="14" text-anchor="middle" font-weight="400">tool calls, answer</text>
+<rect x="686" y="76" width="140" height="62" rx="10" fill="#0b1220" stroke="#33435f" stroke-width="2"/><text x="756.0" y="113.0" fill="#e6edf7" font-size="16" text-anchor="middle" font-weight="600">Model</text>
+<line x1="331" y1="138" x2="331" y2="200" stroke="#2dd4bf" stroke-width="2.5" marker-end="url(#t)"/>
+<line x1="359" y1="200" x2="359" y2="138" stroke="#2dd4bf" stroke-width="2.5" marker-end="url(#t)"/>
+<text x="319" y="174.0" fill="#a3b3cc" font-size="14" text-anchor="end" font-weight="400">tool calls</text>
+<text x="371" y="174.0" fill="#a3b3cc" font-size="14" text-anchor="start" font-weight="400">tool answers</text>
+<rect x="250" y="200" width="190" height="62" rx="10" fill="#0b1220" stroke="#2dd4bf" stroke-width="2"/><text x="345.0" y="227.0" fill="#e6edf7" font-size="16" text-anchor="middle" font-weight="600">VajraDB</text><text x="345.0" y="248.0" fill="#a3b3cc" font-size="13" text-anchor="middle" font-weight="400">/mcp, read token</text>
+<line x1="30" y1="304" x2="64" y2="304" stroke="#2dd4bf" stroke-width="2.5" marker-end="url(#t)"/>
+<text x="74" y="309" fill="#a3b3cc" font-size="14" text-anchor="start" font-weight="400">stays on site</text>
+<line x1="200" y1="304" x2="234" y2="304" stroke="#f59e0b" stroke-width="2.5" marker-end="url(#a)"/>
+<text x="244" y="309" fill="#a3b3cc" font-size="14" text-anchor="start" font-weight="400">crosses the internet</text>
+</svg>

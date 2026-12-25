@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 330" width="860" height="330" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif">
+<title>A model on site: every part runs on your site</title>
+<defs><marker id="t" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto"><path d="M0 0 10 5 0 10z" fill="#2dd4bf"/></marker></defs>
+<rect width="860" height="330" rx="16" fill="#0b1220"/>
+<rect x="16" y="16" width="828" height="262" rx="14" fill="#111b2e" stroke="#33435f" stroke-width="1.5" stroke-dasharray="6 5"/><text x="34" y="43" fill="#a3b3cc" font-size="15" text-anchor="start" font-weight="600">Your site (no internet needed)</text>
+<rect x="40" y="76" width="110" height="62" rx="10" fill="#0b1220" stroke="#33435f" stroke-width="2"/><text x="95.0" y="113.0" fill="#e6edf7" font-size="16" text-anchor="middle" font-weight="600">You</text>
+<line x1="150" y1="98" x2="290" y2="98" stroke="#2dd4bf" stroke-width="2.5" marker-end="url(#t)"/>
+<line x1="290" y1="116" x2="150" y2="116" stroke="#2dd4bf" stroke-width="2.5" marker-end="url(#t)"/>
+<text x="220.0" y="88" fill="#a3b3cc" font-size="14" text-anchor="middle" font-weight="400">question</text>
+<text x="220.0" y="136" fill="#a3b3cc" font-size="14" text-anchor="middle" font-weight="400">answer</text>
+<rect x="290" y="76" width="190" height="62" rx="10" fill="#0b1220" stroke="#33435f" stroke-width="2"/><text x="385.0" y="103.0" fill="#e6edf7" font-size="16" text-anchor="middle" font-weight="600">MCP client</text><text x="385.0" y="124.0" fill="#a3b3cc" font-size="13" text-anchor="middle" font-weight="400">goose or opencode</text>
+<line x1="480" y1="98" x2="664" y2="98" stroke="#2dd4bf" stroke-width="2.5" marker-end="url(#t)"/>
+<line x1="664" y1="116" x2="480" y2="116" stroke="#2dd4bf" stroke-width="2.5" marker-end="url(#t)"/>
+<text x="572.0" y="88" fill="#a3b3cc" font-size="14" text-anchor="middle" font-weight="400">question, tool answers</text>
+<text x="572.0" y="136" fill="#a3b3cc" font-size="14" text-anchor="middle" font-weight="400">tool calls, answer</text>
+<rect x="664" y="76" width="156" height="62" rx="10" fill="#0b1220" stroke="#33435f" stroke-width="2"/><text x="742.0" y="103.0" fill="#e6edf7" font-size="16" text-anchor="middle" font-weight="600">Model</text><text x="742.0" y="124.0" fill="#a3b3cc" font-size="13" text-anchor="middle" font-weight="400">run by Ollama</text>
+<line x1="371" y1="138" x2="371" y2="200" stroke="#2dd4bf" stroke-width="2.5" marker-end="url(#t)"/>
+<line x1="399" y1="200" x2="399" y2="138" stroke="#2dd4bf" stroke-width="2.5" marker-end="url(#t)"/>
+<text x="359" y="174.0" fill="#a3b3cc" font-size="14" text-anchor="end" font-weight="400">tool calls</text>
+<text x="411" y="174.0" fill="#a3b3cc" font-size="14" text-anchor="start" font-weight="400">tool answers</text>
+<rect x="290" y="200" width="190" height="62" rx="10" fill="#0b1220" stroke="#2dd4bf" stroke-width="2"/><text x="385.0" y="227.0" fill="#e6edf7" font-size="16" text-anchor="middle" font-weight="600">VajraDB</text><text x="385.0" y="248.0" fill="#a3b3cc" font-size="13" text-anchor="middle" font-weight="400">/mcp, read token</text>
+<line x1="30" y1="304" x2="64" y2="304" stroke="#2dd4bf" stroke-width="2.5" marker-end="url(#t)"/>
+<text x="74" y="309" fill="#a3b3cc" font-size="14" text-anchor="start" font-weight="400">stays on site</text>
+</svg>
