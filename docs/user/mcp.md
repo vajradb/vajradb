@@ -39,10 +39,21 @@ The server speaks the [Model Context Protocol](https://modelcontextprotocol.io) 
 
 The tools a `read` token is offered are the [HTTP queries](server.md#queries) and [SQL](sql.md) (the same read-only session as Flight SQL, whether or not `--flight` is on), with these differences, which the tools' descriptions also tell the agent:
 
-- **Times** in answers are whole numbers in the data directory's [time unit](server.md#time-unit), milliseconds since the Unix epoch unless the directory was created otherwise; in `sql` answers, `t` columns are timestamps. `start` and `end` may be those numbers or RFC 3339 timestamps (`"2026-01-31T08:00:00Z"`), both included; a start finer than the unit rounds up and an end down. `interval` is a whole number in the unit.
+- **Times** in answers are RFC 3339 timestamps in UTC, where HTTP gives whole numbers ([below](#times)). `start`, `end` and other times in arguments may be those timestamps, ones with an offset, or whole numbers in the data directory's [time unit](server.md#time-unit), milliseconds since the Unix epoch unless the directory was created otherwise; both ends of a range are included. A start finer than the unit rounds up and an end down. `interval` is a whole number in the unit.
 - **Values** are within each tag's `dev` of what was recorded (see [Tags and compression](tags.md)). `q` is the [quality code](quality.md): 0 is Good; a Bad value is `null`, as in SQL and the HTTP API.
 - **Answers are bounded**, since an agent's context is small. `recorded`, `interpolated` and `wide` answer at most `limit` points (`wide` rows); when `next` is not `null`, more follow, from `start` = `next`. `plot` answers at most four points per interval, `time_weighted` one row, `stats` one per interval and `time_in_state` one per state per interval, so for a long range the descriptions steer the agent to those.
 - **Mistakes** (an unknown tag, a bad time, an SQL error) come back as tool errors the agent reads and can correct.
+
+### Times
+
+Every time in an answer, from a point's `t` to `next`, is a timestamp such as `"2026-01-31T08:00:05.250Z"`: language models often get the date wrong when they work it out from a whole number.
+
+- **It is exact** in every time unit, with 3, 6 or 9 digits after the second when it needs them and none for a whole second. Given back as an argument (`next` as `start`, a point's `t` as an `end`), it is the same time.
+- **Lengths of time** (`interval`, `stale_after`, `retention`, `duration`, `time` in `time_in_state`) are whole numbers in the unit.
+- A time outside the years 0 to 9999, which RFC 3339 cannot write, stays a whole number, which arguments take too.
+- `find_events`' `next` is not a time but a cursor: give it back as it is.
+
+Up to version 0.11, answers gave times as whole numbers in the unit, as the HTTP API does. **A program that reads them from MCP must read timestamps instead**, or use the [HTTP API](server.md#queries), which has not changed. Agents need nothing: the tools' descriptions tell them.
 
 ### Waiting for readings
 
@@ -55,8 +66,8 @@ The tools a `read` token is offered are the [HTTP queries](server.md#queries) an
 Each reading has its `tag`, `t`, `v` and `q`, and `late` true if it was [late](server.md#writing-readings) when it arrived. The answer also has `next`, the cursor, and `more`, true if there were more than `limit` readings (default 1,000, at most 10,000).
 
 ```json
-{"readings": [{"tag": "plant/area1/TI-101", "t": 1767225660000, "v": 21.4, "q": 0}],
- "next": {"plant/area1/TI-101": 1767225660000, "plant/area1/FI-7": 1767225655000},
+{"readings": [{"tag": "plant/area1/TI-101", "t": "2026-01-01T00:01:00Z", "v": 21.4, "q": 0}],
+ "next": {"plant/area1/TI-101": "2026-01-01T00:01:00Z", "plant/area1/FI-7": "2026-01-01T00:00:55Z"},
  "more": false}
 ```
 

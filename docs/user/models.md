@@ -113,7 +113,7 @@ It finds Ollama's models by itself. `opencode mcp list` should say `vajradb conn
 
 ### 3. Tell the model how to work
 
-Both clients read a file named `AGENTS.md` in the folder they are started from. This is the one we used, for a data directory in milliseconds:
+Both clients read a file named `AGENTS.md` in the folder they are started from. This is the one we used, for a data directory in milliseconds, without a line it no longer needs: VajraDB 0.10.3, which we ran it against, answered times as milliseconds since 1970, and ours told the model to turn them into dates with the `sql` tool. Later versions answer timestamps; we have not run the models again with them.
 
 ```text
 You answer questions about a plant from its historian, through the vajradb tools.
@@ -123,14 +123,12 @@ You answer questions about a plant from its historian, through the vajradb tools
 - Current value: snapshot. Highest, lowest or average over a time: stats, with interval
   3600000 for one row per hour. Do not use recorded for more than an hour.
 - Give start and end as UTC timestamps, such as "2026-01-31T08:00:00Z".
-- Times in answers are milliseconds since 1970. Never work out the date yourself: ask the sql
-  tool, as in SELECT to_timestamp_millis(1767225600000), and give the time it answers, in UTC.
 - Every number and time in your answer must come from a tool's answer. If a tool finds nothing
   or fails, try another word, then say so. Never guess a value.
 - Name the tag behind each number.
 ```
 
-The one word matters: `find_tags` looks for the text as it is, so `reactor outlet temperature` does not find "Reactor R-1 outlet temperature". So does the line on times: left to work a date out from milliseconds, most models got it wrong, some by years.
+The one word matters: `find_tags` looks for the text as it is, so `reactor outlet temperature` does not find "Reactor R-1 outlet temperature".
 
 ### Which models handle the tools
 
