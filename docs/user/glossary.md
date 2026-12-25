@@ -20,7 +20,7 @@ The terms this guide uses, each with where it is explained. Some words mean othe
 
 **License.** The file a server runs under, saying how many tags it may hold and which features it has. Every server has one: the free edition's allows 10,000 tags. See [License](license.md).
 
-**Link.** An event naming a tag it concerns. See [What an event holds](events.md#what-an-event-holds).
+**Link.** An event naming a tag it concerns, or a path prefix that stands for every tag under it. See [What an event holds](events.md#what-an-event-holds).
 
 **Note (annotation).** An event of type `note`: a text a person or an AI agent leaves on some tags, at a moment or over a range, shown on their trends. See [Notes](events.md#notes).
 

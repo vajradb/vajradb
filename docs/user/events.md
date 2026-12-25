@@ -29,11 +29,13 @@ Writing events changes no tag, reading or answer about them, and a server with n
 | `start`, `end` | Its times, in the directory's [time unit](server.md#time-unit); `end` is `null` while it is open |
 | `properties` | Anything else about it, by name: each a number, text or `true`/`false` |
 | `tags` | The tags it concerns, possibly none. One deleted since has `"deleted": true` |
+| `tag_count` | How many tags it links, only where they are more than 1,000: `tags` is then empty, and they are [listed by the page](#an-event-on-very-many-tags) |
+| `prefixes` | Paths ending in `/`, each standing for every tag under it ([below](#an-event-about-a-whole-area)); left out if there is none |
 | `source`, `key` | The event's id in the system it came from, if that system has one ([below](#events-from-another-system)) |
 | `version` | How many times it was written |
 | `author`, `written` | Kept by the server: the name of the token that wrote this version (empty without [tokens](server.md#authentication-and-tls)), and when |
 
-An event is at most 64 KiB and links at most 1,000 tags.
+An event is at most 64 KiB, not counting its tags where they are more than 1,000. It links any number of tags and at most 1,000 prefixes.
 
 ## Writing events
 
@@ -49,6 +51,29 @@ curl -X POST localhost:8650/events -H 'Content-Type: application/json' -d '[
 
 A new event needs a `type` and a `start`. Times are whole numbers in the time unit or RFC 3339 timestamps; one finer than the unit is refused. The tags must exist.
 
+### An event about a whole area
+
+A trip or a turnaround can concern every tag of a unit. Give the unit's path in `prefixes`, ending in `/`, instead of listing the tags:
+
+```sh
+curl -X POST localhost:8650/events -H 'Content-Type: application/json' -d '[
+  {"type": "trip", "start": 1767225700000, "end": 1767225700000, "prefixes": ["plant/area1/"]}]'
+```
+
+The event then concerns every tag whose name begins with `plant/area1/`, however many, those defined later too, and is found by each of them. A prefix is a path, not the tags that were under it when the event was written: a tag renamed into the area is linked from then on, and one renamed out of it no longer. A tag in `tags` stays linked under any name. An event may have both.
+
+### An event on very many tags
+
+Where the tags are not all those of an area, `tags` may list any number of them, as many as fit in one request of 16 MiB: about 500,000 names of 30 characters. An event with more than 1,000 is answered with `tag_count` and an empty `tags`, and `GET /events/ID/tags` lists them by name:
+
+```sh
+curl 'localhost:8650/events/42/tags?limit=2'
+# {"tags":[{"tag":"plant/area1/FI-001"},{"tag":"plant/area1/FI-002"}],"next":"plant/area1/FI-002"}
+curl 'localhost:8650/events/42/tags?limit=2&after=plant/area1/FI-002'
+```
+
+`limit` is 1,000 unless given, at most 10,000. When `next` is not `null` there are more, asked for with `after` set to it. The event is found by each of its tags as any other is, and a change that does not name `tags` leaves them as they are.
+
 ### Changing an event
 
 An event is often finished later: the batch ends, the alarm clears, a remark is corrected. Name it by its `id` and give only what changes:
@@ -60,7 +85,7 @@ curl -X POST localhost:8650/events -H 'Content-Type: application/json' \
 
 - A field left out stays as it was.
 - `properties` are joined to those it has, by name; `null` removes one.
-- `tags` replace those it has.
+- `tags` replace those it has, and so do `prefixes`.
 - `"end": null` opens it again.
 
 Every write makes a new **version**, with its author and time. Answers give the latest; `GET /events/1?versions=true` gives them all, first to last, as `{"versions": [...]}`: who changed what, and when.
@@ -89,10 +114,12 @@ curl 'localhost:8650/events?from=2026-01-01T00:00:00Z&to=2026-01-02T00:00:00Z&ty
 |---|---|
 | `from`, `to` | that overlap the range, both ends included. One that began before `from` and was still going on is in it |
 | `type` | of this type |
-| `tag`, or else `path` | linking this tag, or any tag under this path |
+| `tag`, or else `path` | concerning this tag, or any tag under this path: linking it, or a prefix it is under |
 | `open` | `true`: still going on; `false`: ended |
 | `limit` | at most this many: 100 unless given, at most 1,000 |
 | `cursor` | after those already answered: when `next` is not `null` there are more, asked for with the same parameters and `cursor` set to it |
+
+Asked for by `tag` or `path`, each event also has `matched`: `"tag"` if it links such a tag itself, `"prefix"` if it was found only by a prefix.
 
 `GET /events/17` answers one event, `404` if there is none.
 
@@ -106,6 +133,14 @@ JOIN recorded('plant/r1/temperature', now() - interval '30 days', now()) r
   ON r.t BETWEEN e.start AND e."end"
 WHERE e.type = 'batch' AND l.tag = 'plant/r1/temperature'
 GROUP BY e.id, e.start
+```
+
+`event_tags` has a row for each tag an event links itself, however many: where some link very many, ask it for one tag or one event (`WHERE event = 42`). An event's `prefixes` are a list in `events`; this names every tag they cover:
+
+```sql
+SELECT e.id, t.tag
+FROM (SELECT id, unnest(prefixes) AS prefix FROM events WHERE type = 'trip') e
+JOIN tags t ON starts_with(t.tag, e.prefix)
 ```
 
 [AI agents](mcp.md) have them as the tools `find_events` and `write_event`.
@@ -138,7 +173,7 @@ Reading events needs the role `read`, writing and changing them `write`, and del
 
 A `write` token may also delete the notes it wrote itself: events of type `note`, from their first version on, whose first version has the token's name as its `author`. Editing someone else's note does not make it yours to delete. The name in the tokens file is what tells tokens apart, so give each its own: two with the same name may delete each other's notes, and one without a name may delete none.
 
-A token [limited to a prefix](server.md#1-make-tokens) may write only events that link at least one tag and only tags under its prefix, and may change only events that already do. It may be given [more prefixes for notes](server.md#1-make-tokens) (`write:agents/ notes:plant/`): it then writes, edits and deletes its own notes on tags under those too, but no other type of event and no readings. An event of another type cannot be turned into a note there, nor a note into another type.
+A token [limited to a prefix](server.md#1-make-tokens) may write only events that link at least one tag or prefix, and only tags and prefixes under its own, and may change only events that already do. It may be given [more prefixes for notes](server.md#1-make-tokens) (`write:agents/ notes:plant/`): it then writes, edits and deletes its own notes on tags and prefixes under those too, but no other type of event and no readings. An event of another type cannot be turned into a note there, nor a note into another type.
 
 ## Keeping events for a set time
 

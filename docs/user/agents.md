@@ -43,7 +43,7 @@ End the prefix with `/`, and give each agent its own, holding no tag a connector
 - reads every tag, as with a `read` token;
 - creates tags under `agents/forecast/` (`create_tag`), without changing one that exists;
 - writes readings to tags under it (`write_readings`). A call naming any other tag is refused whole, with nothing written;
-- writes [events](events.md) and notes linking tags under it (`write_event`, `annotate`), and none linking another tag or no tag; deletes the notes it wrote (`delete_note`).
+- writes [events](events.md) and notes linking tags and [prefixes](events.md#an-event-about-a-whole-area) under it (`write_event`, `annotate`), and none linking another tag or no tag; deletes the notes it wrote (`delete_note`).
 
 Within its prefix it can still replace its own readings: one written at a time the tag already has takes the old one's place, and the old one is no longer answered.
 
@@ -58,7 +58,7 @@ A forecast is a numeric tag. The server refuses a reading more than 10 minutes a
 
 ### Notes: what the agent found
 
-An agent that explains a spike or spots a drifting sensor should leave that where the next person looks. MCP's [`annotate`](mcp.md#writing-and-defining) writes a **note**, an [event](events.md) of type `note`: a text on one or more tags, at a time or over a range.
+An agent that explains a spike or spots a drifting sensor should leave that where the next person looks. MCP's [`annotate`](mcp.md#writing-and-defining) writes a **note**, an [event](events.md) of type `note`: a text on one or more tags, or on every tag under a path (`prefixes`), at a time or over a range.
 
 ```json
 {"tags": ["agents/forecast/TI-101/next_hour"], "start": "2026-01-31T06:00:00Z", "end": "2026-01-31T08:10:00Z",

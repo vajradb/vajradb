@@ -44,7 +44,7 @@ All times are shown in the browser's time zone. The server's [time unit](server.
 
 ## Notes
 
-The trend shows the [notes](events.md#notes) on its tags, written here, by [an agent](agents.md) or over the API: a line with a flag for one at a moment, a shaded stretch for one over a range (up to the right edge while it is still open). Pointing at one shows its text under the trend, and the notes in the range, up to 1,000 for each tag, are listed below it, each with its time, who wrote it (the name of their token), whether it was edited, its tags where there are several, and its text. Other types of event are not drawn.
+The trend shows the [notes](events.md#notes) on its tags, written here, by [an agent](agents.md) or over the API: a line with a flag for one at a moment, a shaded stretch for one over a range (up to the right edge while it is still open). Pointing at one shows its text under the trend, and the notes in the range, up to 1,000 for each tag, are listed below it, each with its time, who wrote it (the name of their token), whether it was edited, its tags where there are several, the [paths](events.md#an-event-about-a-whole-area) it is on if any, and its text. Other types of event are not drawn.
 
 For a token that may write the chosen tag, or [notes on it](server.md#1-make-tokens), **Add a note** (the page above the trend) opens a form:
 
@@ -52,7 +52,7 @@ For a token that may write the chosen tag, or [notes on it](server.md#1-make-tok
 - **The tags** it is on, of those on the trend: the chosen one, unless others are ticked.
 - The text.
 
-**Edit** changes a note's times and text, for a token that may write notes on all its tags; the earlier text stays as a [version](events.md#changing-an-event). **Delete**, for the token that wrote the note or an `admin` one, hides it.
+**Edit** changes a note's times and text, for a token that may write notes on all its tags and paths; the earlier text stays as a [version](events.md#changing-an-event). **Delete**, for the token that wrote the note or an `admin` one, hides it.
 
 ## Recorded values
 
