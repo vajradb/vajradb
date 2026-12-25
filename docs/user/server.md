@@ -73,9 +73,9 @@ On a loopback address (`127.0.0.1`, the default, or `[::1]`), the server answers
 
 | Role | May |
 |---|---|
-| `read` | Query: `GET /tags`, `/states`, `/browse`, `/server`, `/metrics`, `/snapshot`, `/recorded`, `/interpolated`, `/plot`, `/time-weighted`, `/stats`, `/time-in-state`, `/wide`, [`/subscribe`](#subscribing-to-new-readings), [SQL](sql.md) and [MCP](mcp.md) (`/mcp`) |
-| `write` | What `read` may, and write readings (all tags, or [those starting with a prefix](#1-make-tokens)): `POST /readings` and MCP's `write_readings`. For connectors and importers. Limited to a prefix, also [create tags](#creating-tags-only) under it: `POST /tags/create` and MCP's `create_tag` |
-| `admin` | What `write` may, and change and delete tags (their metadata too) and state sets: `PUT /tags`, `DELETE /tags`, `POST /tags/rename`, `PUT /states`, `POST /purge` and MCP's `define_tag`, `define_states`, `rename_tag`, `delete_tag` and `purge`; and [change a connector's files](#changing-a-connectors-files): `PUT /connectors/NAME/config` and MCP's `configure_connector` |
+| `read` | Query: `GET /tags`, `/states`, `/browse`, `/server`, `/metrics`, `/snapshot`, `/recorded`, `/interpolated`, `/plot`, `/time-weighted`, `/stats`, `/time-in-state`, `/wide`, [`/events`](events.md), [`/subscribe`](#subscribing-to-new-readings), [SQL](sql.md) and [MCP](mcp.md) (`/mcp`) |
+| `write` | What `read` may, and write readings (all tags, or [those starting with a prefix](#1-make-tokens)): `POST /readings` and MCP's `write_readings`; and [events](events.md#who-may-write-what): `POST /events`, MCP's `write_event` and `annotate`, and `DELETE /events/ID` and MCP's `delete_note` for a note the token wrote. For connectors and importers. Limited to a prefix, also [create tags](#creating-tags-only) under it: `POST /tags/create` and MCP's `create_tag` |
+| `admin` | What `write` may, and change and delete tags (their metadata too) and state sets: `PUT /tags`, `DELETE /tags`, `POST /tags/rename`, `PUT /states`, `PUT /retention`, `DELETE /events/ID`, `POST /purge` and MCP's `define_tag`, `define_states`, `rename_tag`, `delete_tag` and `purge`; and [change a connector's files](#changing-a-connectors-files): `PUT /connectors/NAME/config` and MCP's `configure_connector` |
 
 A request without a token, or with one the server does not know, gets `401 Unauthorized`; a known token whose role is too low gets `403 Forbidden`. Only the [web page](web.md)'s own files (`/` and `/ui/`) are served without a token: they hold no data, and the page asks for a token to read any.
 
@@ -105,6 +105,14 @@ b77d...04a2 write:plant/area1/ mqtt line 1
 ```
 
 The prefix is plain text, compared character for character with no wildcards, so end it with the separator (`plant/area1/`, not `plant/area1`, which also matches `plant/area10/...`); it cannot hold spaces. A `read` token cannot be limited, and `write:` with no prefix is an error. Lines without a limit keep access to every tag, as before.
+
+A token limited this way can be let write [notes](events.md#notes) more widely, without the right to write those tags' readings or other events: add `notes:PREFIX` between its role and its name, once for each prefix. This one writes under `agents/forecast/`, and notes there and on any tag under `plant/` or `lab/`:
+
+```text
+1d64...9c38 write:agents/forecast/ notes:plant/ notes:lab/ forecast agent
+```
+
+The prefixes are compared as the first one is. `notes:` with no prefix, or on a token without a `:PREFIX` after its role, is an error: an unlimited `write` token writes notes on every tag already, and a `read` token writes none. A name cannot start with `notes:`.
 
 It holds only hashes, so it does not reveal the tokens; still, keep it writable by root only, since whoever can change it can add a token. The server reads it at start: to add or revoke a token, change the file and [reload it](#5-change-tokens-or-renew-the-certificate). A file with an unreadable line, or with no tokens, stops the server at start with the line's number.
 
@@ -284,10 +292,10 @@ answers `204 No Content` once the rename is on disk: the tag's history, current 
 
 ```sh
 curl -X POST localhost:8650/purge
-# {"tags":["plant/area1/TI-101"],"files":12,"bytes":48213990}
+# {"tags":["plant/area1/TI-101"],"files":12,"bytes":48213990,"events":3}
 ```
 
-removes deleted tags' history from disk for good, to get the space back or to show the data is gone, while the server runs (role `admin`; a token [limited to tags](#1-make-tokens) is refused with `403`, since a purge applies every tag's deletions). It answers once it is done: `tags`, the deleted tags whose history is gone; `files`, the archive files removed; `bytes`, the bytes freed (those files less the ones written in their place). With nothing deleted it changes nothing and answers `{"tags":[],"files":0,"bytes":0}`. No query answer changes, since deleted tags are already gone from every answer.
+removes deleted tags' history, and deleted [events](events.md), from disk for good, to get the space back or to show the data is gone, while the server runs (role `admin`; a token [limited to tags](#1-make-tokens) is refused with `403`, since a purge applies every tag's deletions). It answers once it is done: `tags`, the deleted tags whose history is gone; `files`, the archive files removed; `bytes`, the bytes freed (those files less the ones written in their place); `events`, the deleted events removed, if there were any. With nothing deleted it changes nothing and answers `{"tags":[],"files":0,"bytes":0}`. No query answer changes, since deleted tags are already gone from every answer.
 
 It works in bounded steps, rewriting up to 256 MiB of archive files at a time, so it needs about that much free disk. Writes and queries go on while it runs, waiting only briefly between steps. A tag deleted while a purge runs is purged too. If the server stops or crashes part way, the next start finishes or undoes the step it was in, every other tag answering as before; send the purge again to finish it. A stopped data directory is purged with [`vajradb-cli purge --dir`](cli.md#purge), the same way.
 
@@ -326,6 +334,8 @@ sets how long history is kept: `PUT /retention` for every tag of the data direct
 A reading has expired once it is older than the period by the server's clock. From that moment, every query treats it as never recorded: `/recorded`, `/interpolated`, `/plot`, `/time-weighted`, `/stats`, `/wide`, `/snapshot`, [SQL](sql.md), MCP, [subscriptions](#subscribing-to-new-readings) catching up and exports do not answer it, and nothing is interpolated across the cut-off (before the first reading kept, a tag has no value, as before its first reading ever). A tag whose current value has expired has none: `/snapshot` answers `404` and it counts as [stale](#finding-stale-tags). A reading written with a time already expired is accepted and never answered.
 
 The server removes expired readings from disk on its own, in the background, while writes and queries go on; how soon the disk shrinks is not promised, and no answer changes when it happens. [`vajradb-cli retention --dir`](cli.md#retention) does it at once to a stopped data directory. Tools reading the archive files directly may see expired readings until they are removed. Treat expired readings as gone: lengthening or removing a period later may bring back some of those not yet removed, and not the others.
+
+Events have a period of their own, `event_retention`, which `PUT /retention` takes too: see [Keeping events for a set time](events.md#keeping-events-for-a-set-time). A period left out of the request stays as it is.
 
 ## Time unit
 
@@ -506,9 +516,9 @@ curl localhost:8650/server
 {"version": "0.10.3", "unit": "ms", "seal_every": 600, "format": "vortex",
  "max_ahead": 600, "flight": "127.0.0.1:8651", "tls": false, "tokens": false,
  "read_only": false, "bytes": 18734120, "data_files": 42, "late_files": 3, "summary_files": 45,
- "last_seal": 1765190400000, "retention": 0,
+ "last_seal": 1765190400000, "retention": 0, "event_retention": 0, "event_hot": 2592000000,
  "last_backup": {"time": 1765190100000, "ok": true, "bytes": 4183920412},
- "held_until": null, "role": "admin", "prefix": null,
+ "held_until": null, "role": "admin", "prefix": null, "note_prefixes": [], "token_name": null,
  "license": {"id": "free", "licensee": "Anyone", "edition": "free", "tags": 10000,
    "in_use": 1234, "features": [], "issued": "2026-12-23", "expires": null,
    "updates": null, "server": null, "released": "2026-12-23", "covered": true,
@@ -530,7 +540,10 @@ curl localhost:8650/server
 | `held_until` | While the directory is [held for a snapshot](#holding-the-directory-for-a-snapshot), when the hold ends unless released, in the time unit since the Unix epoch; else `null` |
 | `read_only` | Whether the server was started [`--read-only`](#read-only) |
 | `retention` | The data directory's [retention period](#keeping-history-for-a-set-time), in its time unit; `0` keeps everything |
+| `event_retention`, `event_hot` | How long [events](events.md#keeping-events-for-a-set-time) are kept after they end (`0`: forever), and how long before they move to compact files, in the time unit |
 | `role`, `prefix` | The asking token's [role](#1-make-tokens), and the prefix it may write under (`null` for every tag); `admin` and `null` without `--tokens`. The [web page](web.md) offers entering readings by them |
+| `note_prefixes` | The further prefixes under which the token may write [notes](events.md#who-may-write-what) only; empty for none |
+| `token_name` | The asking token's name, the `author` of the events it writes; `null` for a token without one, and without `--tokens` |
 | `license` | The [license](license.md) the server runs under: the tags it allows and how many are in use, its features, expiry, the releases it covers and whether this is one, and its `state` |
 | `data_files`, `late_files`, `summary_files` | Archive files: one data file per seal, a late file per seal that had [late readings](#writing-readings) until a compaction folds them in, and a summary file beside each (see [Data on disk](data-on-disk.md)) |
 

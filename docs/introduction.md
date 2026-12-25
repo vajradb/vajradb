@@ -39,6 +39,7 @@ VajraDB has not yet run in production: try it alongside your existing historian 
 - [OPC UA connector](user/opcua.md): store the values of nodes on an OPC UA server, with their status codes.
 - [Modbus connector](user/modbus.md): poll the registers of Modbus TCP and RTU devices.
 - [Tags and compression](user/tags.md): what the error bound guarantees and how to choose it.
+- [Events](user/events.md): alarms, batches, trips and remarks, kept beside the readings they concern.
 - [Quality codes](user/quality.md): how good, uncertain and bad readings are stored.
 - [Data on disk](user/data-on-disk.md): the files VajraDB writes and how to read them with other tools.
 - [Sizing disk and memory](user/sizing.md): how much disk and memory a server needs, and how to measure it on your data.

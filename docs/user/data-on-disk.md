@@ -8,6 +8,8 @@ data/
   catalog.redb    the tags, their settings and metadata, and the time unit
   snapshot/       recent readings, not yet sealed
   archive/        sealed readings, in Vortex or Parquet files, and their summaries
+  events.redb     recent and open events, once there is one
+  events/         older events, in Vortex or Parquet files, and their summaries
   license         the license the server runs under (see License)
 ```
 
@@ -17,7 +19,7 @@ A data directory written by VajraDB 0.6 or later opens in every later release as
 
 ## Other files in the directory
 
-VajraDB never reads, moves or removes a file or folder it did not write, and one does not stop the directory from opening: a backup agent's marker or another tool's notes can sit at the top level. Keep `snapshot/` and `archive/` for VajraDB's own files.
+VajraDB never reads, moves or removes a file or folder it did not write, and one does not stop the directory from opening: a backup agent's marker or another tool's notes can sit at the top level. Keep `snapshot/`, `archive/` and `events/` for VajraDB's own files.
 
 ## The time unit
 
@@ -43,6 +45,10 @@ The server seals every `--seal-every` seconds (600 by default; [Running the serv
 The default suits most sites. `/metrics` reports seals and their failures, and `GET /server` the last seal ([Monitoring](server.md#monitoring)).
 
 The server also tidies the archive on its own, between seals: late readings are folded into the files they belong to, small files are combined into larger ones, and long stretches of history get coarser summaries, so a plot or statistics over months answer quickly. Queries answer the same before and after, writes and queries go on while it runs, and a server stopped part way finishes or undoes it the next time it opens the directory. [`vajradb-cli compact --dir`](cli.md#compact) folds in late readings in a stopped directory on demand.
+
+## Events
+
+[Events](events.md) are written to `events.redb`, a database file, and are on disk before a write is acknowledged. Some time after an event ended (30 days, unless [`event_hot`](events.md#keeping-events-for-a-set-time) says otherwise) the server moves it to a file in `events/`, where it takes far less room; every answer stays the same, and an old event can still be changed. `events.redb` does not get smaller when events leave it: the room is used again. Neither exists until the first event is written, and an older release of VajraDB opening the directory does not see them.
 
 ## Deleted tags
 

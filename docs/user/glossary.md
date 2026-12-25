@@ -10,6 +10,8 @@ The terms this guide uses, each with where it is explained. Some words mean othe
 
 **Error bound (`dev`).** The most a stored tag's answers may differ from any of its readings, in the tag's own units. Every answer is within it. See [The error bound](tags.md#the-error-bound).
 
+**Event.** Something that happened, over a time or at an instant, kept beside the readings: an alarm, a batch, a trip, a remark. It has a type, a start, an end, properties and links to the tags it concerns. A reading is a tag's value; an event is not. See [Events](events.md).
+
 **Health tags.** A connector's own state (connected or not, counts, its buffer), written as readings under `_vajradb/connector/<name>/`, so it can be trended and alerted on like any tag. See [Health tags](mqtt.md#health-tags).
 
 **Interpolated values.** Values at times you choose, worked out from the stored points, within the tag's bound. See [Queries](server.md#queries).
@@ -18,7 +20,17 @@ The terms this guide uses, each with where it is explained. Some words mean othe
 
 **License.** The file a server runs under, saying how many tags it may hold and which features it has. Every server has one: the free edition's allows 10,000 tags. See [License](license.md).
 
+**Link.** An event naming a tag it concerns. See [What an event holds](events.md#what-an-event-holds).
+
+**Note (annotation).** An event of type `note`: a text a person or an AI agent leaves on some tags, at a moment or over a range, shown on their trends. See [Notes](events.md#notes).
+
+**Open event.** An event still going on: it has a start and no end yet, such as an alarm not cleared. See [Events](events.md).
+
 **Point.** What a tag stores of its readings, within its bound: a stored value with its time and quality. A tag stored to a bound keeps far fewer points than the readings it received; a lossless tag keeps one for every reading. A point is never a tag. See [The error bound](tags.md#the-error-bound).
+
+**Property.** A named number, text or true/false an event holds, such as a batch's `product` or an alarm's `severity`. See [What an event holds](events.md#what-an-event-holds).
+
+**Purge.** Removing deleted tags' history and deleted events from disk for good. Deleting only hides them. See [Purging deleted tags](server.md#purging-deleted-tags).
 
 **Quality (`q`).** A reading's status code, Good, Uncertain or Bad, the same codes OPC UA uses. See [Quality codes](quality.md).
 
@@ -26,9 +38,9 @@ The terms this guide uses, each with where it is explained. Some words mean othe
 
 **Recorded values.** A tag's stored points as they are, over a range. See [Queries](server.md#queries).
 
-**Retention.** How long the server keeps a tag's history: readings older than the period are treated as never recorded and removed from disk. See [Keeping history for a set time](server.md#keeping-history-for-a-set-time).
+**Retention.** How long the server keeps a tag's history: readings older than the period are treated as never recorded and removed from disk. Events have a period of their own. See [Keeping history for a set time](server.md#keeping-history-for-a-set-time) and [Keeping events for a set time](events.md#keeping-events-for-a-set-time).
 
-**Role.** What a token may do: `read`, `write` (optionally only for tags under a prefix) or `admin`. See [Authentication and TLS](server.md#authentication-and-tls).
+**Role.** What a token may do: `read`, `write` (optionally only for tags under a prefix, with more prefixes for notes alone) or `admin`. See [Authentication and TLS](server.md#authentication-and-tls).
 
 **Schedule.** When a connector collects a line of its file: on a named interval and offset, rather than the connector's default. See [Schedules](opcua.md#schedules) and [Schedules and turning a tag off](modbus.md#schedules-and-turning-a-tag-off).
 
@@ -47,3 +59,5 @@ The terms this guide uses, each with where it is explained. Some words mean othe
 **Time unit.** The unit of every timestamp on a server: milliseconds, unless the data directory was created in seconds, microseconds or nanoseconds. See [Time unit](server.md#time-unit).
 
 **Token.** A secret a client sends to identify itself; each has a role. See [Make tokens](server.md#1-make-tokens).
+
+**Version (of an event).** The event as one write left it. Each change makes a new one, with who wrote it and when; answers give the latest. See [Changing an event](events.md#changing-an-event).

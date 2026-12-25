@@ -2,13 +2,13 @@
 
 ![The web page showing tag plant/area1/boiler1/TI-101 chosen in the tag tree: its description, current value in degC with Good quality, settings and labels, Enter a reading, the range's minimum, average, maximum and share Good, and a six-hour trend with a step change and a hatched band where the readings were Bad](../images/web-trend.png)
 
-The server serves a page for looking at the data in a browser: open the server's address, `http://127.0.0.1:8650/` by default. It browses and searches the tags, shows a tag's description, unit, labels, settings and current value, draws its trend over a time range, lists its recorded values, and downloads them as CSV. With a token that may write, it also [enters readings by hand](#entering-readings): rounds, lab results, tank dips, meter readings.
+The server serves a page for looking at the data in a browser: open the server's address, `http://127.0.0.1:8650/` by default. It browses and searches the tags, shows a tag's description, unit, labels, settings and current value, draws its trend over a time range, lists its recorded values, and downloads them as CSV. With a token that may write, it also [enters readings by hand](#entering-readings): rounds, lab results, tank dips, meter readings; and puts [notes](#notes) on the trend.
 
 It is built into `vajradb-server` and always on, at `/`, with its script and stylesheet under `/ui/`. It reads everything through the [HTTP API](server.md), the same requests any other client makes. Its code is open source, under the Apache License 2.0: [vajradb/vajradb-web-ui](https://github.com/vajradb/vajradb-web-ui).
 
 ## Tokens
 
-Without `--tokens`, the page just works. With them (see [Authentication and TLS](server.md#authentication-and-tls)), the page asks for a token the first time the server answers it `401`; a `read` token is enough to look, and a `write` or `admin` token also [enters readings](#entering-readings). The token is kept in the browser tab's session storage, so it is gone when the tab is closed, and sent as an `Authorization: Bearer` header with each request the page makes. **Token** at the top (**Token set** once one is given) shows the box again, to change the token or to **Forget** it. Beside it, **Live** shows while new readings arrive as they are written ([below](#trend)); the server's address is at the top left.
+Without `--tokens`, the page just works. With them (see [Authentication and TLS](server.md#authentication-and-tls)), the page asks for a token the first time the server answers it `401`; a `read` token is enough to look, and a `write` or `admin` token also [enters readings](#entering-readings) and writes [notes](#notes). The token is kept in the browser tab's session storage, so it is gone when the tab is closed, and sent as an `Authorization: Bearer` header with each request the page makes. **Token** at the top (**Token set** once one is given) shows the box again, to change the token or to **Forget** it. Beside it, **Live** shows while new readings arrive as they are written ([below](#trend)); the server's address is at the top left.
 
 The page and its files are served without a token: a browser cannot send a header when it opens a page, and they hold no data, only the code that asks for it. Every request for data needs the token as before. Serve the server over HTTPS (`--tls-cert`, `--tls-key`) whenever it is reached from other machines, or the token crosses the network in the clear.
 
@@ -42,6 +42,18 @@ The trend comes from [`/plot`](server.md#queries), one interval per pixel of its
 
 All times are shown in the browser's time zone. The server's [time unit](server.md#time-unit) is read from its `vajradb-time-unit` header, and times are sent to it in that unit.
 
+## Notes
+
+The trend shows the [notes](events.md#notes) on its tags, written here, by [an agent](agents.md) or over the API: a line with a flag for one at a moment, a shaded stretch for one over a range (up to the right edge while it is still open). Pointing at one shows its text under the trend, and the notes in the range, up to 1,000 for each tag, are listed below it, each with its time, who wrote it (the name of their token), whether it was edited, its tags where there are several, and its text. Other types of event are not drawn.
+
+For a token that may write the chosen tag, or [notes on it](server.md#1-make-tokens), **Add a note** (the page above the trend) opens a form:
+
+- **From** and **To**: local times, as for a range. On a stretch dragged across or chosen with **Custom** they are that stretch, so zoom in on what the note is about first; otherwise **From** is now. Without **To** the note is at one moment.
+- **The tags** it is on, of those on the trend: the chosen one, unless others are ticked.
+- The text.
+
+**Edit** changes a note's times and text, for a token that may write notes on all its tags; the earlier text stays as a [version](events.md#changing-an-event). **Delete**, for the token that wrote the note or an `admin` one, hides it.
+
 ## Recorded values
 
 ![The recorded values of a tag over nine minutes, below its trend: each row's local time, its time in milliseconds, its value and its quality, one Bad row in red with no value, drawn as a hatched band on the trend](../images/web-recorded.png)
@@ -60,7 +72,7 @@ For a token that may write the chosen tag (a `write` or `admin` token, [limited 
 
 Choose another tag and **Enter a reading** again to add its row: the rows stay while tags are chosen, so a round's readings are entered on one screen, and **×** takes a row off. **Save** writes them all at once, as [`POST /readings`](server.md#writing-readings) does: every check of a write applies (the tag's kind, `--max-ahead`, the token's prefix and role), and if any row is refused, none is written and the server's message shows at the top. A reading before the tag's last one is stored as a late reading. Saved, the rows are cleared, and a tag on the trend shows the reading in its current value, trend and recorded values.
 
-A `read` token, or a [read-only](server.md#read-only) server, is offered no entry.
+A `read` token, or a [read-only](server.md#read-only) server, is offered no entry and no notes to write.
 
 ## Limits
 

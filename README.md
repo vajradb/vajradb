@@ -13,6 +13,7 @@ A time-series historian for industrial data: sensors, PLCs and plant systems.
 
 - **Small on disk, with a guaranteed error.** Each tag sets how far a stored value may stray from what the sensor reported; tags that need every reading are stored losslessly.
 - **Queries plant engineers expect.** Recorded and interpolated values, plot values, time-weighted averages and totals, statistics per interval, and current values, over HTTP, SQL (Arrow Flight SQL) and MCP for AI agents.
+- **Events beside the readings.** Alarms, batches, trips and remarks, linked to the tags they concern, over HTTP, SQL and MCP.
 - **Connectors.** MQTT (Unified Namespace topics and Sparkplug B), OPC UA and Modbus (TCP and RTU), with store-and-forward buffering at the edge.
 - **Your data in open formats.** Stored in Parquet or Vortex files other tools can read, and exported to CSV or Parquet at any time.
 - **A web page** for browsing tags and their trends, Prometheus metrics, and tokens with roles over HTTPS.

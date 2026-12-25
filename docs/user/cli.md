@@ -181,13 +181,14 @@ Removes deleted tags' history from a stopped data directory for good, to get the
 purged 1 deletion (plant/area1/TI-101): 12 files removed, 48213990 bytes freed
 ```
 
-It seals first, and folds in late readings as [`compact`](#compact) does where deleted tags have them. Every other tag answers exactly as before, while it runs and after; if it is stopped part way (killed, or the power fails), the next open of the directory finishes or undoes the step it was in, and running it again carries on from there. A name deleted, purged and defined again starts empty. A directory with nothing deleted (such as one from 0.1) is left exactly as it is, and it prints `nothing to purge`. It takes the directory's lock, as `compact` does, and `--format vortex|parquet` picks the format of the files it writes. There is no undo: back up the directory first if you might want the data.
+It seals first, and folds in late readings as [`compact`](#compact) does where deleted tags have them. Every other tag answers exactly as before, while it runs and after; if it is stopped part way (killed, or the power fails), the next open of the directory finishes or undoes the step it was in, and running it again carries on from there. A name deleted, purged and defined again starts empty. A directory with nothing deleted (such as one from 0.1) is left exactly as it is, and it prints `nothing to purge`. It takes the directory's lock, as `compact` does, and `--format vortex|parquet` picks the format of the files it writes. There is no undo: back up the directory first if you might want the data. Deleted [events](events.md#deleting-an-event) are removed too, and counted on a line of their own.
 
 ## retention
 
 ```sh
 vajradb-cli retention --dir data 31536000000
 vajradb-cli retention --server http://historian:8650 31536000000
+vajradb-cli retention --server http://historian:8650 --events 94608000000
 ```
 
 Sets how long the data directory keeps its tags' history, a whole number in its time unit (0 keeps everything): every query then treats readings older than that, by the clock, as never recorded (see [Keeping history for a set time](server.md#keeping-history-for-a-set-time); a tag's own period is set with `PUT /tags`). With `--dir`, on a stopped directory, it then removes the expired readings from disk at once (without a period, it removes those already expired by the period set) and prints the period, the files removed and the bytes freed:
@@ -197,6 +198,8 @@ retention 31536000000 ms: 12 files removed, 48213990 bytes freed
 ```
 
 Answers stay the same while it runs and after; if it is stopped part way, the next open of the directory finishes or undoes the step it was in, and running it again carries on. A directory where nothing has expired is left as it is. It takes the directory's lock, as `compact` does, and `--format vortex|parquet` picks the format of the files it writes. Without `--dir`, it sets a running server's period (`PUT /retention`, role `admin`), and the server removes expired readings on its own.
+
+`--events PERIOD` sets how long [events](events.md#keeping-events-for-a-set-time) are kept after they end, and `--event-hot PERIOD` how long before they move to compact files, with or without a period for the readings; what is not given stays as it is. With `--dir`, events that have expired are removed and those due are moved too.
 
 ## backup
 

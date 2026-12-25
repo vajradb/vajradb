@@ -18,6 +18,7 @@
 - [Modbus connector](user/modbus.md)
 - [The command-line tool](user/cli.md)
 - [Tags and compression](user/tags.md)
+- [Events](user/events.md)
 - [Quality codes](user/quality.md)
 - [Data on disk](user/data-on-disk.md)
 - [Backup and restore](user/backup.md)

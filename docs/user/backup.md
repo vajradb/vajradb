@@ -12,6 +12,7 @@ backups/
     manifest        every file below, with a hash of its bytes and its size
     catalog.redb    the tags, their settings and metadata
     archive/        the sealed readings
+    events.redb     recent events, and events/ older ones, if there are any
     license         the license file the server runs under
     with/           the extra files given with --with
 ```
