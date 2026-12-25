@@ -113,22 +113,20 @@ It finds Ollama's models by itself. `opencode mcp list` should say `vajradb conn
 
 ### 3. Tell the model how to work
 
-Both clients read a file named `AGENTS.md` in the folder they are started from. This is the one we used, for a data directory in milliseconds, without a line it no longer needs: VajraDB 0.10.3, which we ran it against, answered times as milliseconds since 1970, and ours told the model to turn them into dates with the `sql` tool. Later versions answer timestamps; we have not run the models again with them.
+Both clients read a file named `AGENTS.md` in the folder they are started from. This is the one we used, for a data directory in milliseconds, but for two things later versions made unnecessary. VajraDB 0.10.3, which we ran it against, answered times as milliseconds since 1970, and ours told the model to turn them into dates with the `sql` tool; later versions answer timestamps. And its `find_tags` looked for the text as one piece, so ours told the model to search for one word; later versions find a tag by all the words given. We have not run the models again with either.
 
 ```text
 You answer questions about a plant from its historian, through the vajradb tools.
 
-- Find the tag first: find_tags with one word, such as "temperature" or "cooling". Then use
-  the tag's name exactly as answered, such as "plant/area1/TI-101".
+- Find the tag first: find_tags with the words for it, such as "reactor outlet
+  temperature". Then use the tag's name exactly as answered, such as "plant/area1/TI-101".
 - Current value: snapshot. Highest, lowest or average over a time: stats, with interval
   3600000 for one row per hour. Do not use recorded for more than an hour.
 - Give start and end as UTC timestamps, such as "2026-01-31T08:00:00Z".
 - Every number and time in your answer must come from a tool's answer. If a tool finds nothing
-  or fails, try another word, then say so. Never guess a value.
+  or fails, try fewer or other words, then say so. Never guess a value.
 - Name the tag behind each number.
 ```
-
-The one word matters: `find_tags` looks for the text as it is, so `reactor outlet temperature` does not find "Reactor R-1 outlet temperature".
 
 ### Which models handle the tools
 

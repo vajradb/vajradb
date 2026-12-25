@@ -20,7 +20,7 @@ The menu at the top right, beside **Token**, picks the page's theme: **System** 
 
 ## Tags
 
-The left side holds the tag tree: tag names are paths separated by `/` (see [Names, paths and metadata](tags.md#names-paths-and-metadata)), and each folder shows how many tags are under it and opens on a click. A folder with more than 1,000 entries shows the first 1,000; search to find the rest. Typing in **Search tags** lists the first 100 tags whose name, description, unit or labels contain the text, ignoring case.
+The left side holds the tag tree: tag names are paths separated by `/` (see [Names, paths and metadata](tags.md#names-paths-and-metadata)), and each folder shows how many tags are under it and opens on a click. A folder with more than 1,000 entries shows the first 1,000; search to find the rest. Typing in **Search tags** lists the first 100 tags with every word typed somewhere in their name, description, unit or labels, ignoring case, in any order: `reactor temperature` finds a tag described as "Reactor R-1 outlet temperature" (see [Finding tags](server.md#finding-tags)).
 
 ![The tag search with "pressure" typed: three pressure tags listed by their full names, the first chosen and its trend shown](../images/web-search.png)
 

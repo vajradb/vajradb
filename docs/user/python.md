@@ -56,7 +56,7 @@ The catalog:
 | Method | Answer |
 |---|---|
 | `tags()` | Every tag: `tag`, `codec`, `dev`, `step`, `max_gap`, `description`, `unit`, `labels` (a map), `stale_after`, `retention` (the tag's own period, null when it takes the server's) |
-| `find_tags(search, path=None, limit=None)` | The tags whose name, description, unit or labels contain `search`, ignoring case, under `path`; at most `limit` (default 100), with a warning if more match. With `stale=True`, only [stale tags](server.md#finding-stale-tags) (or, with `stale_after=AGE`, those not updated within `AGE`), with `last`, their current value's time |
+| `find_tags(search, path=None, limit=None)` | The tags with every word of `search` somewhere in their name, description, unit or labels, ignoring case ([Finding tags](server.md#finding-tags)), under `path`; at most `limit` (default 100), with a warning if more match. With `stale=True`, only [stale tags](server.md#finding-stale-tags) (or, with `stale_after=AGE`, those not updated within `AGE`), with `last`, their current value's time |
 | `browse(path=None)` | What is directly beneath `path`: a dict of `paths` (a table of `path` and the number of `tags` under it), `tags` (a table as `tags()` gives) and `truncated` |
 | `states()` | Every [state set](tags.md#states-and-text), a row per state: `set`, `state` (its name), `code` |
 

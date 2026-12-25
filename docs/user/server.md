@@ -244,10 +244,10 @@ It needs an `admin` token, or a `write` token [limited to a prefix](#1-make-toke
 
 ### Finding tags
 
-`GET /tags?search=TEXT` finds the tags whose name, description, unit or labels (keys or values) contain `TEXT`, ignoring case; `path` keeps only the tags under a path. It answers as MCP's `find_tags` does: an object with the `tags` found, as `GET /tags` gives them, by name, and `truncated`, true if more than `limit` matched (default 100, at most 10000; narrow the text or the path). Any of `search`, `path` or `limit` makes this answer; `GET /tags` with none of them lists every tag, as above.
+`GET /tags?search=TEXT` finds the tags with every word of `TEXT` somewhere in their name, description, unit or labels (keys or values), ignoring case; `path` keeps only the tags under a path. The words may be in any order, each in a different one of these, and each may be a part of a longer word: `reactor outlet temperature` finds a tag described as "Reactor R-1 outlet temperature", and `flow pump3` finds `plant/area1/pump3/flow`. Only spaces separate words, so `area1/pump3` and `TI-101` are one word each, found as they are written. An empty `TEXT` finds every tag. It answers as MCP's `find_tags` does: an object with the `tags` found, as `GET /tags` gives them, by name, and `truncated`, true if more than `limit` matched (default 100, at most 10000; narrow the text or the path). Any of `search`, `path` or `limit` makes this answer; `GET /tags` with none of them lists every tag, as above.
 
 ```sh
-curl 'localhost:8650/tags?search=pump&path=plant%2Farea1'
+curl 'localhost:8650/tags?search=pump&path=plant%2Farea1'   # several words: search=pump+flow
 # {"tags":[{"tag":"plant/area1/pump3/flow",...},{"tag":"plant/area1/pump3/speed",...}],"truncated":false}
 ```
 
