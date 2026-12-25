@@ -13,7 +13,7 @@ vajradb-modbus --map map.tsv \
 |---|---|---|
 | `--map` | (required) | The register map: the devices, and which registers to read for each tag (see [The register map](#the-register-map)) |
 | `--server` | `http://127.0.0.1:8650` | VajraDB server to send readings to, `http://` or `https://` |
-| `--server-ca` | the public CAs | PEM file of the CA certificates to trust for an `https://` server |
+| `--server-ca` | the public CAs | PEM file of the CA certificates to trust for an `https://` server; a private or company CA is trusted only when given here, even if it is installed on this machine |
 | `--token-file` | the `VAJRADB_TOKEN` variable | File holding the server's API token (`write` role), if the server [requires tokens](server.md#authentication-and-tls) |
 | `--name` | `vajradb-modbus@HOST` | The connector's name in its [health tags](#health-tags), `_vajradb/connector/NAME/...`; give each connector on a machine its own, and keep it across restarts |
 | `--health-ms` | `60000` | How often it writes its health tags, in milliseconds; `0` for never |

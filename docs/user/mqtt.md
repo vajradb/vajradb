@@ -21,10 +21,11 @@ vajradb-mqtt --broker 127.0.0.1:1883 --server http://127.0.0.1:8650 \
 | `--batch-size` | `1000` | Readings in one request to the server (a message with more goes in one request) |
 | `--batch-ms` | `1000` | Longest a reading waits before it is sent, in milliseconds |
 | `--ca` | none | Connect to the broker over TLS, trusting the CA certificates in this PEM file (see [TLS and logins](#tls-and-logins)) |
-| `--cert`, `--key` | none | Client certificate and its private key (PEM) to present to the broker; needs `--ca` |
+| `--system-ca` | off | Connect to the broker over TLS, trusting the system's certificate store; instead of `--ca` |
+| `--cert`, `--key` | none | Client certificate and its private key (PEM) to present to the broker; needs `--ca` or `--system-ca` |
 | `--username` | none | User name to log in to the broker with |
 | `--password-file` | the `VAJRADB_MQTT_PASSWORD` variable | File holding the broker password |
-| `--server-ca` | the public CAs | PEM file of the CA certificates to trust for an `https://` server |
+| `--server-ca` | the public CAs | PEM file of the CA certificates to trust for an `https://` server; a private or company CA is trusted only when given here, even if it is installed on this machine |
 | `--token-file` | the `VAJRADB_TOKEN` variable | File holding the server's API token (a `write` token) |
 | `--name` | `vajradb-mqtt@HOST` | The connector's name in its [health tags](#health-tags), `_vajradb/connector/NAME/...`; give each connector on a machine its own, and keep it across restarts |
 | `--health-ms` | `60000` | How often it writes its health tags, in milliseconds; `0` for never |
@@ -52,7 +53,7 @@ VAJRADB_MQTT_PASSWORD=... vajradb-mqtt --broker broker.plant:8883 \
   --token-file /etc/vajradb-mqtt/server.token --topic 'plant/#' --buffer /var/lib/vajradb-mqtt
 ```
 
-- **TLS to the broker.** `--ca` switches TLS on (usually port 8883) and is the CA that signed the broker's certificate; the certificate must name the host given in `--broker`. For a broker with a certificate from a public CA, give the system's bundle (`/etc/ssl/certs/ca-certificates.crt` on Debian and Ubuntu, `/etc/pki/tls/certs/ca-bundle.crt` on Red Hat). Add `--cert` and `--key` if the broker asks for a client certificate.
+- **TLS to the broker.** `--ca` or `--system-ca` switches TLS on (usually port 8883); with neither, the connection is not encrypted. `--ca` is the CA that signed the broker's certificate, and only it is trusted. `--system-ca` trusts the system's certificate store instead: use it for a broker with a certificate from a public CA, or from a company CA installed on the machine. The certificate must name the host given in `--broker`. The store is read at start, so restart the connector after changing it; a certificate in it that cannot be loaded is skipped, the log says how many were trusted and skipped, and the connector stops if none can be used. The `SSL_CERT_FILE` and `SSL_CERT_DIR` variables, if set, name a file or folders to read instead of the store. Add `--cert` and `--key` if the broker asks for a client certificate.
 - **A login.** `--username`, with the password from `--password-file` (surrounding whitespace dropped) or the `VAJRADB_MQTT_PASSWORD` variable. A broker that refuses the login makes the connector log the refusal and try again every second.
 - **The server.** Make a `write` token for the connector (see [Authentication and TLS](server.md#authentication-and-tls)) and give it with `--token-file` or the `VAJRADB_TOKEN` variable; `--server-ca` is the CA of the server's certificate, unless it is from a public CA. If the server refuses the token (401 or 403), the connector logs it and keeps the readings in its buffer, retrying, until the token is fixed: a wrong setting loses nothing (health readings refused with 403 are the exception, see [Health tags](#health-tags)).
 
