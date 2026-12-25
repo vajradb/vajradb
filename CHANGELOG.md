@@ -2,6 +2,34 @@
 
 What changed in each release of VajraDB, newest first. Releases are downloaded from [Releases](https://github.com/vajradb/vajradb/releases); the [user guide](https://vajradb.github.io/docs/) describes the current one.
 
+## 0.11.0 - 2026-12-25
+
+VajraDB 0.11.0 keeps a plant's events beside its readings: alarms, batches, trips and notes, linked to the tags they concern, to one tag, to many, or to a whole area. People and AI agents leave notes on the trend. The server reloads its tokens and certificate without a restart, logs the requests it refuses, and takes less CPU to write.
+
+**Upgrading from 0.10.3:** install it over 0.10.3. The data directory opens as it was, and licenses and the HTTP API are as they were, but for three changes:
+
+- **SIGHUP reloads the tokens and certificate** instead of stopping the server. To stop it, use SIGTERM (`systemctl stop`).
+- **A token whose name begins with `notes:`** must be renamed: `notes:PREFIX` after the role now gives a token the right to write notes under that prefix.
+- **`PUT /retention` refuses a field it does not know**, where it ignored one before.
+
+### Added
+
+- **Events beside the readings.** Alarms, batches, trips and remarks are kept with their times, properties and the tags they concern; changed later by id, or by the `source` and `key` of the system they came from, with every version kept and who wrote it. Find them by range, type, tag, path and whether they are open, over HTTP, in SQL (the tables `events` and `event_tags`, to join with readings) and over MCP (`find_events`, `write_event`). They are in backups, and kept forever unless you set a retention for them. See [Events](https://vajradb.github.io/docs/user/events/).
+- **An event about a whole area**: link a path such as `plant/area1/`, and the event concerns every tag under it, those added later too. An event can also list any number of tags. See [An event about a whole area](https://vajradb.github.io/docs/user/events/#an-event-about-a-whole-area) and [An event on very many tags](https://vajradb.github.io/docs/user/events/#an-event-on-very-many-tags).
+- **Notes on the trend.** The web page shows notes on the trend's tags, a flag at a moment or a shaded stretch, and a token that may write adds and edits them there. AI agents write them with the MCP tool `annotate` and delete their own with `delete_note`. A token limited to a prefix can be allowed to write notes on other tags, but not their readings, with `notes:PREFIX`. See [Notes](https://vajradb.github.io/docs/user/events/#notes) and [Notes on the web page](https://vajradb.github.io/docs/user/web/#notes).
+- **Tokens and certificates are reloaded without a restart**, on SIGHUP or `systemctl reload vajradb`, for HTTP, MCP and Flight SQL. A file that cannot be read leaves the old one in force, with a warning. See [Change tokens or renew the certificate](https://vajradb.github.io/docs/user/server/#5-change-tokens-or-renew-the-certificate).
+- **Requests refused for their token are logged**: the client's address, the request, the reason and the token's name, never the token, and counted in `/metrics`. See [See who was refused](https://vajradb.github.io/docs/user/server/#6-see-who-was-refused).
+- **The MQTT connector can trust the system's certificate store**: `vajradb-mqtt --system-ca`, for a broker whose certificate comes from a public CA or a company CA installed on the machine. See [MQTT](https://vajradb.github.io/docs/user/mqtt/).
+- **A guide to choosing the AI model that uses VajraDB**: a model on site, with which sizes answered well and how fast without a GPU, or a provider's model, and where the plant's data goes in each. See [Choosing an AI model](https://vajradb.github.io/docs/user/models/).
+
+### Changed
+
+- **Writing readings takes the server about a quarter less CPU** over HTTP, with the same answers.
+
+### Install
+
+See [Install](https://vajradb.github.io/docs/user/install/). Container images: `ghcr.io/vajradb/vajradb:0.11.0`, `vajradb-mqtt`, `vajradb-opcua` and `vajradb-modbus`. Python client: `pip install vajradb==0.8.0`.
+
 ## 0.10.3 - 2026-12-23
 
 VajraDB 0.10.3 closes a gap in tokens limited to a tag prefix, keeps the server's memory level over a long history, and gives AI agents a way to wait for readings, resources and starter prompts over MCP, with a guide to running one safely.
