@@ -2,6 +2,36 @@
 
 What changed in each release of VajraDB, newest first. Releases are downloaded from [Releases](https://github.com/vajradb/vajradb/releases); the [user guide](https://vajradb.github.io/docs/) describes the current one.
 
+## 0.12.0 - 2026-12-25
+
+VajraDB 0.12.0 makes the server easier for AI models to use. Times over MCP are timestamps a model can read, tags are found by the words of a question, and answers about a tag name it. SQL takes times as strings. With these, the smaller local models we tried looked up values, averages and stale tags correctly, where before they gave wrong dates.
+
+**Upgrading from 0.11.0:** install it over 0.11.0. The data directory, licenses, the HTTP API and SQL are as they were. Two changes break programs that call the MCP tools directly; AI agents follow the tools' new descriptions by themselves:
+
+- **Times in MCP answers are RFC 3339 timestamps in UTC**, such as `"2026-01-31T08:00:05.250Z"`, where they were whole numbers in the data directory's unit. Arguments take either.
+- **MCP's `find_tags` no longer takes `stale_after`**: with `stale` it goes by each tag's own limit. For another age, query `last` in the `tags` table with the `sql` tool. `GET /tags?stale=true&stale_after=` is as it was.
+
+### Added
+
+- **SQL functions take times as strings**: `start` and `end` may be RFC 3339 strings, as over HTTP, such as `stats('plant/area1/TI-101', '2026-12-20T00:00:00Z', '2026-12-21T00:00:00Z')`, over Flight SQL and MCP's `sql`. See [SQL](https://vajradb.github.io/docs/user/sql/#tables-and-functions).
+
+### Changed
+
+- **Tags are found by words.** `GET /tags?search=`, MCP's `find_tags` and the web page's search find the tags with every word of the text somewhere in their name, description, unit or labels, in any order: `reactor outlet temperature` now finds "Reactor R-1 outlet temperature". A one-word search finds what it did. `find_tags` no longer needs a text. See [Finding tags](https://vajradb.github.io/docs/user/server/#finding-tags).
+- **Times in MCP answers are timestamps**, as above. Models often got the date wrong when they worked it out from a number.
+- **MCP answers about one tag name it**: `recorded`, `interpolated`, `plot`, `time_weighted`, `stats`, `time_in_state` and `suggest_bound`, so a model asking about several tags in a row does not mix up their readings. See [MCP](https://vajradb.github.io/docs/user/mcp/).
+- **`find_tags` goes by each tag's own staleness limit**, as above: models that chose an age made live tags look stale. See [Stale tags by another age](https://vajradb.github.io/docs/user/mcp/#stale-tags-by-another-age).
+- **`stale_after` without `stale` is ignored** by `GET /tags`, where it was refused. An age below 0 is still refused.
+- **The guide to choosing an AI model has new results.** See [Choosing an AI model](https://vajradb.github.io/docs/user/models/).
+
+### Fixed
+
+- **A timestamp before 1677 or after 2262 is taken as a time** by the HTTP API and MCP, in a data directory whose unit reaches it (seconds, milliseconds or microseconds); it was refused.
+
+### Install
+
+See [Install](https://vajradb.github.io/docs/user/install/). Container images: `ghcr.io/vajradb/vajradb:0.12.0`, `vajradb-mqtt`, `vajradb-opcua` and `vajradb-modbus`. Python client: `pip install vajradb==0.8.0`.
+
 ## 0.11.0 - 2026-12-25
 
 VajraDB 0.11.0 keeps a plant's events beside its readings: alarms, batches, trips and notes, linked to the tags they concern, to one tag, to many, or to a whole area. People and AI agents leave notes on the trend. The server reloads its tokens and certificate without a restart, logs the requests it refuses, and takes less CPU to write.

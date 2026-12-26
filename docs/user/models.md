@@ -10,7 +10,7 @@
 
 In all three, give the client a [`read` token](agents.md#start-with-a-read-token) of its own: the model then has no tool that writes, whatever it decides to do. A `read` token reads every tag and cannot be limited to some of them, so the choice of setup covers the whole plant's data. [Running an agent safely](agents.md) covers the rest.
 
-"Tested" means run on 2026-12-25 against VajraDB 0.11.0 with the changes the next version brings to MCP (times as timestamps, tags found by words), over HTTPS with a `read` token; where a run differed from what is written here, the text says so. The hosted setups were not run: they are what the providers' public pages said on 2026-12-24, and those change.
+"Tested" means run on 2026-12-25 against a development build of VajraDB 0.12.0, with its times as timestamps and its tags found by words but before the rest of its changes to MCP, over HTTPS with a `read` token; where a run differed from what is written here, the text says so. The hosted setups were not run: they are what the providers' public pages said on 2026-12-24, and those change.
 
 ## A model on site
 
