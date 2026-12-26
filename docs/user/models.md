@@ -10,7 +10,7 @@
 
 In all three, give the client a [`read` token](agents.md#start-with-a-read-token) of its own: the model then has no tool that writes, whatever it decides to do. A `read` token reads every tag and cannot be limited to some of them, so the choice of setup covers the whole plant's data. [Running an agent safely](agents.md) covers the rest.
 
-"Tested" means run on 2026-12-25 against a development build of VajraDB 0.12.0, with its times as timestamps and its tags found by words but before the rest of its changes to MCP, over HTTPS with a `read` token; where a run differed from what is written here, the text says so. The hosted setups were not run: they are what the providers' public pages said on 2026-12-24, and those change.
+"Tested" means run on 2026-12-26 against VajraDB 0.12.0, over HTTPS with a `read` token; where a run differed from what is written here, the text says so. The hosted setups were not run: they are what the providers' public pages said on 2026-12-24, and those change.
 
 ## A model on site
 
@@ -39,7 +39,7 @@ EOF
 ollama create plant -f Modelfile
 ```
 
-- **`num_ctx`**, the context, is how much the model can hold at once, in tokens (pieces of words). Without a large GPU, Ollama's default is 4,096, less than VajraDB's tool descriptions and one question can need. Our runs used 16,384, and that was too little: with opencode, whose first question already began with about 9,500 tokens, two models lost the question "why" to a full context. Take 32,768, or 16,384 if memory is short.
+- **`num_ctx`**, the context, is how much the model can hold at once, in tokens (pieces of words). Without a large GPU, Ollama's default is 4,096, less than VajraDB's tool descriptions and one question can need. Our runs used 16,384, and that was too little: with opencode, whose first question already began with about 9,500 tokens, the 9B model lost the question "why" to a full context. Take 32,768, or 16,384 if memory is short.
 - **`num_thread`** matters only without a GPU. Ollama picked 4 of our computer's 24 cores by itself; we set 16 for the runs below. The computer was too busy to measure what that gained, so compare a few values on yours.
 
 Leave Ollama listening on `127.0.0.1`, its default, with the client on the same computer. It has no tokens of its own: if others must reach it, put it behind something that checks who they are.
@@ -132,7 +132,7 @@ You answer questions about a plant from its historian, through the vajradb tools
 
 ### Which models handle the tools
 
-With goose 1.64.0 and opencode 2.0.18 set up as above, but Ollama (0.40.26) started by hand rather than as a service and with `num_ctx` 16384, we asked three models the same six questions, once each, about a small made-up plant: 68 tags, eight of them with a week of readings, in which a reactor's cooling water failed one afternoon and one tag had stopped updating.
+With goose 1.64.0 and opencode 2.0.18 set up as above, but Ollama (0.40.26) started by hand rather than as a service and with `num_ctx` 16384, on a computer with no GPU (16 AMD EPYC-Milan cores, 64 GB of memory), we asked three models the same six questions, once each, about a small made-up plant: 68 tags, eight of them with a week of readings, in which a reactor's cooling water failed one afternoon and one tag had stopped updating.
 
 1. Which tags measure temperature in area 1?
 2. What is the reactor outlet temperature right now?
@@ -143,24 +143,24 @@ With goose 1.64.0 and opencode 2.0.18 set up as above, but Ollama (0.40.26) star
 
 | Model (its download) | Client | 1 | 2 | 3 | 4 | 5 | 6 | Time per question |
 |---|---|---|---|---|---|---|---|---|
-| Qwen 3.5 4B (`qwen3.5:4b`, 3.3 GB) | goose | yes | yes | yes | yes | yes | part | 1 to 6 min |
-| | opencode | yes | yes | yes | yes | yes | no | 1 to 9 min |
-| Qwen 3.5 9B (`qwen3.5:9b`, 6.6 GB) | goose | yes | yes | yes | yes | yes | yes | 1 to 6 min |
-| | opencode | yes | yes | yes* | yes* | yes | no* | 2 to 9 min |
-| gpt-oss 20B (`gpt-oss:20b`, 14 GB) | goose | yes | yes | no | no | no | no | 1 to 7 min |
-| | opencode | yes | yes | yes | yes | no | yes | 1 to 5 min |
+| Qwen 3.5 4B (`qwen3.5:4b`, 3.3 GB) | goose | yes | yes | yes | yes | yes | yes | 33 s to 2 min |
+| | opencode | yes | yes | yes | yes | yes | no | 26 s to 2 min |
+| Qwen 3.5 9B (`qwen3.5:9b`, 6.6 GB) | goose | yes | yes | yes | yes | yes | yes | 1 to 9 min |
+| | opencode | yes | yes | yes | yes | yes | no | 39 s to 3 min |
+| gpt-oss 20B (`gpt-oss:20b`, 14 GB) | goose | yes | yes | yes | yes | yes | invented | 33 s to 5 min |
+| | opencode | yes | yes | yes | yes | yes | yes | 30 s to 3 min |
 
-"Part" means that it found the cooling water's drop but did not name it as the cause. \* These three first ran into our limit of 10 minutes, most of it spent on opencode's title for the session; the table shows a second try with `--title`. Questions 3, 4 and 6 said "yesterday" to the 4B model and gave the date to the others, which is a little easier. One try each shows what can go wrong, not how often.
+"Invented" means an answer with readings that no tool gave. opencode was given each session's title (`--title`), so the model did not spend minutes writing one. Questions 3, 4 and 6 said "yesterday" to the 4B model and gave the date to the others, which is a little easier. One try each shows what can go wrong, not how often.
 
-- **Looking things up worked from 4B up**: finding a tag, its value now, its highest and when, averages per hour, the stale tag. Both Qwen models got all of it right in both clients. In an earlier test, on 2026-12-24 against VajraDB 0.10.3, whose MCP answers gave times as numbers and whose search wanted the exact phrase, the 4B model got two of these five questions right in goose, and the 9B model four.
+- **Looking things up worked from 4B up**: finding a tag, its value now, its highest and when, averages per hour, the stale tag. All three models got all of it right in both clients. In an earlier test, on 2026-12-24 against VajraDB 0.10.3, whose MCP answers gave times as numbers and whose search wanted the exact phrase, the 4B model got two of these five questions right in goose, and the 9B model four.
 - **Do not go smaller.** In that earlier test Granite 4 micro (3B), asked for the current temperature, 79 °C at the time, called tools that found nothing and answered "75.2 °C" in one run and "350 °C" in another, with no sign that it had made them up. We did not run it again.
-- **Do not rely on any of them for "why".** Three of the six runs named the cooling water or its drop, and one more had the readings and stopped before answering. The 9B model named the right cause in goose but gave several tags the readings of others: check the numbers behind an explanation.
-- **A larger model is not always the safer one.** gpt-oss 20B gave the best explanation, in opencode, and failed where the smaller ones did not: twice it answered with the text of a tool call instead of an answer, and in both clients it called most or all tags stale, having chosen its own limit (`find_tags` no longer takes one; we have not run it again since). Try yours on questions whose answers you know.
+- **Do not rely on any of them for "why".** Three of the six runs named the cooling water as the cause. In opencode both Qwen models had the readings and stopped without an answer, the 9B because its context was full. gpt-oss 20B in goose named the cooling water too, but under the feed flow's tag and with readings that no tool had given: check the numbers behind an explanation.
+- **A larger model is not always the safer one.** gpt-oss 20B gave a sound explanation in opencode and an invented one in goose. In earlier runs it answered twice with the text of a tool call instead of an answer, and called live tags stale with a limit of its own choosing (`find_tags` no longer takes one, and in this run it did not). Try yours on questions whose answers you know.
 - **Check an answer that matters** against the tag's trend on the [web page](web.md), and never let a model act on the plant.
 
 ### What hardware to plan for
 
-The runs used no GPU: a laptop with an Intel Core Ultra 9 275HX (24 cores) and 62 GB of memory, with no other heavy work. gpt-oss 20B read 60 to 100 tokens a second and wrote 13 to 19; the 9B model read about 80 to 105 and wrote 9 to 13; the 4B model wrote 14 to 22. Reading comes first, and the first question of a session has some 4,000 tokens of instructions and tool descriptions to read in goose, and 9,500 in opencode: a minute or two before anything happens. gpt-oss 20B writes faster than the smaller 9B model because it uses only a part of itself for each token (a "mixture of experts"): without a GPU, look for that kind.
+The runs used no GPU. The times in the table are from a server with 16 AMD EPYC-Milan cores and 64 GB of memory, with nothing else running. On a laptop with an Intel Core Ultra 9 275HX (24 cores) and 62 GB, gpt-oss 20B read 60 to 100 tokens a second and wrote 13 to 19; the 9B model read about 80 to 105 and wrote 9 to 13; the 4B model wrote 14 to 22. Reading comes first, and the first question of a session has some 4,000 tokens of instructions and tool descriptions to read in goose, and 9,500 in opencode: a minute or two before anything happens. gpt-oss 20B writes faster than the smaller 9B model because it uses only a part of itself for each token (a "mixture of experts"): without a GPU, look for that kind.
 
 - **Memory**: the model's download, plus a few GB for the context, plus what the computer already uses. For gpt-oss 20B that is 32 GB; for a 30B model, 64 GB with little else running.
 - **Without a GPU**, expect minutes per question. That does for one person asking now and then, or a report made overnight, not for a conversation or several people.
