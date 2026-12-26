@@ -9,7 +9,7 @@ The server speaks the [Model Context Protocol](https://modelcontextprotocol.io) 
 | `tags` | | Every tag's `codec`, `dev`, `step`, `max_gap`, its metadata where set (`description`, `unit`, `labels`), and the data directory's time `unit` |
 | `states` | | As [`GET /states`](tags.md#states-and-text): `sets`, each a `set` (its name) and `states`, each state's name and code |
 | `browse` | `path`, `limit` | As [`GET /browse`](server.md#browsing): the `paths` beneath `path` (the root without it) with their tag counts, then its `tags`, at most `limit` together (default 100, at most 10,000), and `truncated` |
-| `find_tags` | `text`, `path`, `limit`, `stale`, `stale_after` | The tags with every word of `text` somewhere in their name, description, unit or labels, ignoring case, in any order (words are separated by spaces: [Finding tags](server.md#finding-tags)); every tag without `text`. Under `path` if given, at most `limit` (default 100), and `truncated`. With `stale`, only the [stale tags](server.md#finding-stale-tags), each with `last`, the time of its current value; with `stale_after` too, every tag not updated within that age |
+| `find_tags` | `text`, `path`, `limit`, `stale` | The tags with every word of `text` somewhere in their name, description, unit or labels, ignoring case, in any order (words are separated by spaces: [Finding tags](server.md#finding-tags)); every tag without `text`. Under `path` if given, at most `limit` (default 100), and `truncated`. With `stale`, only the [stale tags](server.md#finding-stale-tags), by each tag's own `stale_after`, each with `last`, the time of its current value. For an age of your own, use `sql` ([below](#stale-tags-by-another-age)) |
 | `describe_tag` | `tag` | The tag's settings, metadata, `current` value (`t`, `v`, `q`; null if none) and whether it is `stale` (null without a `stale_after`) |
 | `suggest_bound` | `tag` (lossless), optional `start` and `end` | A suggested error bound from the tag's Good readings (at most 100,000 from `start`), as [`vajradb-cli suggest`](cli.md#suggest) gives it: `noise`, `dev`, `step`, `codec` (`swinging_door`, or `lossless` with no noise found) and how many `readings`; apply it with `define_tag` |
 | `server` | | How the server runs, as [`GET /server`](server.md#how-the-server-runs) answers it: version, time unit, seal interval and last seal, file format, how far ahead a reading may be (`max_ahead`), Flight SQL, TLS, tokens, the data directory's size and files |
@@ -42,6 +42,7 @@ The tools a `read` token is offered are the [HTTP queries](server.md#queries) an
 - **Times** in answers are RFC 3339 timestamps in UTC, where HTTP gives whole numbers ([below](#times)). `start`, `end` and other times in arguments may be those timestamps, ones with an offset, or whole numbers in the data directory's [time unit](server.md#time-unit), milliseconds since the Unix epoch unless the directory was created otherwise; both ends of a range are included. A start finer than the unit rounds up and an end down. `interval` is a whole number in the unit.
 - **Values** are within each tag's `dev` of what was recorded (see [Tags and compression](tags.md)). `q` is the [quality code](quality.md): 0 is Good; a Bad value is `null`, as in SQL and the HTTP API.
 - **Answers are bounded**, since an agent's context is small. `recorded`, `interpolated` and `wide` answer at most `limit` points (`wide` rows); when `next` is not `null`, more follow, from `start` = `next`. `plot` answers at most four points per interval, `time_weighted` one row, `stats` one per interval and `time_in_state` one per state per interval, so for a long range the descriptions steer the agent to those.
+- **An answer about one tag names it**: `recorded`, `interpolated`, `plot`, `time_weighted`, `stats`, `time_in_state` and `suggest_bound` answer with the `tag` asked about beside their points or numbers, so an agent that asks about several tags in a row can tell the answers apart.
 - **Mistakes** (an unknown tag, a bad time, an SQL error) come back as tool errors the agent reads and can correct.
 
 ### Times
@@ -54,6 +55,14 @@ Every time in an answer, from a point's `t` to `next`, is a timestamp such as `"
 - `find_events`' `next` is not a time but a cursor: give it back as it is.
 
 Up to version 0.11, answers gave times as whole numbers in the unit, as the HTTP API does. **A program that reads them from MCP must read timestamps instead**, or use the [HTTP API](server.md#queries), which has not changed. Agents need nothing: the tools' descriptions tell them.
+
+### Stale tags by another age
+
+`find_tags` takes no age of its own, as `GET /tags?stale_after=` does: a model that chooses one often makes live tags look stale. Each tag's own [`stale_after`](tags.md#tags-that-stop-updating) says when it is late. To ask about any other age, tags without a `stale_after` included, an agent uses `sql`:
+
+```sql
+SELECT tag, last FROM tags WHERE last IS NULL OR last < now() - interval '1 hour';
+```
 
 ### Waiting for readings
 

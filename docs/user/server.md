@@ -261,7 +261,7 @@ curl 'localhost:8650/tags?stale=true&path=plant%2Farea1'
 curl 'localhost:8650/tags?stale=true&stale_after=3600000'   # not updated for an hour
 ```
 
-The clock is the server's. Only the current values the server holds in memory are looked at, no archive file is read: a request costs one in-memory lookup per tag in the catalog; writes wait for that pass, and the request waits for a seal in progress. `stale_after` without `stale=true`, or below 0, is refused (`400`).
+The clock is the server's. Only the current values the server holds in memory are looked at, no archive file is read: a request costs one in-memory lookup per tag in the catalog; writes wait for that pass, and the request waits for a seal in progress. `stale_after` below 0 is refused (`400`); without `stale=true` it is ignored, and the answer is the one without it.
 
 ### Browsing
 

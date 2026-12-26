@@ -98,5 +98,5 @@ A tag whose device or connector failed quietly keeps its last value: its trend l
 
 A tag can also say how long its history is kept, `retention`, set the same way; see [Keeping history for a set time](server.md#keeping-history-for-a-set-time).
 
-Stale tags are listed by `GET /tags?stale=true` and MCP's `find_tags` ([Finding stale tags](server.md#finding-stale-tags)), shown in the [SQL](sql.md) `tags` table (`last`, `stale`), and counted in `/metrics` (`vajradb_stale_tags`, [Monitoring](server.md#monitoring)). A tag without `stale_after` is checked only when a request gives an age of its own.
+Stale tags are listed by `GET /tags?stale=true` and MCP's `find_tags` ([Finding stale tags](server.md#finding-stale-tags)), shown in the [SQL](sql.md) `tags` table (`last`, `stale`), and counted in `/metrics` (`vajradb_stale_tags`, [Monitoring](server.md#monitoring)). A tag without `stale_after` is checked only when a request gives an age of its own, over HTTP or in SQL.
 
